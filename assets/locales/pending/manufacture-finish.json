@@ -1,0 +1,22 @@
+{
+  "en": {
+    "ui.manufacture_op_waterline": "Waterline",
+    "ui.manufacture_op_raster": "Raster",
+    "ui.manufacture_op_pencil": "Pencil",
+    "ui.manufacture_finish_added": "Added the surface pass",
+    "ui.manufacture_finish_waterline": "WATERLINE — LEVELS DOWN THE PART",
+    "ui.manufacture_finish_waterline_blurb": "Follows the part's own surface one constant-Z level at a time, the section at each level offset by the cutter's radius. It is the pass that finishes a steep wall, where the level spacing (the stepdown below) is the error that shows. The floor is where the levels stop.",
+    "ui.manufacture_finish_raster": "RASTER — ROWS ACROSS THE PART",
+    "ui.manufacture_finish_raster_blurb": "Rows across the part's own surface with the cutter's tip riding it. It is the pass for shallow ground, where the cusp the stepover leaves is the error and the stepdown is not. The floor is where the rows stop.",
+    "ui.manufacture_finish_pencil": "PENCIL — THE CORNERS A SPACING CANNOT TAKE",
+    "ui.manufacture_finish_pencil_blurb": "Walks the band where the cutter's flanks cannot reach: the corners a raster or a waterline can never take out, because no spacing puts the cutter there. The floor is the lowest Z it follows.",
+    "ui.manufacture_finish_threshold": "Corner threshold, mm (blank chases every corner)",
+    "ui.manufacture_finish_threshold_note": "A corner shallower than this is left alone. On a real part the shallow ones are thousands of lines that remove nothing; the report says how deep the deepest corner it chased was.",
+    "ui.manufacture_finish_direction": "Direction — {direction}",
+    "ui.manufacture_finish_direction_x": "along X only: every row is a straight pass in X, spaced across Y. A rotated raster is not planned in this build, so no direction control is offered for one.",
+    "ui.manufacture_finish_cell": "Cell, mm (surface sampling; blank is 0.150)",
+    "ui.manufacture_finish_cell_note": "The part is sampled into a height map at this cell. It is the accuracy the pass is bought at — a tighter cell follows the surface more closely and costs a longer plan — and the cusp and “cannot reach” numbers in the report mean nothing without it.",
+    "ui.manufacture_region_surface": "The part's own surface",
+    "ui.manufacture_surface_cell": "Read at a {cell} mm cell — the accuracy this pass was planned at"
+  }
+}

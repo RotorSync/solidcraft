@@ -1,0 +1,11 @@
+{
+  "en": {
+    "ui.manufacture_plan_working": "Planning — {stage} · {rows} rows · {secs} s",
+    "ui.manufacture_plan_starting": "starting",
+    "ui.manufacture_plan_stop": "Stop",
+    "ui.manufacture_plan_stopped": "Planning stopped — nothing was applied, and the job is exactly as it was.",
+    "ui.manufacture_plan_changed": "The design or the job changed while the plan was computing, so nothing was applied: make the plan again for the job as it is now.",
+    "ui.manufacture_plan_worker_gone": "The planner stopped without answering, so nothing was applied. Make the plan again.",
+    "ui.manufacture_plan_retooled_here": "re-tooled"
+  }
+}

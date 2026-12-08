@@ -1,0 +1,287 @@
+//! The options Sweep and Surface Sweep share (#771): how the profile turns along the path, a
+//! twist over the path's length, the profile's scale at the end, and guide rails with how they
+//! reshape the profile. Loft and Surface Loft take the same guide rails (#201).
+
+use crate::selection::SelectionExt as _;
+use crate::ui_kit::{choice_row, expr_row, expr_row_positive};
+use serde_json::{Value, json};
+use solidcore_record::Vec3;
+use solidcraft_engine::Sel;
+use solidcraft_engine::doc::{Expr, Mat, RailFit, SweepOrientation, SweepRail};
+use solidcraft_engine::geom::prelude::*;
+use solidcraft_engine::kernel::MAX_LOFT_RAILS;
+
+use crate::SolveApp;
+use crate::selection::{AXES, CURVES, EDGES, SelInput};
+
+/// The orientation choices, in combo order: perpendicular, parallel, a direction.
+const ORIENTATIONS: [&str; 3] = ["Turn with Path", "Keep as Drawn", "Follow Direction"];
+/// The orientation choice that takes a picked direction.
+const DIRECTION: usize = 2;
+/// A twist field that means no twist.
+const NO_TWIST: &str = "0 deg";
+/// An end scale field that means no scaling.
+const NO_SCALE: &str = "1";
+/// The rail fits, in combo order: scale, stretch.
+const RAIL_FITS: [&str; 2] = ["Scale", "Stretch"];
+
+/// A sweep dialog's options.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SweepOpts {
+    /// An index into [`ORIENTATIONS`].
+    pub orientation: usize,
+    pub twist: String,
+    pub scale: String,
+    /// A stored direction (world), used while no direction is picked.
+    pub direction: Option<Vec3>,
+    /// An index into [`RAIL_FITS`].
+    pub rail_fit: usize,
+}
+
+impl Default for SweepOpts {
+    fn default() -> Self {
+        SweepOpts { orientation: 0, twist: NO_TWIST.into(), scale: NO_SCALE.into(), direction: None, rail_fit: 0 }
+    }
+}
+
+impl SweepOpts {
+    /// A feature's stored options as dialog values; `frame` maps the feature's component frame to
+    /// the world (a stored direction is in the component's frame). A direction along an origin
+    /// axis comes back as a pick of that axis.
+    pub fn of(
+        orientation: &SweepOrientation,
+        twist: &Option<Expr>,
+        scale: &Option<Expr>,
+        rail_fit: RailFit,
+        frame: &Mat,
+    ) -> (SweepOpts, Option<Sel>) {
+        let mut o = SweepOpts {
+            twist: twist.as_ref().map_or_else(|| NO_TWIST.into(), |t| t.to_string()),
+            scale: scale.as_ref().map_or_else(|| NO_SCALE.into(), |k| k.to_string()),
+            rail_fit: rail_fit_index(rail_fit),
+            ..SweepOpts::default()
+        };
+        let mut pick = None;
+        match orientation {
+            SweepOrientation::Perpendicular => {}
+            SweepOrientation::Parallel => o.orientation = 1,
+            SweepOrientation::Direction(d) => {
+                o.orientation = DIRECTION;
+                let world = solidcraft_engine::doc::apply_vector(frame, d.0);
+                match world.normalized().and_then(world_axis) {
+                    Some(name) => pick = Some(Sel::Axis { name: name.into() }),
+                    None => o.direction = Some(world),
+                }
+            }
+        }
+        (o, pick)
+    }
+}
+
+/// The origin axis a direction runs along (its way), if any.
+fn world_axis(d: Vec3) -> Option<&'static str> {
+    [("X", Vec3::X), ("Y", Vec3::Y), ("Z", Vec3::Z)].into_iter().find(|(_, a)| d.cross(*a).len() < 1e-9 && d.dot(*a) > 0.0).map(|(n, _)| n)
+}
+
+/// The input that picks a Follow Direction sweep's direction: an axis, a sketch line or a
+/// straight edge.
+pub fn direction_input() -> SelInput {
+    SelInput::new("Direction", AXES | EDGES, false)
+}
+
+/// The guide rail rows' labels, in order: a loft takes up to [`MAX_LOFT_RAILS`] rails.
+const RAIL_LABELS: &[&str] = &[
+    "Rail",
+    "Second Rail",
+    "Rail 3",
+    "Rail 4",
+    "Rail 5",
+    "Rail 6",
+    "Rail 7",
+    "Rail 8",
+    "Rail 9",
+    "Rail 10",
+    "Rail 11",
+    "Rail 12",
+    "Rail 13",
+    "Rail 14",
+    "Rail 15",
+    "Rail 16",
+];
+
+/// The input that picks rail `k`'s curves (from 0), in order along the rail; optional.
+pub fn rail_input(k: usize) -> SelInput {
+    SelInput::new(RAIL_LABELS.get(k).copied().unwrap_or("Rail"), CURVES, true)
+}
+
+/// The inputs that pick a sweep's guide rails: the first rail's curves and the second's, in order
+/// along each rail; both optional.
+pub fn rail_inputs() -> [SelInput; 2] {
+    [rail_input(0), rail_input(1)]
+}
+
+/// Keeps a loft's rail rows (the inputs from `first` on) as one list that grows as rails are picked
+/// (#12185): two rows at least, one more once the last row has a pick, up to [`MAX_LOFT_RAILS`]
+/// rows, and at most one empty row at the end beyond the first two.
+pub fn grow_rails(inputs: &mut Vec<SelInput>, first: usize) {
+    while inputs.len() < first + 2 {
+        inputs.push(rail_input(inputs.len() - first));
+    }
+    while inputs.len() > first + 2 && inputs[inputs.len() - 1].items.is_empty() && inputs[inputs.len() - 2].items.is_empty() {
+        inputs.pop();
+    }
+    if inputs.last().is_some_and(|input| !input.items.is_empty()) && inputs.len() - first < MAX_LOFT_RAILS {
+        inputs.push(rail_input(inputs.len() - first));
+    }
+}
+
+/// Sets the rail rows from `first` on to the stored rails' picks, adding a row for each rail past
+/// the rows there are (#12185); [`grow_rails`] then settles the empty rows.
+pub fn fill_rails(inputs: &mut Vec<SelInput>, first: usize, rails: impl IntoIterator<Item = Vec<Sel>>) {
+    for (k, items) in rails.into_iter().enumerate() {
+        if inputs.len() <= first + k {
+            inputs.push(rail_input(k));
+        }
+        inputs[first + k].items = items;
+    }
+}
+
+/// [`grow_rails`] for a Loft or Surface Loft dialog, keeping its active row and its open list on
+/// rows that still exist (#12185). Other dialogs are left alone.
+pub fn grow_loft_rails(d: &mut crate::dialogs::Dialog) {
+    if !matches!(d.kind, crate::dialogs::Kind::Loft { .. } | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::Loft { .. })) {
+        return;
+    }
+    grow_rails(&mut d.inputs, 1);
+    d.active = d.active.min(d.inputs.len() - 1);
+    if d.listed.is_some_and(|i| i >= d.inputs.len()) {
+        d.listed = None;
+    }
+}
+
+/// The path picked as a chain of a body's edges: the body and a point on each edge (#2216).
+/// `None` when the path is the curves of a sketch, which is the other way a path is picked.
+pub fn edge_path(picks: &[Sel]) -> Result<Option<(String, Vec<Value>)>, String> {
+    let edges: Vec<&Sel> = picks.iter().filter(|x| matches!(x, Sel::Edge { .. })).collect();
+    if edges.is_empty() {
+        return Ok(None);
+    }
+    if edges.len() != picks.len() {
+        return Err("the path is either the curves of a sketch or the edges of a body".into());
+    }
+    let Some(Sel::Edge { body, .. }) = edges.first().copied() else { return Ok(None) };
+    if edges.iter().any(|x| !matches!(x, Sel::Edge { body: b, .. } if b == body)) {
+        return Err("the path's edges must be of one body".into());
+    }
+    let points =
+        edges.iter().filter_map(|x| if let Sel::Edge { point, .. } = x { Some(crate::selection::point_value(*point)) } else { None }).collect();
+    Ok(Some((body.clone(), points)))
+}
+
+/// The sketch a sweep's profile is in, when the profile is picked: the sketch of the
+/// profile's regions, or the sketch of the curves picked as the profile. `None` when the
+/// profile is not picked yet, or when it is in two sketches at once.
+pub fn profile_sketch(items: &[Sel], active: Option<u64>) -> Option<u64> {
+    let mut sketch: Option<u64> = None;
+    for x in items {
+        let sk = match x {
+            Sel::Profile { sketch, .. } => Some(*sketch),
+            Sel::SketchCurve { sketch, .. } => (*sketch).or(active),
+            _ => None,
+        };
+        let Some(sk) = sk else { continue };
+        if sketch.is_some_and(|s| s != sk) {
+            return None;
+        }
+        sketch = Some(sk);
+    }
+    sketch
+}
+
+/// A feature's stored rails as one selection per rail (`active`: the sketch being edited).
+pub fn rail_sels(rails: &[SweepRail], active: Option<u64>) -> Vec<Vec<Sel>> {
+    rails.iter().map(|r| r.curves.iter().map(|id| crate::selection::curve_pick(id, r.sketch.0, active)).collect()).collect()
+}
+
+/// The option rows; true when Enter was pressed in a field.
+pub fn rows(ui: &mut egui::Ui, o: &mut SweepOpts, id: &str) -> bool {
+    rows_with(ui, o, id, |_| {})
+}
+
+/// [`rows`] with extra rows between the orientation and the collapsed Advanced section, so the
+/// feature's own rows (such as its operation) stay above the section.
+pub fn rows_with(ui: &mut egui::Ui, o: &mut SweepOpts, id: &str, between: impl FnOnce(&mut egui::Ui)) -> bool {
+    let mut enter = false;
+    choice_row(ui, "Orientation", &format!("{id}_orient"), &mut o.orientation, &ORIENTATIONS);
+    between(ui);
+    crate::ui_kit::section(ui, id, "Advanced", false, |ui| {
+        enter |= expr_row(ui, "Twist", &mut o.twist);
+        enter |= expr_row_positive(ui, "End Scale", &mut o.scale);
+        rail_fit_row(ui, id, &mut o.rail_fit);
+    });
+    enter
+}
+
+/// The Rail Fit row: `fit` an index into [`RAIL_FITS`].
+pub fn rail_fit_row(ui: &mut egui::Ui, id: &str, fit: &mut usize) {
+    choice_row(ui, "Rail Fit", &format!("{id}_rail_fit"), fit, &RAIL_FITS);
+}
+
+/// A stored rail fit as an index into [`RAIL_FITS`].
+pub fn rail_fit_index(fit: RailFit) -> usize {
+    usize::from(fit == RailFit::Stretch)
+}
+
+/// The picked rails (each in the sketch its curves are in) and the fit (`fit`, an index into
+/// [`RAIL_FITS`]), added to `p`; whether any rail was picked.
+pub fn rail_params(app: &SolveApp, fit: usize, rails: &[&[Sel]], p: &mut Value) -> Result<bool, String> {
+    let mut given = Vec::new();
+    for sels in rails.iter().copied() {
+        let curves: Vec<String> = sels.curve_ids();
+        if curves.is_empty() {
+            continue;
+        }
+        let sketch = crate::dialogs::picks_sketch(app, sels, None).ok_or("each rail's curves must be in one sketch")?;
+        given.push(json!({"sketch": sketch, "curves": curves}));
+    }
+    if given.is_empty() {
+        return Ok(false);
+    }
+    p["rails"] = json!(given);
+    if fit == 1 {
+        p["rail_fit"] = json!("stretch");
+    }
+    Ok(true)
+}
+
+/// The options as command parameters, added to `p`: the orientation, and the twist and end
+/// scale when they change anything; with rails picked, the rails (each in the sketch its curves
+/// are in) and the fit instead. `picked` is the direction input's selection, `rails` the rail
+/// inputs'.
+pub fn params(app: &SolveApp, o: &SweepOpts, picked: Option<&Sel>, rails: &[&[Sel]], p: &mut Value) -> Result<(), String> {
+    // Rails set the profile's turn and size: the other options don't apply.
+    if rail_params(app, o.rail_fit, rails, p)? {
+        return Ok(());
+    }
+    match o.orientation {
+        0 => {}
+        1 => p["orientation"] = json!("parallel"),
+        _ => {
+            let d = match (picked, o.direction) {
+                (Some(x), _) => crate::dialogs::axis_of(app, x).ok_or("the direction must be an axis, a sketch line or a straight edge")?.1,
+                (None, Some(d)) => d,
+                (None, None) => return Err("select a direction (an axis, a sketch line or a straight edge) for the profile to follow".into()),
+            };
+            p["orientation"] = json!([d.x, d.y, d.z]);
+        }
+    }
+    let twist = o.twist.trim();
+    if !twist.is_empty() && twist != NO_TWIST {
+        p["twist"] = json!(twist);
+    }
+    let scale = o.scale.trim();
+    if !scale.is_empty() && scale != NO_SCALE {
+        p["scale"] = json!(scale);
+    }
+    Ok(())
+}

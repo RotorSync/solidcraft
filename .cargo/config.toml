@@ -1,0 +1,17 @@
+[alias]
+xtask = "run --package xtask --"
+
+[build]
+# Incremental sessions live on /mnt/volume (nvme0n1p7, ext4), not the root
+# filesystem. target/debug/incremental is a symlink there once the build lock
+# is free. Do not set CARGO_INCREMENTAL=0.
+incremental = true
+
+# Development/test builds carry line tables only, not full debuginfo (2026-11-21).
+# Full debuginfo is most of the link time and most of a 1.4 GB debug binary; the
+# engine tests are built and re-linked dozens of times a session.
+[profile.dev]
+debug = 1
+
+[profile.test]
+debug = 1

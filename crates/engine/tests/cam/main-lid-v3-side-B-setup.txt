@@ -1,0 +1,466 @@
+*** NOTE (added by hand, 2026-11-16) ***
+Program: main-lid-v3-side-B-zero-back-left.cnc
+Flip the blank FRONT-TO-BACK (left edge stays left).
+X0 Y0 = the blank's BACK-LEFT corner as it now sits: the same physical corner side A was zeroed on.
+Z0 = the new top face. Every Y in the program is negative (the cut runs from the back edge toward the front).
+Where the text below gives coordinates measured from the blank's bottom-left corner, subtract 174.625 from Y.
+The lid is NOT cut free by either program: it stays on six tabs on the flange edge; cut them by hand.
+
+POSTED OVER A FAILED CHECK — `cam.verify` says MISSED_MATERIAL, 3 failures posted over with `force: true`
+  line 154990, unfinished_allowance · b-plan-47-pocket · move 134935 · 0.25 mm  · at (0.00, 0.00, 20.00) · `b-plan-47-pocket` was planned to leave 0.25 mm standing on the wall for a finishing pass, and no operation after it comes back to take that off: the program ends with the part over size by that allowance — finish the wall `b-plan-47-pocket` roughed: add the finishing pass on another cutter, or set `stock_to_leave: 0` on `b-plan-47-pocket` and cut it to size in one pass
+  line 78, missed_material · b-plan-1-face · move 0 · 7.80 mm left standing above the part · at (0.23, -17.33, -17.00) · the design has no material here at all — a hole through the part down to z = -24.80 mm, its own underside at the hole's rim — but 7.80 mm of stock is still standing over it, and 0% of the 13720.0 mm² region it belongs to is untouched. No cutting move in `b-plan-1-face` or any other operation reaches that depth: nothing in this program was ever going to take it off — give this region an operation that clears it: extend the region `b-plan-1-face` was given, or add the operation that was meant to take this area down to the part's own surface
+  line 182290, missed_material · hand-b-recess · move 160046 · 6.30 mm left standing above the part · at (20.78, -0.23, -17.00) · the stock stands up to 6.30 mm above the part's own surface here — at its deepest the part is at z = -23.30 mm and the material is at z = -17.00 mm — and 0% of the 13720.0 mm² region it belongs to is untouched. The nearest pass of `hand-b-recess` stops 1.58 mm short of it: no operation covers this part of the region — give this region an operation that clears it: extend the region `hand-b-recess` was given, or add the operation that was meant to take this area down to the part's own surface
+  advisory (never a reason to hold the file, posted or not): 21 warnings
+  line 152956, missed_material · b-plan-46-pocket · move 132907 · 17.80 mm left standing above the part · at (-19.43, -69.08, -1.00) · the stock stands up to 17.80 mm above the part's own surface here — at its deepest the part is at z = -18.80 mm and the material is at z = -1.00 mm — and 0% of the 13720.0 mm² region it belongs to is untouched. The nearest pass of `b-plan-46-pocket` runs 0.05 mm from its edge: this is material left between passes. The material is 18.80 mm below the top of the blank and the longest cutter in this job that fits this hole has 3.00 mm of flute, so nothing in this program can bottom it — mount a cutter with more than 18.80 mm of flute that still fits this hole, or take this depth off from the other side in a second setup
+  line 152957, missed_material · b-plan-46-pocket · move 132908 · 17.80 mm left standing above the part · at (-23.93, -67.73, -1.00) · the stock stands up to 17.80 mm above the part's own surface here — at its deepest the part is at z = -18.80 mm and the material is at z = -1.00 mm — and 0% of the 13720.0 mm² region it belongs to is untouched. The nearest pass of `b-plan-46-pocket` stops 0.22 mm short of it: no operation covers this part of the region. The material is 18.80 mm below the top of the blank and the longest cutter in this job that fits this hole has 3.00 mm of flute, so nothing in this program can bottom it — mount a cutter with more than 18.80 mm of flute that still fits this hole, or take this depth off from the other side in a second setup
+  line 152970, missed_material · b-plan-46-pocket · move 132917 · 17.80 mm left standing above the part · at (-22.88, -62.03, -1.00) · the stock stands up to 17.80 mm above the part's own surface here — at its deepest the part is at z = -18.80 mm and the material is at z = -1.00 mm — and 0% of the 13720.0 mm² region it belongs to is untouched. The nearest pass of `b-plan-46-pocket` runs 0.01 mm from its edge: this is material left between passes. The material is 18.80 mm below the top of the blank and the longest cutter in this job that fits this hole has 8.00 mm of flute, so nothing in this program can bottom it — mount a cutter with more than 18.80 mm of flute that still fits this hole, or take this depth off from the other side in a second setup
+  line 152976, missed_material · b-plan-46-pocket · move 132923 · 17.80 mm left standing above the part · at (-17.03, -63.53, -1.00) · the stock stands up to 17.80 mm above the part's own surface here — at its deepest the part is at z = -18.80 mm and the material is at z = -1.00 mm — and 0% of the 13720.0 mm² region it belongs to is untouched. The nearest pass of `b-plan-46-pocket` runs 0.06 mm from its edge: this is material left between passes. The material is 18.80 mm below the top of the blank and the longest cutter in this job that fits this hole has 8.00 mm of flute, so nothing in this program can bottom it — mount a cutter with more than 18.80 mm of flute that still fits this hole, or take this depth off from the other side in a second setup
+  line 182116, missed_material · hand-b-recess · move 159872 · 6.30 mm left standing above the part · at (-17.48, -2.03, -17.00) · the stock stands up to 6.30 mm above the part's own surface here — at its deepest the part is at z = -23.30 mm and the material is at z = -17.00 mm — and 0% of the 13720.0 mm² region it belongs to is untouched. The nearest pass of `hand-b-recess` runs 0.01 mm from its edge: this is material left between passes. This is the fillet a Ø3.17 mm cutter leaves in a corner of the region: its own radius cannot reach it, so no path with this cutter could have taken it — leave it: a Ø3.17 mm cutter cannot square an internal corner, so this material is what its radius leaves — cut this place with a smaller cutter, or give the design a corner radius this one can reach
+  line 182202, missed_material · hand-b-recess · move 159958 · 6.30 mm left standing above the part · at (-0.83, -17.48, -17.00) · the stock stands up to 6.30 mm above the part's own surface here — at its deepest the part is at z = -23.30 mm and the material is at z = -17.00 mm — and 0% of the 13720.0 mm² region it belongs to is untouched. The nearest pass of `hand-b-recess` runs 0.00 mm from its edge: this is material left between passes. This is the fillet a Ø3.17 mm cutter leaves in a corner of the region: its own radius cannot reach it, so no path with this cutter could have taken it — leave it: a Ø3.17 mm cutter cannot square an internal corner, so this material is what its radius leaves — cut this place with a smaller cutter, or give the design a corner radius this one can reach
+  line 182286, missed_material · hand-b-recess · move 160042 · 6.30 mm left standing above the part · at (17.48, -2.03, -17.00) · the stock stands up to 6.30 mm above the part's own surface here — at its deepest the part is at z = -23.30 mm and the material is at z = -17.00 mm — and 0% of the 13720.0 mm² region it belongs to is untouched. The nearest pass of `hand-b-recess` runs 0.05 mm from its edge: this is material left between passes. The material is 23.30 mm below the top of the blank and the longest cutter in this job that fits this hole has 3.00 mm of flute, so nothing in this program can bottom it — mount a cutter with more than 23.30 mm of flute that still fits this hole, or take this depth off from the other side in a second setup
+  line 182286, missed_material · hand-b-recess · move 160042 · 6.30 mm left standing above the part · at (17.33, -2.48, -17.00) · the stock stands up to 6.30 mm above the part's own surface here — at its deepest the part is at z = -23.30 mm and the material is at z = -17.00 mm — and 0% of the 13720.0 mm² region it belongs to is untouched. The nearest pass of `hand-b-recess` runs 0.01 mm from its edge: this is material left between passes. This is the fillet a Ø3.17 mm cutter leaves in a corner of the region: its own radius cannot reach it, so no path with this cutter could have taken it — leave it: a Ø3.17 mm cutter cannot square an internal corner, so this material is what its radius leaves — cut this place with a smaller cutter, or give the design a corner radius this one can reach
+  line 182290, missed_material · hand-b-recess · move 160046 · 6.30 mm left standing above the part · at (20.63, -2.18, -17.00) · the stock stands up to 6.30 mm above the part's own surface here — at its deepest the part is at z = -23.30 mm and the material is at z = -17.00 mm — and 0% of the 13720.0 mm² region it belongs to is untouched. The nearest pass of `hand-b-recess` runs 0.00 mm from its edge: this is material left between passes. The material is 23.30 mm below the top of the blank and the longest cutter in this job that fits this hole has 3.00 mm of flute, so nothing in this program can bottom it — mount a cutter with more than 23.30 mm of flute that still fits this hole, or take this depth off from the other side in a second setup
+  line 182930, missed_material · hand-b-recess · move 160578 · 6.30 mm left standing above the part · at (20.63, 0.83, -17.00) · the stock stands up to 6.30 mm above the part's own surface here — at its deepest the part is at z = -23.30 mm and the material is at z = -17.00 mm — and 0% of the 13720.0 mm² region it belongs to is untouched. The nearest pass of `hand-b-recess` stops 0.79 mm short of it: no operation covers this part of the region. The material is 23.30 mm below the top of the blank and the longest cutter in this job that fits this hole has 3.00 mm of flute, so nothing in this program can bottom it — mount a cutter with more than 23.30 mm of flute that still fits this hole, or take this depth off from the other side in a second setup
+  line 89, clamp · b-plan-1-face · move 11 · 1.00 mm beside a clamp hole · at (35.00, -86.90, -1.00) · the tool is 1.00 mm below the blank's top and within its own reach of the plate's hole B6 (Ø5.5 mm at x = 35.00, y = -90.00 mm beside the blank), which is a hole a clamp can bolt into: if a clamp is bolted there, this move hits it. An empty hole is nothing to hit, and this check cannot see which holes hold clamps — if a clamp is bolted at that hole, declare it — `cam.keepout.set` with `plate_hole` naming the hole, and the clamp's own diameter and height: the hole supplies the position, this warning about it goes away, and the tool's clearance to the clamp is checked exactly instead. Otherwise keep every move below the blank's top inside the blank: lift this one, or move the clamp to a hole the program does not pass
+  line 89, clamp · b-plan-1-face · move 11 · 1.00 mm beside a clamp hole · at (80.00, -86.90, -1.00) · the tool is 1.00 mm below the blank's top and within its own reach of the plate's hole B7 (Ø5.5 mm at x = 80.00, y = -90.00 mm beside the blank), which is a hole a clamp can bolt into: if a clamp is bolted there, this move hits it. An empty hole is nothing to hit, and this check cannot see which holes hold clamps — if a clamp is bolted at that hole, declare it — `cam.keepout.set` with `plate_hole` naming the hole, and the clamp's own diameter and height: the hole supplies the position, this warning about it goes away, and the tool's clearance to the clamp is checked exactly instead. Otherwise keep every move below the blank's top inside the blank: lift this one, or move the clamp to a hole the program does not pass
+  line 90, clamp · b-plan-1-face · move 12 · 1.00 mm beside a clamp hole · at (-55.00, -86.90, -1.00) · the tool is 1.00 mm below the blank's top and within its own reach of the plate's hole B4 (Ø5.5 mm at x = -55.00, y = -90.00 mm beside the blank), which is a hole a clamp can bolt into: if a clamp is bolted there, this move hits it. An empty hole is nothing to hit, and this check cannot see which holes hold clamps — if a clamp is bolted at that hole, declare it — `cam.keepout.set` with `plate_hole` naming the hole, and the clamp's own diameter and height: the hole supplies the position, this warning about it goes away, and the tool's clearance to the clamp is checked exactly instead. Otherwise keep every move below the blank's top inside the blank: lift this one, or move the clamp to a hole the program does not pass
+  line 90, clamp · b-plan-1-face · move 12 · 1.00 mm beside a clamp hole · at (-10.00, -86.90, -1.00) · the tool is 1.00 mm below the blank's top and within its own reach of the plate's hole B5 (Ø5.5 mm at x = -10.00, y = -90.00 mm beside the blank), which is a hole a clamp can bolt into: if a clamp is bolted there, this move hits it. An empty hole is nothing to hit, and this check cannot see which holes hold clamps — if a clamp is bolted at that hole, declare it — `cam.keepout.set` with `plate_hole` naming the hole, and the clamp's own diameter and height: the hole supplies the position, this warning about it goes away, and the tool's clearance to the clamp is checked exactly instead. Otherwise keep every move below the blank's top inside the blank: lift this one, or move the clamp to a hole the program does not pass
+  line 90, clamp · b-plan-1-face · move 12 · 1.00 mm beside a clamp hole · at (35.00, -86.90, -1.00) · the tool is 1.00 mm below the blank's top and within its own reach of the plate's hole B6 (Ø5.5 mm at x = 35.00, y = -90.00 mm beside the blank), which is a hole a clamp can bolt into: if a clamp is bolted there, this move hits it. An empty hole is nothing to hit, and this check cannot see which holes hold clamps — if a clamp is bolted at that hole, declare it — `cam.keepout.set` with `plate_hole` naming the hole, and the clamp's own diameter and height: the hole supplies the position, this warning about it goes away, and the tool's clearance to the clamp is checked exactly instead. Otherwise keep every move below the blank's top inside the blank: lift this one, or move the clamp to a hole the program does not pass
+  line 90, clamp · b-plan-1-face · move 12 · 1.00 mm beside a clamp hole · at (80.00, -86.90, -1.00) · the tool is 1.00 mm below the blank's top and within its own reach of the plate's hole B7 (Ø5.5 mm at x = 80.00, y = -90.00 mm beside the blank), which is a hole a clamp can bolt into: if a clamp is bolted there, this move hits it. An empty hole is nothing to hit, and this check cannot see which holes hold clamps — if a clamp is bolted at that hole, declare it — `cam.keepout.set` with `plate_hole` naming the hole, and the clamp's own diameter and height: the hole supplies the position, this warning about it goes away, and the tool's clearance to the clamp is checked exactly instead. Otherwise keep every move below the blank's top inside the blank: lift this one, or move the clamp to a hole the program does not pass
+  line 614, clamp · b-plan-1-face · move 536 · 1.00 mm beside a clamp hole · at (-55.00, 87.10, -1.00) · the tool is 1.00 mm below the blank's top and within its own reach of the plate's hole H4 (Ø5.5 mm at x = -55.00, y = 90.00 mm beside the blank), which is a hole a clamp can bolt into: if a clamp is bolted there, this move hits it. An empty hole is nothing to hit, and this check cannot see which holes hold clamps — if a clamp is bolted at that hole, declare it — `cam.keepout.set` with `plate_hole` naming the hole, and the clamp's own diameter and height: the hole supplies the position, this warning about it goes away, and the tool's clearance to the clamp is checked exactly instead. Otherwise keep every move below the blank's top inside the blank: lift this one, or move the clamp to a hole the program does not pass
+  line 614, clamp · b-plan-1-face · move 536 · 1.00 mm beside a clamp hole · at (-10.00, 87.10, -1.00) · the tool is 1.00 mm below the blank's top and within its own reach of the plate's hole H5 (Ø5.5 mm at x = -10.00, y = 90.00 mm beside the blank), which is a hole a clamp can bolt into: if a clamp is bolted there, this move hits it. An empty hole is nothing to hit, and this check cannot see which holes hold clamps — if a clamp is bolted at that hole, declare it — `cam.keepout.set` with `plate_hole` naming the hole, and the clamp's own diameter and height: the hole supplies the position, this warning about it goes away, and the tool's clearance to the clamp is checked exactly instead. Otherwise keep every move below the blank's top inside the blank: lift this one, or move the clamp to a hole the program does not pass
+  line 614, clamp · b-plan-1-face · move 536 · 1.00 mm beside a clamp hole · at (35.00, 87.10, -1.00) · the tool is 1.00 mm below the blank's top and within its own reach of the plate's hole H6 (Ø5.5 mm at x = 35.00, y = 90.00 mm beside the blank), which is a hole a clamp can bolt into: if a clamp is bolted there, this move hits it. An empty hole is nothing to hit, and this check cannot see which holes hold clamps — if a clamp is bolted at that hole, declare it — `cam.keepout.set` with `plate_hole` naming the hole, and the clamp's own diameter and height: the hole supplies the position, this warning about it goes away, and the tool's clearance to the clamp is checked exactly instead. Otherwise keep every move below the blank's top inside the blank: lift this one, or move the clamp to a hole the program does not pass
+  line 614, clamp · b-plan-1-face · move 536 · 1.00 mm beside a clamp hole · at (80.00, 87.10, -1.00) · the tool is 1.00 mm below the blank's top and within its own reach of the plate's hole H7 (Ø5.5 mm at x = 80.00, y = 90.00 mm beside the blank), which is a hole a clamp can bolt into: if a clamp is bolted there, this move hits it. An empty hole is nothing to hit, and this check cannot see which holes hold clamps — if a clamp is bolted at that hole, declare it — `cam.keepout.set` with `plate_hole` naming the hole, and the clamp's own diameter and height: the hole supplies the position, this warning about it goes away, and the tool's clearance to the clamp is checked exactly instead. Otherwise keep every move below the blank's top inside the blank: lift this one, or move the clamp to a hole the program does not pass
+  line 88, clamp · b-plan-1-face · move 10 · 0.94 mm beside a clamp hole · at (35.00, -86.90, -0.94) · the tool is 0.94 mm below the blank's top and within its own reach of the plate's hole B6 (Ø5.5 mm at x = 35.00, y = -90.00 mm beside the blank), which is a hole a clamp can bolt into: if a clamp is bolted there, this move hits it. An empty hole is nothing to hit, and this check cannot see which holes hold clamps — if a clamp is bolted at that hole, declare it — `cam.keepout.set` with `plate_hole` naming the hole, and the clamp's own diameter and height: the hole supplies the position, this warning about it goes away, and the tool's clearance to the clamp is checked exactly instead. Otherwise keep every move below the blank's top inside the blank: lift this one, or move the clamp to a hole the program does not pass
+The program on the card carries these lines in its header. Cut it only if you agree with the override.
+============================================================================================================
+SETUP SHEET  ·  SIDE B OF 2  ·  Main lid · face 451
+============================================================================================================
+Machine    Makera Carvera C1 (Community firmware) (carvera_c1)
+Firmware   community
+Material   Softwood
+Coolant    none — every operation runs dry, so the program writes no M7/M801/M331/M851
+Blank      174.62 × 174.62 × 25.90 mm
+Part       158.83 × 158.83 × 24.90 mm at X +0.00  Y +0.00  Z +1.00 in the blank
+Allowance  0.00 mm above the part's top
+On the bed centre X 180.00 Y 120.00 mm on the 360.00 × 240.00 mm plate; the program's X0 Y0 at X 92.69 Y
+           32.69 mm on the plate
+Clearance  safe Z 15.00 mm · retract Z 20.00 mm · park 25.00 mm   (all above the blank's top)
+
+KEEP-OUTS  (the tool must not enter these)
+------------------------------------------------------------------------------------------------------------
+  bolt head front-leftØ16.00 mm cylinder          margin 1.00 mm
+           `bolt head front-left` — Ø16.00 mm cylinder, from (11.81, 11.81, -3.00) to (27.81, 27.81, 6.00)
+           mm in the blank's frame (X and Y from its bottom-left corner, Z from its top face), held 1.00 mm
+           clear: the tool must not enter it
+  bolt head front-rightØ16.00 mm cylinder          margin 1.00 mm
+           `bolt head front-right` — Ø16.00 mm cylinder, from (146.81, 11.81, -3.00) to (162.81, 27.81,
+           6.00) mm in the blank's frame (X and Y from its bottom-left corner, Z from its top face), held
+           1.00 mm clear: the tool must not enter it
+  bolt head back-rightØ16.00 mm cylinder          margin 1.00 mm
+           `bolt head back-right` — Ø16.00 mm cylinder, from (146.81, 146.81, -3.00) to (162.81, 162.81,
+           6.00) mm in the blank's frame (X and Y from its bottom-left corner, Z from its top face), held
+           1.00 mm clear: the tool must not enter it
+  bolt head back-leftØ16.00 mm cylinder          margin 1.00 mm
+           `bolt head back-left` — Ø16.00 mm cylinder, from (11.81, 146.81, -3.00) to (27.81, 162.81, 6.00)
+           mm in the blank's frame (X and Y from its bottom-left corner, Z from its top face), held 1.00 mm
+           clear: the tool must not enter it
+
+TOOLS · PRESETS
+Each row is the rack's preset for the material — what the cutter is rated for, not necessarily what this
+program runs. The program commands the per-operation figures in OPERATIONS; where they differ, the row below
+shows the program's figure and the note under it names the preset.
+------------------------------------------------------------------------------------------------------------
+SLOT TYPE     DIA mm   SHANK   COLLET  RPM     FEED    PLUNGE   STEPDOWN STEPOVER TOOL
+T1   flat     3.175    3.175   S2      12000   1200    300      2.000    2.000    Spiral O 3.175*25mm
+           o-flute-bits/spiral-o-3-175-25mm · Softwood preset
+T2   flat     2.000    3.175   S2      10000   500     300      1.000    2.000    Spiral O 2*12mm
+           o-flute-bits/spiral-o-2-12mm · Softwood preset
+T3   drill    2.500    3.175   S2      10000   521     300      1.000    2.000    2.5*12mm Drill
+           drill-bits/2-5-12mm-drill · Softwood preset
+      !    T3 is a drill: the library publishes no cutting feed for a drill, so this job feeds at its plunge
+           rate (300 mm/min) — a drill's only cutting motion is the plunge
+T4   flat     1.500    3.175   S2      10000   500     300      1.000    2.000    Spiral O 1.5*8mm
+           o-flute-bits/spiral-o-1-5-8mm · Softwood preset
+T5   flat     1.000    3.175   S2      10000   300     100      0.500    0.500    Spiral O 1*3mm
+           o-flute-bits/spiral-o-1-3mm · Softwood preset
+
+
+NOTES
+------------------------------------------------------------------------------------------------------------
+- the face has 4 loops: the toolpath clears the area they enclose and leaves the holes alone
+
+PROGRAM CHECK  ·  verdict MISSED_MATERIAL
+------------------------------------------------------------------------------------------------------------
+FAIL line 154986, unfinished_allowance · b-plan-47-pocket · move 134935 · 0.25 mm · at (0.00, 0.00, 20.00) ·
+`b-plan-47-pocket` was planned to leave 0.25 mm standing on the wall for a finishing pass, and no operation
+after it comes back to take that off: the program ends with the part over size by that allowance — finish
+the wall `b-plan-47-pocket` roughed: add the finishing pass on another cutter, or set `stock_to_leave: 0` on
+`b-plan-47-pocket` and cut it to size in one pass
+FAIL line 74, missed_material · b-plan-1-face · move 0 · 7.80 mm left standing above the part · at (0.23,
+-17.33, -17.00) · the design has no material here at all — a hole through the part down to z = -24.80 mm,
+its own underside at the hole's rim — but 7.80 mm of stock is still standing over it, and 0% of the 13720.0
+mm² region it belongs to is untouched. No cutting move in `b-plan-1-face` or any other operation reaches
+that depth: nothing in this program was ever going to take it off — give this region an operation that
+clears it: extend the region `b-plan-1-face` was given, or add the operation that was meant to take this
+area down to the part's own surface
+FAIL line 182286, missed_material · hand-b-recess · move 160046 · 6.30 mm left standing above the part · at
+(20.78, -0.23, -17.00) · the stock stands up to 6.30 mm above the part's own surface here — at its deepest
+the part is at z = -23.30 mm and the material is at z = -17.00 mm — and 0% of the 13720.0 mm² region it
+belongs to is untouched. The nearest pass of `hand-b-recess` stops 1.58 mm short of it: no operation covers
+this part of the region — give this region an operation that clears it: extend the region `hand-b-recess`
+was given, or add the operation that was meant to take this area down to the part's own surface
+WARN line 152952, missed_material · b-plan-46-pocket · move 132907 · 17.80 mm left standing above the part ·
+at (-19.43, -69.08, -1.00) · the stock stands up to 17.80 mm above the part's own surface here — at its
+deepest the part is at z = -18.80 mm and the material is at z = -1.00 mm — and 0% of the 13720.0 mm² region
+it belongs to is untouched. The nearest pass of `b-plan-46-pocket` runs 0.05 mm from its edge: this is
+material left between passes. The material is 18.80 mm below the top of the blank and the longest cutter in
+this job that fits this hole has 3.00 mm of flute, so nothing in this program can bottom it — mount a cutter
+with more than 18.80 mm of flute that still fits this hole, or take this depth off from the other side in a
+second setup
+WARN line 152953, missed_material · b-plan-46-pocket · move 132908 · 17.80 mm left standing above the part ·
+at (-23.93, -67.73, -1.00) · the stock stands up to 17.80 mm above the part's own surface here — at its
+deepest the part is at z = -18.80 mm and the material is at z = -1.00 mm — and 0% of the 13720.0 mm² region
+it belongs to is untouched. The nearest pass of `b-plan-46-pocket` stops 0.22 mm short of it: no operation
+covers this part of the region. The material is 18.80 mm below the top of the blank and the longest cutter
+in this job that fits this hole has 3.00 mm of flute, so nothing in this program can bottom it — mount a
+cutter with more than 18.80 mm of flute that still fits this hole, or take this depth off from the other
+side in a second setup
+WARN line 152966, missed_material · b-plan-46-pocket · move 132917 · 17.80 mm left standing above the part ·
+at (-22.88, -62.03, -1.00) · the stock stands up to 17.80 mm above the part's own surface here — at its
+deepest the part is at z = -18.80 mm and the material is at z = -1.00 mm — and 0% of the 13720.0 mm² region
+it belongs to is untouched. The nearest pass of `b-plan-46-pocket` runs 0.01 mm from its edge: this is
+material left between passes. The material is 18.80 mm below the top of the blank and the longest cutter in
+this job that fits this hole has 8.00 mm of flute, so nothing in this program can bottom it — mount a cutter
+with more than 18.80 mm of flute that still fits this hole, or take this depth off from the other side in a
+second setup
+WARN line 152972, missed_material · b-plan-46-pocket · move 132923 · 17.80 mm left standing above the part ·
+at (-17.03, -63.53, -1.00) · the stock stands up to 17.80 mm above the part's own surface here — at its
+deepest the part is at z = -18.80 mm and the material is at z = -1.00 mm — and 0% of the 13720.0 mm² region
+it belongs to is untouched. The nearest pass of `b-plan-46-pocket` runs 0.06 mm from its edge: this is
+material left between passes. The material is 18.80 mm below the top of the blank and the longest cutter in
+this job that fits this hole has 8.00 mm of flute, so nothing in this program can bottom it — mount a cutter
+with more than 18.80 mm of flute that still fits this hole, or take this depth off from the other side in a
+second setup
+WARN line 182112, missed_material · hand-b-recess · move 159872 · 6.30 mm left standing above the part · at
+(-17.48, -2.03, -17.00) · the stock stands up to 6.30 mm above the part's own surface here — at its deepest
+the part is at z = -23.30 mm and the material is at z = -17.00 mm — and 0% of the 13720.0 mm² region it
+belongs to is untouched. The nearest pass of `hand-b-recess` runs 0.01 mm from its edge: this is material
+left between passes. This is the fillet a Ø3.17 mm cutter leaves in a corner of the region: its own radius
+cannot reach it, so no path with this cutter could have taken it — leave it: a Ø3.17 mm cutter cannot square
+an internal corner, so this material is what its radius leaves — cut this place with a smaller cutter, or
+give the design a corner radius this one can reach
+WARN line 182198, missed_material · hand-b-recess · move 159958 · 6.30 mm left standing above the part · at
+(-0.83, -17.48, -17.00) · the stock stands up to 6.30 mm above the part's own surface here — at its deepest
+the part is at z = -23.30 mm and the material is at z = -17.00 mm — and 0% of the 13720.0 mm² region it
+belongs to is untouched. The nearest pass of `hand-b-recess` runs 0.00 mm from its edge: this is material
+left between passes. This is the fillet a Ø3.17 mm cutter leaves in a corner of the region: its own radius
+cannot reach it, so no path with this cutter could have taken it — leave it: a Ø3.17 mm cutter cannot square
+an internal corner, so this material is what its radius leaves — cut this place with a smaller cutter, or
+give the design a corner radius this one can reach
+WARN line 182282, missed_material · hand-b-recess · move 160042 · 6.30 mm left standing above the part · at
+(17.48, -2.03, -17.00) · the stock stands up to 6.30 mm above the part's own surface here — at its deepest
+the part is at z = -23.30 mm and the material is at z = -17.00 mm — and 0% of the 13720.0 mm² region it
+belongs to is untouched. The nearest pass of `hand-b-recess` runs 0.05 mm from its edge: this is material
+left between passes. The material is 23.30 mm below the top of the blank and the longest cutter in this job
+that fits this hole has 3.00 mm of flute, so nothing in this program can bottom it — mount a cutter with
+more than 23.30 mm of flute that still fits this hole, or take this depth off from the other side in a
+second setup
+WARN line 182282, missed_material · hand-b-recess · move 160042 · 6.30 mm left standing above the part · at
+(17.33, -2.48, -17.00) · the stock stands up to 6.30 mm above the part's own surface here — at its deepest
+the part is at z = -23.30 mm and the material is at z = -17.00 mm — and 0% of the 13720.0 mm² region it
+belongs to is untouched. The nearest pass of `hand-b-recess` runs 0.01 mm from its edge: this is material
+left between passes. This is the fillet a Ø3.17 mm cutter leaves in a corner of the region: its own radius
+cannot reach it, so no path with this cutter could have taken it — leave it: a Ø3.17 mm cutter cannot square
+an internal corner, so this material is what its radius leaves — cut this place with a smaller cutter, or
+give the design a corner radius this one can reach
+… and 13 more WARN finding(s), each one listed by `cam.verify`
+3 failure(s) — each one stops a post — and 21 warning(s), which do not
+
+1. lift the blank off, fold it over about the blank's own mid-line — horizontal on the plate, 0.0° from +X —
+and set it back on the plate
+2. re-zero X0 Y0 BY HAND on the blank's new back-left corner, (92.69, 207.31) mm from the plate's front-left
+corner — the corner that was at the front-left before the flip, now the back-left one — the program's zero
+is the blank's corner, not the plate's — and touch Z0 on the new top face: nothing writes or checks that
+origin
+
+Blank      174.62 × 174.62 × 25.90 mm, centre at (180.00, 120.00) mm from the plate's front-left corner
+Set down   corners (92.69, 32.69) (267.31, 32.69) (267.31, 207.31) (92.69, 207.31) mm on the plate
+Flip       fold about the blank's own mid-line — horizontal on the plate, 0.0° from +X: the blank lands
+           mirrored front-to-back: Y mirrors and X stays
+Starts from setup a's cut stock, 174.62 × 174.62 × 25.90 mm, turned over about the blank's own mid-line —
+            horizontal on the plate, 0.0° from +X: the face this setup cuts is the one that lay on the
+            plate, and the material under it is what setup a left standing
+Holding    clamps; nothing is pinned, so the zero below is the registration
+
+MANUAL — THE RE-ZERO IS YOURS: the software cannot touch this off, and nothing checks it
+Zero       BY HAND — nothing here writes or checks this origin: touch X0 Y0 on the blank's new back-left
+           corner, (92.69, 207.31) mm from the plate's front-left corner — the corner that was at the
+           front-left before the flip, now the back-left one. Every X and Y in this program is measured from
+           it
+Z          BY HAND, on the machine: touch Z0 on the new top face — the face that was on the plate. It stands
+           at the same machine Z as the first side's top face (the same blank on the same plate), so the
+           numbers should agree; touch it anyway. Every Z in this program is measured from it, the deepest
+           23.300 mm below
+
+ZERO FROM THE ANCHORS ON THIS SIDE  (type these in the controller's zero entry)
+------------------------------------------------------------------------------------------------------------
+           anchor 1 · front-left — its L-bracket corner at X 6.50 Y 11.00 mm on the plate; type X Offset
+           +86.188 Y Offset +196.312 mm in the controller's zero entry (work zero at X 92.69 Y 207.31 mm on
+           the plate)
+           anchor 2 · middle — its L-bracket corner at X 96.50 Y 56.65 mm on the plate; type X Offset -3.812
+           Y Offset +150.662 mm in the controller's zero entry (work zero at X 92.69 Y 207.31 mm on the
+           plate)
+
+SIDE B OPERATIONS  (run order)
+------------------------------------------------------------------------------------------------------------
+#  OP        TOOL  FACE  DEPTH mm  RPM    FEED   PLUNGE  STEPDOWN  STEPOVER  LEAVE   TIME     ID
+1  face      T1    451   1.000     12000  1200   300     2.000     2.000     0.000   20m 46s  b-plan-1-face
+   `-      why: the blank's top stands above `Main lid`'s face 42, so a facing pass takes 1.00 mm off it
+           with T1 (Ø3.175 Spiral O 3.175*25mm) — 721 mm² of material over the part, before anything is cut
+           into it.
+2  trace     T1    42    7.400     12000  1200   300     2.000     2.000     0.000   11m 03s  hand-b-rib-tops
+3  pocket    T1    44    7.400     12000  1200   300     2.000     2.000     0.000   17m 31s  b-plan-2-pocket
+   `-      why: face 44 is a level of the part 7.40 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 4002 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+4  pocket    T1    319   15.500    12000  1200   300     2.000     2.000     0.000   1m 43s   b-plan-3-pocket
+   `-      why: face 319 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 93 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+5  pocket    T1    208   15.500    12000  1200   300     2.000     2.000     0.000   1m 43s   b-plan-4-pocket
+   `-      why: face 208 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 93 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+6  pocket    T1    247   15.500    12000  1200   300     2.000     2.000     0.000   1m 41s   b-plan-5-pocket
+   `-      why: face 247 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 82 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+7  pocket    T1    181   15.500    12000  1200   300     2.000     2.000     0.000   1m 42s   b-plan-6-pocket
+   `-      why: face 181 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 93 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+8  pocket    T1    328   15.500    12000  1200   300     2.000     2.000     0.000   1m 41s   b-plan-7-pocket
+   `-      why: face 328 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 93 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+9  pocket    T1    233   15.500    12000  1200   300     2.000     2.000     0.000   1m 40s   b-plan-8-pocket
+   `-      why: face 233 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 82 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+10 pocket    T1    310   15.500    12000  1200   300     2.000     2.000     0.000   1m 42s   b-plan-9-pocket
+   `-      why: face 310 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 93 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+11 pocket    T1    261   15.500    12000  1200   300     2.000     2.000     0.000   1m 41s   b-plan-10-pocket
+   `-      why: face 261 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 82 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+12 pocket    T1    78    15.500    12000  1200   300     2.000     2.000     0.000   1m 45s   b-plan-11-pocket
+   `-      why: face 78 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 110 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+13 pocket    T1    120   15.500    12000  1200   300     2.000     2.000     0.000   1m 45s   b-plan-12-pocket
+   `-      why: face 120 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 110 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+14 pocket    T1    151   15.500    12000  1200   300     2.000     2.000     0.000   1m 45s   b-plan-13-pocket
+   `-      why: face 151 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 110 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+15 pocket    T1    46    15.500    12000  1200   300     2.000     2.000     0.000   1m 46s   b-plan-14-pocket
+   `-      why: face 46 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 110 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+16 pocket    T1    81    15.500    12000  1200   300     2.000     2.000     0.000   1m 46s   b-plan-15-pocket
+   `-      why: face 81 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 110 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+17 pocket    T1    92    15.500    12000  1200   300     2.000     2.000     0.000   1m 45s   b-plan-16-pocket
+   `-      why: face 92 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 110 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+18 pocket    T1    95    15.500    12000  1200   300     2.000     2.000     0.000   1m 44s   b-plan-17-pocket
+   `-      why: face 95 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 110 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+19 pocket    T1    123   15.500    12000  1200   300     2.000     2.000     0.000   1m 44s   b-plan-18-pocket
+   `-      why: face 123 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 110 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+20 pocket    T1    141   15.500    12000  1200   300     2.000     2.000     0.000   1m 46s   b-plan-19-pocket
+   `-      why: face 141 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 110 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+21 pocket    T1    148   15.500    12000  1200   300     2.000     2.000     0.000   1m 44s   b-plan-20-pocket
+   `-      why: face 148 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 110 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+22 pocket    T1    158   15.500    12000  1200   300     2.000     2.000     0.000   1m 45s   b-plan-21-pocket
+   `-      why: face 158 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 110 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+23 pocket    T1    57    15.500    12000  1200   300     2.000     2.000     0.000   1m 45s   b-plan-22-pocket
+   `-      why: face 57 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 110 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+24 pocket    T1    64    15.500    12000  1200   300     2.000     2.000     0.000   1m 45s   b-plan-23-pocket
+   `-      why: face 64 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 110 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+25 pocket    T1    67    15.500    12000  1200   300     2.000     2.000     0.000   1m 45s   b-plan-24-pocket
+   `-      why: face 67 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 110 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+26 pocket    T1    134   15.500    12000  1200   300     2.000     2.000     0.000   1m 46s   b-plan-25-pocket
+   `-      why: face 134 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 110 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+27 pocket    T1    109   15.500    12000  1200   300     2.000     2.000     0.000   1m 45s   b-plan-26-pocket
+   `-      why: face 109 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 110 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+28 pocket    T1    169   15.500    12000  1200   300     2.000     2.000     0.000   1m 44s   b-plan-27-pocket
+   `-      why: face 169 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 110 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+29 pocket    T1    102   15.500    12000  1200   300     2.000     2.000     0.000   1m 45s   b-plan-28-pocket
+   `-      why: face 102 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 110 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+30 pocket    T1    303   15.500    12000  1200   300     2.000     2.000     0.000   1m 40s   b-plan-29-pocket
+   `-      why: face 303 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 82 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+31 pocket    T1    268   15.500    12000  1200   300     2.000     2.000     0.000   1m 40s   b-plan-30-pocket
+   `-      why: face 268 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 82 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+32 pocket    T1    226   15.500    12000  1200   300     2.000     2.000     0.000   1m 42s   b-plan-31-pocket
+   `-      why: face 226 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 82 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+33 pocket    T1    172   15.500    12000  1200   300     2.000     2.000     0.000   1m 43s   b-plan-32-pocket
+   `-      why: face 172 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 93 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+34 pocket    T1    296   15.500    12000  1200   300     2.000     2.000     0.000   1m 41s   b-plan-33-pocket
+   `-      why: face 296 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 82 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+35 pocket    T1    275   15.500    12000  1200   300     2.000     2.000     0.000   1m 40s   b-plan-34-pocket
+   `-      why: face 275 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 82 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+36 pocket    T1    217   15.500    12000  1200   300     2.000     2.000     0.000   1m 43s   b-plan-35-pocket
+   `-      why: face 217 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 93 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+37 pocket    T1    346   15.500    12000  1200   300     2.000     2.000     0.000   1m 43s   b-plan-36-pocket
+   `-      why: face 346 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 93 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+38 pocket    T1    289   15.500    12000  1200   300     2.000     2.000     0.000   1m 40s   b-plan-37-pocket
+   `-      why: face 289 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 82 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+39 pocket    T1    282   15.500    12000  1200   300     2.000     2.000     0.000   1m 40s   b-plan-38-pocket
+   `-      why: face 282 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 82 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+40 pocket    T1    199   15.500    12000  1200   300     2.000     2.000     0.000   1m 42s   b-plan-39-pocket
+   `-      why: face 199 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 93 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+41 pocket    T1    190   15.500    12000  1200   300     2.000     2.000     0.000   1m 42s   b-plan-40-pocket
+   `-      why: face 190 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 93 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+42 pocket    T1    254   15.500    12000  1200   300     2.000     2.000     0.000   1m 40s   b-plan-41-pocket
+   `-      why: face 254 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 82 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+43 pocket    T1    355   15.500    12000  1200   300     2.000     2.000     0.000   1m 42s   b-plan-42-pocket
+   `-      why: face 355 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 93 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+44 pocket    T1    240   15.500    12000  1200   300     2.000     2.000     0.000   1m 41s   b-plan-43-pocket
+   `-      why: face 240 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 82 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+45 pocket    T1    337   15.500    12000  1200   300     2.000     2.000     0.000   1m 43s   b-plan-44-pocket
+   `-      why: face 337 is a level of the part 15.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 93 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+46 pocket    T1    368   17.000    12000  1200   300     2.000     2.000     0.000   26m 06s  b-plan-45-pocket
+   `-      why: face 368 is a level of the part 17.00 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 3395 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+47 pocket    T1    441   18.800    12000  1200   300     2.000     2.000     0.000   1m 55s   b-plan-46-pocket
+   `-      why: face 441 is a level of the part 18.80 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 49 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+48 contour   T1    42    9.900     12000  1200   300     2.000     2.000     0.000   36s      hand-b-bore-wall-finish
+49 pocket    T1    42    9.900     12000  1200   300     2.000     2.000     0.250   3m 44s   b-plan-47-pocket
+   `-      why: loop 2 is a closed opening of 1403 mm², with no floor of its own, cut through to 9.90 mm
+           below the top of the blank (which is 0.00 mm below the surface at z = -17.00 mm the rows ahead
+           leave), so it is roughed — leaving 0.25 mm standing on the wall for the finishing pass after it —
+           with T1 (Ø3.175 Spiral O 3.175*25mm).
+50 pocket    T1    27    23.300    12000  1200   300     2.000     2.000     0.000   5m 52s   hand-b-recess
+51 trace     T1    42    17.100    12000  1200   300     2.000     2.000     0.000   4m 08s   hand-b-outline-under
+
+SIDE B RESUME POINTS  (pause · jog Z up · MDI `goto N` · resume)
+------------------------------------------------------------------------------------------------------------
+LINE    OPERATION                 TOOL    WHAT RUNS FROM THERE
+77      b-plan-1-face             T1      goto 77 → b-plan-1-face (T1)
+616     hand-b-rib-tops           T1      goto 616 → hand-b-rib-tops (T1)
+13218   b-plan-2-pocket           T1      goto 13218 → b-plan-2-pocket (T1)
+50740   b-plan-3-pocket           T1      goto 50740 → b-plan-3-pocket (T1)
+51470   b-plan-4-pocket           T1      goto 51470 → b-plan-4-pocket (T1)
+52200   b-plan-5-pocket           T1      goto 52200 → b-plan-5-pocket (T1)
+53146   b-plan-6-pocket           T1      goto 53146 → b-plan-6-pocket (T1)
+53852   b-plan-7-pocket           T1      goto 53852 → b-plan-7-pocket (T1)
+54558   b-plan-8-pocket           T1      goto 54558 → b-plan-8-pocket (T1)
+55488   b-plan-9-pocket           T1      goto 55488 → b-plan-9-pocket (T1)
+56250   b-plan-10-pocket          T1      goto 56250 → b-plan-10-pocket (T1)
+57244   b-plan-11-pocket          T1      goto 57244 → b-plan-11-pocket (T1)
+57782   b-plan-12-pocket          T1      goto 57782 → b-plan-12-pocket (T1)
+58336   b-plan-13-pocket          T1      goto 58336 → b-plan-13-pocket (T1)
+58866   b-plan-14-pocket          T1      goto 58866 → b-plan-14-pocket (T1)
+59364   b-plan-15-pocket          T1      goto 59364 → b-plan-15-pocket (T1)
+59926   b-plan-16-pocket          T1      goto 59926 → b-plan-16-pocket (T1)
+60472   b-plan-17-pocket          T1      goto 60472 → b-plan-17-pocket (T1)
+61042   b-plan-18-pocket          T1      goto 61042 → b-plan-18-pocket (T1)
+61500   b-plan-19-pocket          T1      goto 61500 → b-plan-19-pocket (T1)
+62046   b-plan-20-pocket          T1      goto 62046 → b-plan-20-pocket (T1)
+62592   b-plan-21-pocket          T1      goto 62592 → b-plan-21-pocket (T1)
+63154   b-plan-22-pocket          T1      goto 63154 → b-plan-22-pocket (T1)
+63612   b-plan-23-pocket          T1      goto 63612 → b-plan-23-pocket (T1)
+64158   b-plan-24-pocket          T1      goto 64158 → b-plan-24-pocket (T1)
+64688   b-plan-25-pocket          T1      goto 64688 → b-plan-25-pocket (T1)
+65186   b-plan-26-pocket          T1      goto 65186 → b-plan-26-pocket (T1)
+65708   b-plan-27-pocket          T1      goto 65708 → b-plan-27-pocket (T1)
+66262   b-plan-28-pocket          T1      goto 66262 → b-plan-28-pocket (T1)
+66784   b-plan-29-pocket          T1      goto 66784 → b-plan-29-pocket (T1)
+67754   b-plan-30-pocket          T1      goto 67754 → b-plan-30-pocket (T1)
+68644   b-plan-31-pocket          T1      goto 68644 → b-plan-31-pocket (T1)
+69566   b-plan-32-pocket          T1      goto 69566 → b-plan-32-pocket (T1)
+70304   b-plan-33-pocket          T1      goto 70304 → b-plan-33-pocket (T1)
+71266   b-plan-34-pocket          T1      goto 71266 → b-plan-34-pocket (T1)
+72196   b-plan-35-pocket          T1      goto 72196 → b-plan-35-pocket (T1)
+72926   b-plan-36-pocket          T1      goto 72926 → b-plan-36-pocket (T1)
+73712   b-plan-37-pocket          T1      goto 73712 → b-plan-37-pocket (T1)
+74634   b-plan-38-pocket          T1      goto 74634 → b-plan-38-pocket (T1)
+75612   b-plan-39-pocket          T1      goto 75612 → b-plan-39-pocket (T1)
+76326   b-plan-40-pocket          T1      goto 76326 → b-plan-40-pocket (T1)
+77024   b-plan-41-pocket          T1      goto 77024 → b-plan-41-pocket (T1)
+77978   b-plan-42-pocket          T1      goto 77978 → b-plan-42-pocket (T1)
+78724   b-plan-43-pocket          T1      goto 78724 → b-plan-43-pocket (T1)
+79718   b-plan-44-pocket          T1      goto 79718 → b-plan-44-pocket (T1)
+80432   b-plan-45-pocket          T1      goto 80432 → b-plan-45-pocket (T1)
+152407  b-plan-46-pocket          T1      goto 152407 → b-plan-46-pocket (T1)
+152989  hand-b-bore-wall-finish   T1      goto 152989 → hand-b-bore-wall-finish (T1)
+154989  b-plan-47-pocket          T1      goto 154989 → b-plan-47-pocket (T1)
+168881  hand-b-recess             T1      goto 168881 → hand-b-recess (T1)
+182935  hand-b-outline-under      T1      goto 182935 → hand-b-outline-under (T1)
+DEEPEST Z on side B 23.300 mm below the top of the blank   ·   ESTIMATE 2h 43m

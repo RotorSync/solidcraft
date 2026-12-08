@@ -1,0 +1,1473 @@
+//! The program read back off its own text: the check that gates on the file, not the plan.
+//!
+//! `cam.verify` walks the toolpath IR. The post then renders that IR to G-code, and until this
+//! module nothing re-read the text: every decision between the two — which axes a block names,
+//! where a rapid was split, what the work zero subtracted, whether an arc came out as `G2` or as
+//! a chain of chords, which `M6` loaded which tool, which `M3` set what speed — was unverified, so
+//! the check everything else stands on was inspecting the wrong artifact.
+//!
+//! This module closes that gap in the three steps the analysis calls for
+//! (`solidcraft-refs/research/open-source-cam.md` G1):
+//!
+//! 1. [`read`] parses our own posted text into the same kind of thing the plan is: absolute motion
+//!    in the post's work frame, one entry per motion block, with the file line it came from. It is
+//!    a reader for the dialect this build writes, not a G-code interpreter: a word or a block it
+//!    cannot read is said out loud ([`Readback::unreadable`]) rather than skipped.
+//! 2. [`round_trip`] holds the text to the document the post was given — every planned segment
+//!    carried by a move at the same place, every move in the file either a planned segment's or one
+//!    of the post's own declared scaffolds (a lift to the safe plane, the traverse at it, the
+//!    retract, the tool-change park). A mismatch names the file line, the block and the planned
+//!    move.
+//! 3. [`program_of`] rebuilds a [`Program`] from the text, so the existing verify pass runs on the
+//!    file: a gouge, a collision, a rapid through standing material, a cut past the table or a
+//!    spindle stopped in a cut is then found in the program that will be sent, not in the plan it
+//!    was meant to become.
+//!
+//! What this does **not** do, said plainly because the difference matters: it does not re-derive
+//! the post's decisions. It checks the ones that change what the machine does — where the tool
+//! goes, how fast, with which cutter, and whether an arc stayed an arc — and it accepts exactly the
+//! scaffolding the post documents itself as adding (`post::program`), no more. A checker that
+//! reproduced the post would agree with it by construction, which is the bug this module exists to
+//! make impossible.
+//!
+//! # The frame
+//!
+//! The document is in the **stock** frame (X/Y centred on the blank, Z = 0 at its top, cutting
+//! negative); the file is in the **work** frame (`work = stock − zero`, and every Z lifted by an air
+//! cut's millimetres). [`Frame`] is the subtraction, and it is a field of the post rather than a
+//! fact about a machine, so every file position is read back through it. A bug in the post's offset
+//! subtraction therefore shows up as a move that is not where the plan put it — the class of error
+//! that used to reach the machine unremarked.
+//!
+//! # Arcs
+//!
+//! The IR carries real arcs and the post writes them two ways, chosen by the machine profile:
+//! `G2`/`G3` with `I`/`J` (real interpolation) or a chain of `G1` chords at the profile's tolerance.
+//! Both are checked here against the planned arc's own centre, radius and sweep, and **neither is
+//! turned into the other**: a `G2` whose centre or direction is wrong is a fault, and a chord chain
+//! that leaves the arc by more than the tolerance is a fault too. [`program_of`] chords an arc only
+//! because the simulator walks straight runs — that chain is the simulator's rendering of a circle
+//! the file has already been proved to carry, and the file's own `G2`/`G3` stays what it is.
+
+use cam_post::emit::{ArcMode, CHORD_TOLERANCE_MM, Frame};
+use cam_post::model::{Settings, Toolpath, trim_num};
+use cam_post::spindle::SpindleWord;
+
+use crate::cmd::cam_verify::{Program, SpindleAt, VerifyMove};
+
+/// How far, mm, a re-parsed position may sit from the planned one and still be the same position.
+///
+/// The program writes every coordinate at three decimals (`post::emit::coord`) and an arc's `I`/`J`
+/// the same way, so a position read back can be half a micron from the one that was planned; the
+/// work zero is subtracted before that rounding, so its own error is in the same half micron. 1.6 µm
+/// is that half micron three times over, and two orders of magnitude under the 0.05 mm the machine
+/// repeats to: a post error worth failing on is far larger.
+pub const POS_TOL_MM: f64 = 0.0016;
+
+/// How far, mm/min a feed rate may differ from the planned one. `post::emit::feed` writes whole
+/// rates as integers and the rest to three decimals, so a rate is exact to 1e-3 mm/min.
+pub const RATE_TOL_MM_MIN: f64 = 1e-3;
+
+/// Where an operation that names no `safe_z` flies between cuts: the post's own default
+/// (`post::carvera::DEFAULT_SAFE_Z`).
+pub const DEFAULT_SAFE_Z: f64 = 5.0;
+
+/// Where an operation that names no `retract_z` retreats to: the post's own default
+/// (`post::carvera::DEFAULT_RETRACT_Z`).
+pub const DEFAULT_RETRACT_Z: f64 = 10.0;
+
+/// What a motion block does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    /// `G0`.
+    Rapid,
+    /// `G1`.
+    Feed,
+    /// `G2` (clockwise) or `G3`, with its centre in the work frame's XY.
+    Arc { centre: [f64; 2], clockwise: bool },
+}
+
+/// One motion block of the file: where it starts and ends, how, at what rate, with which cutter.
+#[derive(Clone, Debug)]
+pub struct Move {
+    /// The line the block is on, 1-based: what a finding names.
+    pub line: usize,
+    /// Where it starts, or `None` for the first move of the program and the first after a block
+    /// that moved the machine in coordinates this reader does not follow: the program does not
+    /// record where the tool was before it, exactly as the plan's first move does not.
+    pub from: Option<[f64; 3]>,
+    /// Where it ends, in the work frame.
+    pub to: [f64; 3],
+    pub kind: Kind,
+    /// The rate the move runs at, mm/min: the `F` on the block, or the one in force. `None` on a
+    /// rapid, which never carries one, and on a feed before any rate was set.
+    pub feed: Option<f64>,
+    /// The ATC slot in the spindle when the move runs: the `T` word of the last `M6`.
+    pub slot: i64,
+}
+
+/// One `A`/`B`/`C` word: the 4th axis's index.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IndexWord {
+    pub line: usize,
+    pub letter: char,
+    pub value: f64,
+    /// True when the word follows the machine-coordinate park the post writes before turning the
+    /// part (`G53 G0 Y… Z…`), which is the only place a program may write one.
+    pub after_park: bool,
+}
+
+/// A line, and what is wrong with it, in the operator's words.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Said {
+    pub line: usize,
+    pub what: String,
+}
+
+impl Said {
+    /// `line 2147: …`, the form every fault uses.
+    #[must_use]
+    pub fn line_text(&self) -> String {
+        format!("line {}: {}", self.line, self.what)
+    }
+}
+
+/// The program as the file states it.
+#[derive(Clone, Debug, Default)]
+pub struct Readback {
+    /// Every motion block that ends where all three axes are known, in file order.
+    pub moves: Vec<Move>,
+    /// Lines the file has.
+    pub lines: usize,
+    /// `G2`/`G3` blocks.
+    pub arcs: usize,
+    /// The slots the file loaded, in the order it loaded them.
+    pub slots: Vec<i64>,
+    /// The lines that changed tool, with the slot each loaded.
+    pub tool_changes: Vec<Said>,
+    /// Every 4th-axis word.
+    pub indexes: Vec<IndexWord>,
+    /// The spindle words, at the move index each takes effect before.
+    pub spindle: Vec<SpindleAt>,
+    /// `G43`, `G49`, `G41`, `G42`: length and cutter compensation, which this machine does not
+    /// implement in the program. A `G43 H…` is either ignored — the tool then drives to the wrong
+    /// height — or halts; either way the file is not the program that was planned.
+    pub forbidden: Vec<Said>,
+    /// Blocks that move the machine in coordinates this reader does not follow: `G53` (machine
+    /// coordinates), `G38.2` (a probe), `G91` (relative), and the parameter lines of a zeroing
+    /// routine. They are counted, never judged — the plan has no move in them either.
+    pub machine_blocks: usize,
+    /// Lines this build cannot read. A reader that skips what it does not understand cannot say a
+    /// file is the program that was planned.
+    pub unreadable: Vec<Said>,
+}
+
+impl Readback {
+    /// The faults the text carries on its own, before any comparison with the plan.
+    ///
+    /// These are the assertions the card holds the *emitted text* to: no `G43`/`G49`/`G41`/`G42`,
+    /// and no 4th-axis word outside the park that precedes an index. The stray-word rule is the
+    /// same one the post's own `validate` enforces on the document (an `A` word can only come from
+    /// a declared rotary), applied to the bytes — so the two agree by construction, and a post that
+    /// started writing one without the park is caught here.
+    #[must_use]
+    pub fn faults(&self) -> Vec<Said> {
+        let mut out = self.forbidden.clone();
+        out.extend(self.unreadable.iter().cloned());
+        for w in &self.indexes {
+            if !w.after_park {
+                out.push(Said {
+                    line: w.line,
+                    what: format!(
+                        "`{}{}` is a 4th-axis word outside an index block: the post writes one only after the \
+                         machine-coordinate park that clears the chuck, so this one would turn the part mid-cut",
+                        w.letter,
+                        trim_num(w.value)
+                    ),
+                });
+            }
+        }
+        out
+    }
+}
+
+/// The document a file was posted from, and the post's own settings, as the comparison needs them.
+#[derive(Clone, Copy, Debug)]
+pub struct Posted<'a> {
+    pub doc: &'a Toolpath,
+    pub frame: Frame,
+    pub arcs: ArcMode,
+    /// The height a tool change and the end of the program park at, mm above the stock top
+    /// (`post::carvera::Z_CHANGE`, raised to the job's own clearance).
+    pub z_change: f64,
+    /// The air cut's lift, mm. 0 for the program that cuts.
+    pub lift: f64,
+}
+
+impl Posted<'_> {
+    /// A work-frame position as the document states it: the zero added back and the air cut's lift
+    /// taken off.
+    fn stock(&self, p: [f64; 3]) -> [f64; 3] {
+        [p[0] - self.frame.dx, p[1] - self.frame.dy, p[2] - self.frame.dz - self.lift]
+    }
+
+    /// A stock-frame height as the file writes it.
+    fn work_z(&self, z: f64) -> f64 {
+        self.frame.z(z) + self.lift
+    }
+}
+
+/// What the comparison found: which file move carries each planned segment, which operation each
+/// file move belongs to, and every place the two disagree.
+#[derive(Clone, Debug, Default)]
+pub struct Trip {
+    /// One entry per segment of the document, in program order: the index of the file move that
+    /// carries it. `None` for a segment that moves nowhere (the emitter writes no block for it).
+    pub carried: Vec<Option<usize>>,
+    /// The operation each file move belongs to, as an index into [`Toolpath::operations`]. A
+    /// scaffold move belongs to the operation it stands in.
+    pub op_of: Vec<usize>,
+    /// Where the file and the plan disagree, each naming the line and the move.
+    pub faults: Vec<String>,
+    /// Planned segments, for the reply's own count.
+    pub segments: usize,
+}
+
+impl Trip {
+    /// True when every planned move is in the file and the file moves nothing the plan did not.
+    #[must_use]
+    pub fn ok(&self) -> bool {
+        self.faults.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------------------------
+
+/// Read the file: every motion block, the words that decide what the machine does, and every line
+/// this build could not read.
+#[must_use]
+pub fn read(text: &str) -> Readback {
+    let mut rb = Readback::default();
+    let mut pos = Pos::default();
+    let mut rate: Option<f64> = None;
+    let mut slot = 0_i64;
+    let mut parked = false;
+    let mut last_word: Option<usize> = None;
+    for (i, raw) in text.lines().enumerate() {
+        rb.lines += 1;
+        let line = i + 1;
+        let code = code_of(raw);
+        if code.trim().is_empty() {
+            continue;
+        }
+        // A controller parameter, a dollar verb or an expression: the lines a zeroing routine and
+        // the in-file probe block are made of. They are the machine's own words, not this
+        // dialect's, and this reader does not follow the machine through them — a register holds a
+        // probe hit the file does not contain — so they are counted as what they are, and the
+        // work-frame position is forgotten rather than guessed. The expression is not only at the
+        // head of the block: the zero itself is written `G10 L2 P0 X[[#101+#102]/2] Y[…]/2`, and
+        // the post writes no arithmetic anywhere but here.
+        if code.contains(['[', '#', '$']) {
+            rb.machine_blocks += 1;
+            pos = Pos::default();
+            continue;
+        }
+        let words = match lex(&code) {
+            Ok(w) => w,
+            Err(why) => {
+                // A line with a controller variable, an expression or a dollar verb: the zeroing
+                // routine and the in-file probe block are made of these, and this reader does not
+                // follow the machine through them. Say where, and forget the position: what the
+                // machine's own block did is not a work-frame move.
+                rb.unreadable.push(Said { line, what: why });
+                rb.machine_blocks += 1;
+                pos = Pos::default();
+                continue;
+            }
+        };
+        let mut motions: Vec<f64> = Vec::new();
+        let mut machine_coords = false;
+        let mut relative = false;
+        let mut dwell = false;
+        let mut tool = None;
+        let mut spindle_on = false;
+        let mut spindle_off = false;
+        let mut end = false;
+        let mut i_word: Option<f64> = None;
+        let mut j_word: Option<f64> = None;
+        let mut index_word: Option<(char, f64)> = None;
+        let mut axe = [None, None, None];
+        let mut f_word: Option<f64> = None;
+        let mut s_word: Option<f64> = None;
+        for w in &words {
+            match w.letter {
+                'G' => {
+                    let g = w.num;
+                    if near(g, 0.0) || near(g, 1.0) || near(g, 2.0) || near(g, 3.0) {
+                        motions.push(g);
+                    } else if near(g, 43.0) || near(g, 49.0) || near(g, 41.0) || near(g, 42.0) {
+                        rb.forbidden.push(Said {
+                            line,
+                            what: format!(
+                                "`G{}` is not this machine's G-code: length and cutter compensation are firmware-side \
+                                 here (`M6`/`M491`), so a program that selects one is ignored at best — the tool \
+                                 drives to the wrong height — and a halt at worst",
+                                trim_num(g)
+                            ),
+                        });
+                    } else if near(g, 53.0) || near(g, 38.2) || near(g, 10.0) {
+                        machine_coords = true;
+                    } else if near(g, 91.0) {
+                        relative = true;
+                    } else if near(g, 4.0) {
+                        dwell = true;
+                    } else if near(g, 17.0) || near(g, 21.0) || near(g, 54.0) || near(g, 90.0) || near(g, 94.0) {
+                        // Modal setup, and the only ones a program of ours writes.
+                    } else {
+                        rb.unreadable.push(Said { line, what: format!("`G{}` is a code this build does not read", trim_num(g)) });
+                    }
+                }
+                'M' => {
+                    if near(w.num, 6.0) {
+                        // A tool change: the `T` word on the same block names the slot.
+                    } else if near(w.num, 3.0) || near(w.num, 4.0) {
+                        spindle_on = true;
+                    } else if near(w.num, 5.0) {
+                        spindle_off = true;
+                    } else if near(w.num, 2.0) || near(w.num, 30.0) {
+                        end = true;
+                    }
+                    // Every other M word is a machine command this check has nothing to say about
+                    // (the in-file probe's `M493.2`), or one the post never writes.
+                }
+                'T' => tool = Some(w.num),
+                'X' => axe[0] = Some(w.num),
+                'Y' => axe[1] = Some(w.num),
+                'Z' => axe[2] = Some(w.num),
+                'A' | 'B' | 'C' => index_word = Some((w.letter, w.num)),
+                'I' => i_word = Some(w.num),
+                'J' => j_word = Some(w.num),
+                'F' => f_word = Some(w.num),
+                'S' => s_word = Some(w.num),
+                // `K`, `P`, `L`, `R` and the rest are operands of blocks this check does not act
+                // on (a dwell, a work-offset write). Ignored on purpose.
+                _ => {}
+            }
+        }
+        if let Some(t) = tool {
+            let n = slot_number(t);
+            if !rb.slots.contains(&n) {
+                rb.slots.push(n);
+            }
+            slot = n;
+            rb.tool_changes.push(Said { line, what: format!("`M6 T{}` loads the slot", trim_num(t)) });
+        }
+        if end {
+            // `M2`/`M30`: the program ends here.
+            continue;
+        }
+        if let Some((letter, value)) = index_word {
+            rb.indexes.push(IndexWord { line, letter, value, after_park: parked });
+        }
+        if machine_coords || relative {
+            // The machine moved in its own coordinates (a park, a probe, a relative nudge): the
+            // work-frame position is not known after it, and the post says so by forgetting it
+            // (`Emitter::forget_position`).
+            rb.machine_blocks += 1;
+            pos = Pos::default();
+            parked = machine_coords;
+            continue;
+        }
+        parked = false;
+        let motion = motions.last().copied();
+        if let Some(f) = f_word {
+            if motion == Some(0.0) {
+                rb.unreadable.push(Said { line, what: "a `G0` block carries an `F` word: a rapid never carries a feed rate".to_string() });
+            } else {
+                rate = Some(f);
+            }
+        }
+        let Some(motion) = motion else {
+            // A block with no motion code: a spindle word, a dwell, a header comment's line.
+            if dwell && let Some(prev) = last_word.and_then(|k| rb.spindle.get_mut(k)) {
+                prev.word.dwell_s = s_word.unwrap_or(0.0);
+            }
+            if spindle_on {
+                rb.spindle.push(SpindleAt {
+                    at_move: rb.moves.len(),
+                    word: SpindleWord { op: None, on: true, clockwise: true, rpm: s_word.unwrap_or(0.0), dwell_s: 0.0 },
+                });
+                last_word = Some(rb.spindle.len() - 1);
+            } else if spindle_off {
+                rb.spindle
+                    .push(SpindleAt { at_move: rb.moves.len(), word: SpindleWord { op: None, on: false, clockwise: true, rpm: 0.0, dwell_s: 0.0 } });
+                last_word = Some(rb.spindle.len() - 1);
+            }
+            continue;
+        };
+        if axe.iter().all(Option::is_none) {
+            // A motion code with **no axis word**. `G1 F800` is the dialect's own way of writing a
+            // speed change with the tool standing still, and it moves nothing: reading it as a move
+            // to the position it already holds gives the simulator a blot — a zero-length cut at
+            // the depth the tool happens to be at — which the check rightly calls a gouge the plan
+            // has no move for. The rate is set above, which is the whole content of the block.
+            //
+            // `G2 I… J…` with no axis word is **not** that: by the dialect's own rule its end point
+            // is the point it starts from, so it is a full circle, and that is how the bore's helix
+            // is written (a turn at depth, then a step). Dropping it makes the post's own arcs look
+            // like straight moves to everything downstream.
+            let whole_turn = !near(motion, 0.0) && !near(motion, 1.0) && i_word.is_some() && j_word.is_some();
+            if !whole_turn {
+                continue;
+            }
+        }
+        if spindle_on {
+            // `M3 S…` on the same block as a motion code: the spindle word takes effect before it.
+            rb.spindle.push(SpindleAt {
+                at_move: rb.moves.len(),
+                word: SpindleWord { op: None, on: true, clockwise: true, rpm: s_word.unwrap_or(0.0), dwell_s: 0.0 },
+            });
+            last_word = Some(rb.spindle.len() - 1);
+        }
+        let before = pos.all();
+        let after = pos.applied(axe);
+        let Some(to) = after.all() else {
+            // The block named only some axes and the rest were never commanded: the head of the
+            // program is exactly this (`G0 Z25` before the first tool change, and the first rapid
+            // after a machine-coordinate block), and it is the position the next block completes.
+            // It is not a move — there is no place to hold it to — but it is not a fault either:
+            // the emitter writes it on purpose so the first real move can omit the axes it knows.
+            pos = after;
+            continue;
+        };
+        let kind = match motion {
+            g if near(g, 0.0) => Kind::Rapid,
+            g if near(g, 1.0) => Kind::Feed,
+            _ => {
+                let (Some(start), Some(iw), Some(jw)) = (before, i_word, j_word) else {
+                    rb.unreadable.push(Said { line, what: "an arc with no `I`/`J` (or with no known start): its centre cannot be read".to_string() });
+                    pos = after;
+                    continue;
+                };
+                rb.arcs += 1;
+                Kind::Arc { centre: [start[0] + iw, start[1] + jw], clockwise: near(motion, 2.0) }
+            }
+        };
+        let feed = if matches!(kind, Kind::Rapid) { None } else { rate };
+        rb.moves.push(Move { line, from: before, to, kind, feed, slot });
+        pos = Pos::from(to);
+    }
+    rb
+}
+
+/// Three axes, each known only once the program has commanded it — the post's own modal model
+/// (`post::emit::Pos`), because a program that has said `Z25` but not X or Y has said where the
+/// tool is in one axis and nowhere in the other two.
+#[derive(Clone, Copy, Debug, Default)]
+struct Pos {
+    x: Option<f64>,
+    y: Option<f64>,
+    z: Option<f64>,
+}
+
+impl Pos {
+    fn from(p: [f64; 3]) -> Self {
+        Pos { x: Some(p[0]), y: Some(p[1]), z: Some(p[2]) }
+    }
+
+    fn all(self) -> Option<[f64; 3]> {
+        Some([self.x?, self.y?, self.z?])
+    }
+
+    fn applied(self, axe: [Option<f64>; 3]) -> Self {
+        Pos { x: axe[0].or(self.x), y: axe[1].or(self.y), z: axe[2].or(self.z) }
+    }
+}
+
+/// A block's code: both comment styles removed. `( … )` is the dialect's own and `;` the other
+/// spelling the card names; a `;` inside a parenthesised comment is comment text, not a second
+/// comment.
+fn code_of(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut in_paren = false;
+    for c in line.chars() {
+        match c {
+            '(' if !in_paren => in_paren = true,
+            ')' if in_paren => in_paren = false,
+            ';' if !in_paren => break,
+            c if !in_paren => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// One word: a letter and the number after it.
+struct Tok {
+    letter: char,
+    num: f64,
+}
+
+/// Split a block into words, refusing what this reader cannot honestly read.
+fn lex(code: &str) -> Result<Vec<Tok>, String> {
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == '#' || c == '[' || c == '$' {
+            return Err(format!("this line is not G-code this build reads: `{code_trim}`", code_trim = code.trim()));
+        }
+        if !c.is_ascii_alphabetic() {
+            return Err(format!("`{c}` begins neither a word nor a comment in `{}`", code.trim()));
+        }
+        let letter = c.to_ascii_uppercase();
+        i += 1;
+        let start = i;
+        if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
+            i += 1;
+        }
+        let mut digits = false;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+            digits = true;
+            i += 1;
+        }
+        if !digits {
+            return Err(format!("`{letter}` carries no number in `{}`", code.trim()));
+        }
+        let text = &code[start..i];
+        let Ok(num) = text.parse::<f64>() else {
+            return Err(format!("`{text}` is not a number in `{}`", code.trim()));
+        };
+        if !num.is_finite() {
+            return Err(format!("`{text}` is not a finite number in `{}`", code.trim()));
+        }
+        out.push(Tok { letter, num });
+    }
+    Ok(out)
+}
+
+fn slot_number(t: f64) -> i64 {
+    #[allow(clippy::cast_possible_truncation)]
+    let n = t.round() as i64;
+    n
+}
+
+fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9
+}
+
+/// The same position within [`POS_TOL_MM`]: what the file's three decimals leave.
+fn near1(a: f64, b: f64) -> bool {
+    (a - b).abs() <= POS_TOL_MM
+}
+
+fn near2(a: [f64; 2], b: [f64; 2], tol: f64) -> bool {
+    (a[0] - b[0]).abs() <= tol && (a[1] - b[1]).abs() <= tol
+}
+
+fn near3(a: [f64; 3], b: [f64; 3], tol: f64) -> bool {
+    (a[0] - b[0]).abs() <= tol && (a[1] - b[1]).abs() <= tol && (a[2] - b[2]).abs() <= tol
+}
+
+fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+}
+// ---------------------------------------------------------------------------------------------
+// The round trip
+// ---------------------------------------------------------------------------------------------
+
+/// Hold the file to the document it was posted from.
+///
+/// The walk is in program order, and it knows exactly three things the post may add by itself:
+///
+/// * **a split rapid** — when a rapid has to move in X or Y below the safe plane, the emitter lifts
+///   first, traverses at the plane, and descends (`Emitter::rapid_to`). At most two blocks are
+///   therefore allowed between a planned rapid's start and its end, each of a shape that cannot
+///   cut: a lift straight up to at or above the safe plane, or a straight run in X/Y at it;
+/// * **the retract** at the end of every operation, to the operation's own `retract_z`;
+/// * **the park** before a tool change and at the end of the program, to the clearance height.
+///
+/// Everything else must be a planned segment, at its planned place, at its planned rate, under its
+/// planned tool. A file move that is none of those, or a planned move the file does not have, is a
+/// fault with the line and the move in it.
+#[must_use]
+pub fn round_trip(post: &Posted, rb: &Readback) -> Trip {
+    let mut trip = Trip::default();
+    let mut op_of = vec![0usize; rb.moves.len()];
+    let mut at = 0usize;
+    let mut course: Option<[f64; 3]> = None;
+    let mut loaded: Option<&str> = None;
+    // The 4th-axis index the previous operation ran at. A turn between two operations is a park
+    // in machine coordinates the check cannot follow — and a fresh start for the operation after
+    // it: the emitter has forgotten where the tool is, so the first rapid of that operation is
+    // written as a lift, a traverse and a descent.
+    let mut index: Option<f64> = None;
+    for (oi, op) in post.doc.operations.iter().enumerate() {
+        let settings = &op.settings;
+        let safe = settings.safe_z.filter(|z| z.is_finite()).unwrap_or(DEFAULT_SAFE_Z);
+        let retract = settings.retract_z.filter(|z| z.is_finite()).unwrap_or(DEFAULT_RETRACT_Z);
+        let slot = slot_of(&op.tool);
+        // **A hand-fitted cutter is not observable in the text.** Its change block carries no `M6`
+        // (the post removes the fetch), so the file's `T` word never names it and the check would
+        // read the spindle as `T0` and charge every move with the wrong cutter. The cutter is in
+        // the spindle because the operator fitted it before the run, and the document says so —
+        // `tool.hand_loaded` is the only statement about it the check can have, so it asks for no
+        // load it cannot see and says nothing it cannot prove.
+        let slot = match post.doc.tools.iter().find(|t| t.id == op.tool) {
+            Some(t) if t.hand_loaded => None,
+            _ => slot,
+        };
+        // A tool change lifts to the clearance before it changes anything, and says so with `M6`.
+        if loaded != Some(op.tool.as_str()) {
+            boundary(post, rb, &mut at, &mut op_of, oi, post.z_change, "tool-change park", &mut trip);
+            course = parked_at(post, rb, at);
+            loaded = Some(op.tool.as_str());
+        }
+        // A turn of the 4th axis: the program parks the machine clear of the chuck, writes the
+        // `A` word, and then the next operation's approach is in a frame whose position the
+        // emitter could not know. The check holds the turn to what it must be — the park and a
+        // single index word after it, between the two operations — and rejoins the plan at the
+        // first planned point (see the `rapid if fresh` arm below).
+        let mut fresh = false;
+        if let (Some(rotary), Some(a)) = (&post.doc.rotary, op.a)
+            && index.is_some_and(|i| (i - a).abs() > 1e-9)
+        {
+            let axis = rotary.axis.trim().chars().next();
+            let last = if at == 0 { 0 } else { rb.moves[at - 1].line };
+            let next = rb.moves.get(at).map_or(usize::MAX, |m| m.line);
+            let turned =
+                rb.indexes.iter().find(|w| Some(w.letter) == axis && (w.value - a).abs() <= 1e-9 && w.after_park && w.line > last && w.line < next);
+            if turned.is_none() {
+                trip.faults.push(format!(
+                    "the plan turns the 4th axis to {}{} before `{}`, and the file has no parked index word there: the turn is `G53 G0 Y<safe> Z-3`, then `G0 {}{}`",
+                    rotary.axis,
+                    trim_num(a),
+                    op.id,
+                    rotary.axis,
+                    trim_num(a)
+                ));
+            }
+            course = None;
+            fresh = true;
+        }
+        if let Some(a) = op.a {
+            index = Some(a);
+        }
+        for (si, seg) in op.segments.iter().enumerate() {
+            trip.segments += 1;
+            let target = seg.to;
+            // The move after this one, in the plan's own order: what the endpoint pairing below
+            // compares against when the file is one block ahead of the plan.
+            let next = op.segments.get(si + 1).map(|s| s.to);
+            // A move that changes no axis by more than the emitter's own tolerance writes **no
+            // block**: the post omits an unchanged axis word, and a move with nothing to say is
+            // nothing. The readback must not look for one — exact equality saw a planned move with
+            // no block and refused a correct program (the E13g contour closes each level with two
+            // knots a rounding apart). It is the emitter's rule, not a tolerance of the check's
+            // own, so this uses the emitter's own number — **in the emitter's own frame**: the post
+            // compares work-frame words, and a step of one micron in the stock frame is not the
+            // same number once the work zero is added to it (1.0000000010 µm became 0.9999999975 µm
+            // and the emitter wrote no block where the check demanded one — t_2437b5b6).
+            let stale = course.is_some_and(|p| {
+                near3(post.frame.point(p), post.frame.point(target), cam_post::emit::AXIS_EPS)
+            });
+            // Only the operation's **first** move starts from the position the turn forgot; after
+            // that the plan and the file are back on the same rails.
+            let first = std::mem::take(&mut fresh);
+            match seg.kind.as_str() {
+                "rapid" if first => {
+                    // The operation after an index turn: the post parked in machine coordinates and
+                    // turned the part, so it does not know where the tool is and writes the first
+                    // rapid as a lift, a traverse and a descent rather than one block. The check
+                    // rejoins the plan at the planned point, and holds the blocks in between to the
+                    // one thing they must not do — reach below the level this move cuts at.
+                    let floor = safe.min(target[2]) - POS_TOL_MM;
+                    let mut hit = None;
+                    let mut dove = false;
+                    for _ in 0..3 {
+                        let Some(m) = rb.moves.get(at) else { break };
+                        if !matches!(m.kind, Kind::Rapid) {
+                            break;
+                        }
+                        let here = post.stock(m.to);
+                        if near3(here, target, POS_TOL_MM) {
+                            tool_held(m, slot.as_ref(), &op.id, &mut trip);
+                            op_of[at] = oi;
+                            hit = Some(at);
+                            at += 1;
+                            break;
+                        }
+                        if here[2] < floor {
+                            trip.faults.push(format!(
+                                "line {}: straight after the 4th axis turned, this rapid reaches Z{:.3} mm — below the \
+                                 Z{:.3} mm the plan's next move cuts at: the approach between two indexes may lift, \
+                                 traverse and descend, never dive",
+                                m.line, here[2], target[2]
+                            ));
+                            dove = true;
+                            break;
+                        }
+                        op_of[at] = oi;
+                        at += 1;
+                    }
+                    if hit.is_none() && !dove {
+                        trip.faults.push(missing(&rb.moves, at, trip.segments, target, &op.id));
+                    }
+                    trip.carried.push(hit);
+                }
+                "rapid" if stale => trip.carried.push(None),
+                "rapid" => {
+                    let mut hit = None;
+                    let mut extras = 0usize;
+                    while let Some(m) = rb.moves.get(at) {
+                        if !matches!(m.kind, Kind::Rapid) {
+                            break;
+                        }
+                        let here = post.stock(m.to);
+                        let before = m.from.map(|p| post.stock(p));
+                        op_of[at] = oi;
+                        at += 1;
+                        if near3(here, target, POS_TOL_MM) {
+                            hit = Some(at - 1);
+                            tool_held(m, slot.as_ref(), &op.id, &mut trip);
+                            break;
+                        }
+                        extras += 1;
+                        let ok = match before {
+                            Some(b) => split_ok(b, here, target, safe),
+                            // A block with no known start is the first of the program, and the
+                            // emitter split it because it did not know where the tool was either.
+                            None => here[2] >= post.work_z(safe) - POS_TOL_MM,
+                        };
+                        if !ok || extras > 2 {
+                            trip.faults.push(format!(
+                                "line {}: this rapid to X{:.3} Y{:.3} Z{:.3} is not a move of the plan and not one of \
+                                 the post's own lifts: it stands between planned move {} (X{:.3} Y{:.3} Z{:.3}) and \
+                                 its start, at {:.3} mm below the safe plane or off the way there",
+                                m.line,
+                                here[0],
+                                here[1],
+                                here[2],
+                                trip.segments,
+                                target[0],
+                                target[1],
+                                target[2],
+                                safe - here[2]
+                            ));
+                            break;
+                        }
+                    }
+                    if hit.is_none() {
+                        trip.faults.push(missing(&rb.moves, at, trip.segments, target, &op.id));
+                    }
+                    trip.carried.push(hit);
+                }
+                "feed" if stale => trip.carried.push(None),
+                "feed" => {
+                    let plunge =
+                        course.is_some_and(|p| target[2] < p[2] - 1e-6 && (target[0] - p[0]).abs() <= 1e-6 && (target[1] - p[1]).abs() <= 1e-6);
+                    let want = expected_rate(seg, settings, plunge);
+                    // Pair by endpoint before comparing: the cursor may be a block ahead of the
+                    // plan (see [`pair_by_endpoint`]). `true` means this move wrote no block at
+                    // all, which is a fault and is already said.
+                    if pair_by_endpoint(post, rb, &mut at, &mut op_of, oi, target, next, trip.segments, &op.id, &mut trip) {
+                        trip.carried.push(None);
+                        course = Some(target);
+                        continue;
+                    }
+                    let Some(m) = rb.moves.get(at) else {
+                        trip.faults.push(missing(&rb.moves, at, trip.segments, target, &op.id));
+                        trip.carried.push(None);
+                        course = Some(target);
+                        continue;
+                    };
+                    let here = post.stock(m.to);
+                    let mut bad = Vec::new();
+                    if !matches!(m.kind, Kind::Feed) {
+                        bad.push(format!("the plan's move {n} is a `G1`", n = trip.segments));
+                    } else if !near3(here, target, POS_TOL_MM) {
+                        bad.push(format!("the plan's move {} ends at X{:.3} Y{:.3} Z{:.3}", trip.segments, target[0], target[1], target[2]));
+                    } else if let (Some(want), Some(got)) = (want, m.feed)
+                        && (want - got).abs() > RATE_TOL_MM_MIN
+                    {
+                        bad.push(format!("the plan's move {} runs at F{} mm/min", trip.segments, trim_num(want)));
+                    }
+                    if bad.is_empty() {
+                        tool_held(m, slot.as_ref(), &op.id, &mut trip);
+                        op_of[at] = oi;
+                        trip.carried.push(Some(at));
+                        at += 1;
+                    } else {
+                        trip.faults.push(format!("line {}: {} — {}", m.line, describe(m, post), bad.join(", ")));
+                        trip.carried.push(None);
+                    }
+                }
+                "arc" => {
+                    let Some(arc) = seg.arc.as_ref() else {
+                        trip.faults.push(format!("the plan's move {} is an arc with no centre", trip.segments));
+                        trip.carried.push(None);
+                        course = Some(target);
+                        continue;
+                    };
+                    match post.arcs {
+                        ArcMode::G2G3 => {
+                            if pair_by_endpoint(post, rb, &mut at, &mut op_of, oi, target, next, trip.segments, &op.id, &mut trip) {
+                                trip.carried.push(None);
+                                course = Some(target);
+                                continue;
+                            }
+                            let Some(m) = rb.moves.get(at) else {
+                                trip.faults.push(missing(&rb.moves, at, trip.segments, target, &op.id));
+                                trip.carried.push(None);
+                                course = Some(target);
+                                continue;
+                            };
+                            // A post that can interpolate an arc may still linearise one it will
+                            // not: the Carvera dialect writes `G2`/`G3` in the XY plane, so a
+                            // *helical* arc — a bore's entry — goes out as chords while the flat
+                            // ones stay arcs. The chain is accepted here on exactly the terms the
+                            // chord-mode post is held to, so a straight move is still a fault.
+                            if !matches!(m.kind, Kind::Arc { .. }) {
+                                let start = course.unwrap_or([0.0; 3]);
+                                let rate = expected_rate(seg, settings, false);
+                                if let Ok(Some(k)) = chord_chain(post, rb, &mut at, &mut op_of, oi, start, target, arc.center, arc.clockwise, rate) {
+                                    tool_held(&rb.moves[k], slot.as_ref(), &op.id, &mut trip);
+                                    trip.carried.push(Some(k));
+                                    course = Some(target);
+                                    continue;
+                                }
+                            }
+                            let mut bad = Vec::new();
+                            match m.kind {
+                                Kind::Arc { centre, clockwise } => {
+                                    let here = post.stock(m.to);
+                                    let c = post.stock([centre[0], centre[1], 0.0]);
+                                    if !near3(here, target, POS_TOL_MM) {
+                                        bad.push(format!(
+                                            "the plan's arc {} ends at X{:.3} Y{:.3} Z{:.3}",
+                                            trip.segments, target[0], target[1], target[2]
+                                        ));
+                                    }
+                                    if !near2([c[0], c[1]], arc.center, POS_TOL_MM) {
+                                        bad.push(format!("the plan's arc {} turns about X{:.3} Y{:.3}", trip.segments, arc.center[0], arc.center[1]));
+                                    }
+                                    if clockwise != arc.clockwise {
+                                        bad.push(format!(
+                                            "the plan's arc {} turns {}",
+                                            trip.segments,
+                                            if arc.clockwise { "clockwise (`G2`)" } else { "counter-clockwise (`G3`)" }
+                                        ));
+                                    }
+                                }
+                                _ => bad.push(format!(
+                                    "the plan's move {} is an arc to X{:.3} Y{:.3} Z{:.3} about X{:.3} Y{:.3} {} and the file \
+                                     has a {} instead — an arc that came out as a straight move",
+                                    trip.segments,
+                                    target[0],
+                                    target[1],
+                                    target[2],
+                                    arc.center[0],
+                                    arc.center[1],
+                                    if arc.clockwise { "clockwise" } else { "counter-clockwise" },
+                                    if matches!(m.kind, Kind::Rapid) { "`G0`" } else { "`G1`" }
+                                )),
+                            }
+                            if let (Some(want), Some(got)) = (expected_rate(seg, settings, false), m.feed)
+                                && (want - got).abs() > RATE_TOL_MM_MIN
+                            {
+                                bad.push(format!("the plan's arc {} runs at F{} mm/min", trip.segments, trim_num(want)));
+                            }
+                            if bad.is_empty() {
+                                tool_held(m, slot.as_ref(), &op.id, &mut trip);
+                                op_of[at] = oi;
+                                trip.carried.push(Some(at));
+                                at += 1;
+                            } else {
+                                trip.faults.push(format!("line {}: {} — {}", m.line, describe(m, post), bad.join(", ")));
+                                trip.carried.push(None);
+                            }
+                        }
+                        ArcMode::Chord => {
+                            let start = course.unwrap_or([0.0; 3]);
+                            let rate = expected_rate(seg, settings, false);
+                            match chord_chain(post, rb, &mut at, &mut op_of, oi, start, target, arc.center, arc.clockwise, rate) {
+                                Ok(last) => {
+                                    if let Some(k) = last {
+                                        tool_held(&rb.moves[k], slot.as_ref(), &op.id, &mut trip);
+                                    }
+                                    trip.carried.push(last);
+                                }
+                                Err(why) => {
+                                    trip.faults.push(format!("the plan's move {}: {why}", trip.segments));
+                                    trip.carried.push(None);
+                                }
+                            }
+                        }
+                    }
+                }
+                other => trip.faults.push(format!("the plan has a segment of kind `{other}`, which no post writes")),
+            }
+            course = Some(target);
+        }
+        // Every operation retreats before the next one is loaded.
+        boundary(post, rb, &mut at, &mut op_of, oi, retract, "retract", &mut trip);
+        course = parked_at(post, rb, at);
+    }
+    // Stop, clear, end: the program parks at the clearance height before `M2`.
+    boundary(post, rb, &mut at, &mut op_of, 0, post.z_change, "end-of-program park", &mut trip);
+    if let Some(m) = rb.moves.get(at) {
+        trip.faults.push(format!(
+            "line {}: {} is a move the plan has no segment for: the file moves past the end of the program",
+            m.line,
+            describe(m, post)
+        ));
+    }
+    trip.op_of = op_of;
+    trip
+}
+
+/// `X1.000 Y2.000` for a block, in the document's frame, so a fault reads as the move it is.
+fn describe(m: &Move, post: &Posted) -> String {
+    let p = post.stock(m.to);
+    let how = match m.kind {
+        Kind::Rapid => "a rapid".to_string(),
+        Kind::Feed => "a cut".to_string(),
+        Kind::Arc { centre, clockwise } => {
+            let c = post.stock([centre[0], centre[1], 0.0]);
+            format!("an {} about X{:.3} Y{:.3}", if clockwise { "arc (G2)" } else { "arc (G3)" }, c[0], c[1])
+        }
+    };
+    format!("{how} to X{:.3} Y{:.3} Z{:.3}", p[0], p[1], p[2])
+}
+
+fn missing(moves: &[Move], at: usize, n: usize, target: [f64; 3], op: &str) -> String {
+    let next = moves.get(at).map_or_else(|| "the file ends here".to_string(), |m| format!("the file's next block is at line {}", m.line));
+    format!("planned move {n} of `{op}` (X{:.3} Y{:.3} Z{:.3}) has no block in the file, and {next}", target[0], target[1], target[2])
+}
+
+/// How many file blocks the check looks past the cursor for the move it is holding.
+///
+/// The post adds no block of its own in front of a cut, so one is enough to resynchronise; two
+/// leaves room for a split rapid's descent to be counted as part of the approach.
+const LOOKAHEAD_BLOCKS: usize = 2;
+
+/// Re-point the cursor at the file block that carries this planned move, pairing **by endpoint**
+/// rather than by ordinal.
+///
+/// The plan and the text it becomes can disagree by one block in either direction — a planned move
+/// the post wrote no block for, or a file block the plan has no segment for. Pairing by ordinal
+/// turns either of those into a mismatch at *every* move after it, and the first mismatch it
+/// reports is then a move that is in fact correct: measured on a tabbed contour whose plan carried
+/// a 1 nm move the file had no block for, the check refused the program with "line 215: a cut to
+/// X15.042 Y11.838 Z-9.263 — the plan's move 205 ends at X16.495 Y11.838 Z-10.025" (t_2437b5b6) —
+/// the bridge it blamed was exactly where the plan and the file agreed.
+///
+/// Returns `true` when this move wrote no block at all: the caller records it as uncarried and
+/// moves on to the next one, which is already at the cursor. Both cases are said in the fault list,
+/// naming the line and the move, so a genuinely broken post is still caught.
+#[allow(clippy::too_many_arguments)]
+fn pair_by_endpoint(
+    post: &Posted,
+    rb: &Readback,
+    at: &mut usize,
+    op_of: &mut [usize],
+    op: usize,
+    target: [f64; 3],
+    next: Option<[f64; 3]>,
+    n: usize,
+    op_id: &str,
+    trip: &mut Trip,
+) -> bool {
+    let Some(m) = rb.moves.get(*at) else {
+        return false;
+    };
+    let here = post.stock(m.to);
+    if near3(here, target, POS_TOL_MM) {
+        return false;
+    }
+    // This move wrote no block: the file's block at the cursor is already the one after it.
+    if let Some(next) = next
+        && near3(here, next, POS_TOL_MM)
+    {
+        trip.faults.push(format!(
+            "the plan's move {n} of `{op_id}` (X{:.3} Y{:.3} Z{:.3}) has no block in the file: line {} already ends at the move \
+             after it, which the plan puts at X{:.3} Y{:.3} Z{:.3}",
+            target[0], target[1], target[2], m.line, next[0], next[1], next[2]
+        ));
+        return true;
+    }
+    // The file has moved where the plan has no segment: say so once for each block it went
+    // through, then take the block that carries this move, so the rest of the program is compared
+    // from the right place instead of a block out of step.
+    for k in 1..=LOOKAHEAD_BLOCKS {
+        let Some(later) = rb.moves.get(*at + k) else {
+            break;
+        };
+        if !near3(post.stock(later.to), target, POS_TOL_MM) {
+            continue;
+        }
+        for j in *at..*at + k {
+            let skipped = &rb.moves[j];
+            trip.faults.push(format!(
+                "line {}: {} is a move the plan has no segment for (the plan's move {n} of `{op_id}` ends at X{:.3} Y{:.3} \
+                 Z{:.3})",
+                skipped.line,
+                describe(skipped, post),
+                target[0],
+                target[1],
+                target[2]
+            ));
+            op_of[j] = op;
+        }
+        *at += k;
+        return false;
+    }
+    false
+}
+
+/// `n` is the planned move's ordinal, and `op` its operation: a fault names both.
+#[allow(clippy::needless_pass_by_value)]
+fn tool_held(m: &Move, slot: Option<&i64>, op: &str, trip: &mut Trip) {
+    if let Some(want) = slot
+        && *want != m.slot
+    {
+        trip.faults.push(format!(
+            "line {}: this move of `{op}` runs under T{} and the operation's tool is T{want}: the tool change before \
+             it loaded the wrong cutter",
+            m.line, m.slot
+        ));
+    }
+}
+
+/// The retract or the park: a straight-up move to a height, only when the file is not already
+/// there.
+#[allow(clippy::too_many_arguments)]
+fn boundary(post: &Posted, rb: &Readback, at: &mut usize, op_of: &mut [usize], op: usize, stock_z: f64, label: &str, trip: &mut Trip) {
+    if *at == 0 {
+        // Nothing placed yet: the park before the first tool is the bare `G0 Z25`, which names no
+        // X or Y and so is not a move this check can hold to a position.
+        return;
+    }
+    let here = rb.moves[*at - 1].to;
+    let want = post.work_z(stock_z);
+    if near1(here[2], want) {
+        return;
+    }
+    let Some(m) = rb.moves.get(*at) else {
+        trip.faults.push(format!("the file ends before the {label} to Z{} mm that follows it", trim_num(stock_z)));
+        return;
+    };
+    let ok = matches!(m.kind, Kind::Rapid) && near1(m.to[0], here[0]) && near1(m.to[1], here[1]) && near1(m.to[2], want);
+    if !ok {
+        trip.faults.push(format!(
+            "line {}: the {label} to Z{} mm had to come next, straight up, and the file moves to {} instead",
+            m.line,
+            trim_num(stock_z),
+            describe(m, post)
+        ));
+        return;
+    }
+    op_of[*at] = op;
+    *at += 1;
+}
+
+/// Where the file stands after a boundary block, in the plan's frame — the position the next
+/// operation's first rapid is measured from.
+///
+/// A tool-change park or a retract lifts the tool to a height **no planned move ends at**, so the
+/// last planned target is not where the file is any more. Carrying that stale target forward made
+/// the check believe the next operation's approach had written no block (its target was the last
+/// target of the operation before), left the file one block ahead, and refused a correct program:
+/// the chamfer-then-bore pair on a countersunk plate failed with "line 36: this rapid to X0.000
+/// Y0.000 Z10.000 is not a move of the plan" (t_6f95ac44). The emitter writes that approach block
+/// — it must, because the tool-change block lifted away from it — so the check now reads where the
+/// file actually is.
+fn parked_at(post: &Posted, rb: &Readback, at: usize) -> Option<[f64; 3]> {
+    if at == 0 {
+        None
+    } else {
+        Some(post.stock(rb.moves[at - 1].to))
+    }
+}
+
+/// A block the post may add between a planned rapid's start and its end: a lift straight up to at
+/// or above the safe plane, or a straight run in X/Y at it. Nothing else, because nothing else is a
+/// move the post documents as its own.
+fn split_ok(before: [f64; 3], here: [f64; 3], target: [f64; 3], safe: f64) -> bool {
+    let lifted = near2([before[0], before[1]], [here[0], here[1]], POS_TOL_MM) && here[2] > before[2] && here[2] >= safe - POS_TOL_MM;
+    let across = near(here[2], before[2]) && before[2] >= safe - POS_TOL_MM && near2([here[0], here[1]], [target[0], target[1]], POS_TOL_MM);
+    lifted || across
+}
+
+/// The rate a feed or arc segment runs at: its own, else the operation's; any pure `-Z` descent
+/// not explicitly marked `air_reentry` is a plunge and clamped to the operation's plunge rate
+/// (`post::program::emit_operation`).
+fn expected_rate(seg: &cam_post::model::Segment, settings: &Settings, plunge: bool) -> Option<f64> {
+    let nominal = seg.feed.or(settings.feed);
+    if !seg.air_reentry && plunge {
+        settings
+            .plunge
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .map(|p| nominal.map_or(p, |n| p.min(n)))
+            .or(nominal)
+    } else {
+        nominal
+    }
+}
+
+fn slot_of(tool: &str) -> Option<i64> {
+    tool.strip_prefix('T').and_then(|n| n.parse::<i64>().ok())
+}
+
+/// A chord-mode arc: the chain of `G1` blocks on the planned circle, in the planned direction,
+/// ending at the planned point. Returns the index of the last block, or `None` when the arc is a
+/// single point (which has no chain to consume).
+#[allow(clippy::too_many_arguments)]
+fn chord_chain(
+    post: &Posted,
+    rb: &Readback,
+    at: &mut usize,
+    op_of: &mut [usize],
+    op: usize,
+    start: [f64; 3],
+    target: [f64; 3],
+    centre: [f64; 2],
+    clockwise: bool,
+    rate: Option<f64>,
+) -> Result<Option<usize>, String> {
+    let radius = dist2([start[0], start[1]], centre);
+    if !radius.is_finite() || radius <= CHORD_TOLERANCE_MM {
+        // A degenerate arc: the post writes it as one straight move to the end.
+        if let Some(m) = rb.moves.get(*at)
+            && matches!(m.kind, Kind::Feed)
+            && near3(post.stock(m.to), target, POS_TOL_MM)
+        {
+            op_of[*at] = op;
+            *at += 1;
+            return Ok(Some(*at - 1));
+        }
+        return Err("the arc is shorter than the chord tolerance and the file has no move for it".to_string());
+    }
+    let mut prev = start;
+    let mut last = None;
+    let mut chords = 0usize;
+    // The chain is walked on a cursor and only committed when it reaches the arc's end: a post may
+    // linearise this arc (a helix) or not, and a probe that fails must leave the file where it was.
+    let mut k = *at;
+    let mut seen: Vec<usize> = Vec::new();
+    while let Some(m) = rb.moves.get(k) {
+        if !matches!(m.kind, Kind::Feed) {
+            break;
+        }
+        let here = post.stock(m.to);
+        let dr = (dist2([here[0], here[1]], centre) - radius).abs();
+        if dr > CHORD_TOLERANCE_MM + POS_TOL_MM {
+            break;
+        }
+        if let (Some(want), Some(got)) = (rate, m.feed)
+            && (want - got).abs() > RATE_TOL_MM_MIN
+        {
+            return Err(format!(
+                "line {}: a chord of the arc runs at F{} mm/min where the plan's arc runs at F{}: the text does not \
+                 carry the rate the plan states",
+                m.line,
+                trim_num(got),
+                trim_num(want)
+            ));
+        }
+        // Direction: the chord must turn the way the plan's arc does.
+        let cross = (prev[0] - centre[0]) * (here[1] - centre[1]) - (prev[1] - centre[1]) * (here[0] - centre[0]);
+        if (clockwise && cross > 1e-9) || (!clockwise && cross < -1e-9) {
+            break;
+        }
+        // And it must not bulge off the circle by more than the tolerance the post linearises at:
+        // a chord that leaves the arc is the polygon approximation this check exists to refuse.
+        let mid = [(prev[0] + here[0]) / 2.0, (prev[1] + here[1]) / 2.0];
+        if radius - dist2(mid, centre) > CHORD_TOLERANCE_MM + POS_TOL_MM {
+            return Err(format!(
+                "line {}: a chord of the linearised arc bulges {:.4} mm off its circle, past the {} mm the post \
+                 linearises at",
+                m.line,
+                radius - dist2(mid, centre),
+                trim_num(CHORD_TOLERANCE_MM)
+            ));
+        }
+        seen.push(k);
+        k += 1;
+        chords += 1;
+        prev = here;
+        if near3(here, target, POS_TOL_MM) {
+            last = Some(k - 1);
+            break;
+        }
+    }
+    match last {
+        Some(end) => {
+            for &i in &seen {
+                op_of[i] = op;
+            }
+            *at = k;
+            Ok(Some(end))
+        }
+        None => Err(format!(
+            "the arc is not in the file as a chain of chords on its circle: {chords} block(s) followed it and none \
+             reached its end (X{:.3} Y{:.3} Z{:.3})",
+            target[0], target[1], target[2]
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The program the file states
+// ---------------------------------------------------------------------------------------------
+
+/// Rebuild a [`Program`] from the text, so the existing verify pass can walk the file.
+///
+/// The operations and tools come from `plan` — they are the setup's own facts (a stepdown, a
+/// flute length, a preset) and the file states none of them; only the **moves** come from the
+/// text, which is the half that used to be unverified. Each move carries the cutter of the slot the
+/// file had loaded at that line, so a wrong `M6` shows up as a cut with the wrong radius.
+///
+/// The walk is **segment-aligned**: the document's segments are walked in order and each one takes
+/// the file move (or chain of chord blocks) the round trip found carrying it, with any scaffolding
+/// block the post wrote between two segments kept in place. A segment the emitter wrote no block
+/// for — a move that goes nowhere, which `round_trip` records as `carried = None` — is carried here
+/// as the degenerate move the plan states, because that is what the file's silence means: the tool
+/// is already there. Without it the file's program would be one move shorter than the plan's, and
+/// two checks of the same part would disagree about a move that cuts nothing.
+///
+/// An arc is chorded here at `chord`, the same tolerance and the same sweep convention the
+/// simulator's own path uses (`cam::push_moves`), because `verify_on` walks straight runs: the
+/// chord chain is the simulator's rendering of a circle the round trip has already proved the file
+/// carries. The file's own `G2`/`G3` is untouched.
+#[must_use]
+pub fn program_of(plan: &Program, rb: &Readback, trip: &Trip, post: &Posted, chord: f64) -> Program {
+    let mut moves: Vec<VerifyMove> = Vec::with_capacity(rb.moves.len());
+    // Where each block of the file landed in the program being built. They are the same list but
+    // for the placeholders a documented no-op adds, so an index into one is not an index into the
+    // other — and the spindle words are written as "before block k of the file".
+    let mut at: Vec<usize> = vec![0; rb.moves.len() + 1];
+    let mut prev: Option<[f64; 3]> = None;
+    let mut next = 0usize;
+    let mut seg_index = 0usize;
+    for (oi, op) in post.doc.operations.iter().enumerate() {
+        let slot = slot_of(&op.tool).and_then(|n| plan.tools.iter().position(|t| t.number == n)).unwrap_or(0);
+        let radius = plan.tools.get(slot).map_or(0.0, |t| t.radius);
+        for seg in &op.segments {
+            match trip.carried.get(seg_index).copied().flatten() {
+                Some(k) => {
+                    if seg.kind == "arc" {
+                        // The file carries this arc as one `G2`/`G3` or as a chain of chords, and the
+                        // round trip has already proved the chain is on the planned circle, turns the
+                        // planned way and reaches the planned end. The simulator is handed the **plan's
+                        // own chord chain** rather than the file's: the post linearises at its own (much
+                        // finer) tolerance, so the two chains are the same circle walked in a different
+                        // number of steps, and two step counts are two rasters — the two reports would
+                        // disagree about a cell instead of about the program. Nothing is hidden by it:
+                        // a centre, direction or end the file got wrong is a round-trip fault, and
+                        // the operation's own cutter is what the chain runs under.
+                        if let Some(arc) = seg.arc.as_ref() {
+                            // Same rule as `push_file_move`: the operation the round trip placed
+                            // this block in is the authority on the cutter, because a hand-fitted
+                            // bit writes no `M6` for the text to name (t_bc4e91a7).
+                            let op = trip.op_of.get(k).copied().unwrap_or(0).min(plan.ops.len().saturating_sub(1));
+                            let slot_i = plan.ops.get(op).map_or_else(
+                                || {
+                                    let carried = rb.moves.get(k).map_or(0, |m| m.slot);
+                                    plan.tools.iter().position(|t| t.number == carried).unwrap_or(0)
+                                },
+                                |o| o.tool.min(plan.tools.len().saturating_sub(1)),
+                            );
+                            let radius = plan.tools.get(slot_i).map_or(0.0, |t| t.radius);
+                            let start = prev.unwrap_or(seg.to);
+                            let begins = moves.len();
+                            for j in next..=k.min(rb.moves.len()) {
+                                at[j] = begins;
+                            }
+                            for end in arc_points(start, seg.to, arc.center, arc.clockwise, chord) {
+                                let from = prev.unwrap_or(end);
+                                moves.push(VerifyMove {
+                                    from,
+                                    to: end,
+                                    rapid: false,
+                                    radius,
+                                    slot: slot_i,
+                                    op,
+                                    index: moves.len(),
+                                    // An arc written as one `G2`/`G3` is one block, so every chord of
+                                    // the chain names its line: the operator who jumps there sees
+                                    // the single block that produced the whole sweep.
+                                    line: u32::try_from(rb.moves.get(k).map_or(0, |m| m.line)).unwrap_or(0),
+                                });
+                                prev = Some(end);
+                            }
+                        }
+                        next = k + 1;
+                    } else {
+                        // Every block up to and including the one that carries this segment: the
+                        // post's scaffolding between the last segment and this one comes first.
+                        while next <= k {
+                            if let Some(m) = rb.moves.get(next) {
+                                // The block that *carries* the segment ends where the plan says: the
+                                // file writes three decimals, so its own end is the planned one rounded,
+                                // and a micron of that is a raster cell of difference to the check that
+                                // follows. The round trip has already held the block to that point
+                                // within `POS_TOL_MM`, so taking the plan's value here hides nothing a
+                                // fault would not have caught; it stops the two reports disagreeing
+                                // about a cell.
+                                let snap = (next == k).then(|| Snap { to: seg.to, centre: seg.arc.as_ref().map(|a| a.center) });
+                                at[next] = moves.len();
+                                push_file_move(&mut moves, &mut prev, m, next, plan, trip, post, chord, snap);
+                            }
+                            next += 1;
+                        }
+                    }
+                }
+                None => {
+                    // A planned move the emitter wrote no block for: the file is already there, so
+                    // the move is the plan's own point, not a fault (a *missing* move that goes
+                    // somewhere is a `round_trip` fault, and the post is refused for it). The start
+                    // is that same point rather than the previous block's rounded end: the emitter
+                    // only omits a block when the tool is *already* at the target, and a one-micron
+                    // segment invented from the rounding would sweep a cell the plan never did.
+                    let to = seg.to;
+                    moves.push(VerifyMove {
+                        from: to,
+                        to,
+                        rapid: seg.kind == "rapid",
+                        radius,
+                        slot,
+                        op: oi.min(plan.ops.len().saturating_sub(1)),
+                        index: moves.len(),
+                        // A planned move the emitter wrote no block for: there is no line of its
+                        // own, and the block before it is the wrong line to blame.
+                        line: 0,
+                    });
+                    prev = Some(to);
+                }
+            }
+            seg_index += 1;
+        }
+    }
+    // The program's own tail: the park before `M2`, and nothing else.
+    while next < rb.moves.len() {
+        if let Some(m) = rb.moves.get(next) {
+            at[next] = moves.len();
+            push_file_move(&mut moves, &mut prev, m, next, plan, trip, post, chord, None);
+        }
+        next += 1;
+    }
+    at[rb.moves.len()] = moves.len();
+    // The spindle words are written against the file's own blocks ("before block k"), and the
+    // program has a placeholder where a documented no-op was: shift each word to the block it
+    // actually precedes, or `M5` would land in front of a move that has no block at all.
+    let spindle: Vec<SpindleAt> =
+        rb.spindle.iter().map(|s| SpindleAt { at_move: at.get(s.at_move).copied().unwrap_or(moves.len()), word: s.word.clone() }).collect();
+    Program { moves, ops: plan.ops.clone(), tools: plan.tools.clone(), spindle: Some(spindle) }
+}
+
+/// Where a block that carries a planned segment *should* end: the plan's own value, taken instead
+/// of the file's three-decimal rounding of it.
+#[derive(Clone, Copy, Debug)]
+struct Snap {
+    to: [f64; 3],
+    centre: Option<[f64; 2]>,
+}
+
+/// One block of the file as the simulator's move (or the chord chain its arc is walked as), with
+/// the cutter the file had loaded and the operation the round trip placed it in.
+#[allow(clippy::too_many_arguments)]
+fn push_file_move(
+    moves: &mut Vec<VerifyMove>,
+    prev: &mut Option<[f64; 3]>,
+    m: &Move,
+    i: usize,
+    plan: &Program,
+    trip: &Trip,
+    post: &Posted,
+    chord: f64,
+    snap: Option<Snap>,
+) {
+    // **The cutter is the plan's own, not the word the file happens to carry.** The round trip
+    // above has already proved every block belongs to its operation, and that a load the file does
+    // write names that operation's own tool — so the operation is the authority, and the text is
+    // the claim. What the text cannot say at all is the cutter of a hand-fitted bit: it posts no
+    // `M6` (the operator fitted it before the run), so `m.slot` names nothing and every such move
+    // used to run as whatever slot 0 is. On a countersink that is a biting surface left standing
+    // over the mouth's wall, charged to the bore — the readback's own fault, and the reason
+    // `missed_material` began to fire on a hand-loaded chamfer row's post (t_bc4e91a7).
+    let op = trip.op_of.get(i).copied().unwrap_or(0).min(plan.ops.len().saturating_sub(1));
+    let slot = plan.ops.get(op).map_or_else(
+        || plan.tools.iter().position(|t| t.number == m.slot).unwrap_or(0),
+        |o| o.tool.min(plan.tools.len().saturating_sub(1)),
+    );
+    let radius = plan.tools.get(slot).map_or(0.0, |t| t.radius);
+    let to = snap.map_or_else(|| post.stock(m.to), |s| s.to);
+    match m.kind {
+        Kind::Arc { centre, clockwise } => {
+            let start = prev.unwrap_or(to);
+            let c = snap.and_then(|s| s.centre).unwrap_or_else(|| {
+                let c = post.stock([centre[0], centre[1], 0.0]);
+                [c[0], c[1]]
+            });
+            for end in arc_points(start, to, [c[0], c[1]], clockwise, chord) {
+                let from = prev.unwrap_or(end);
+                moves.push(VerifyMove { from, to: end, rapid: false, radius, slot, op, index: moves.len(), line: u32::try_from(m.line).unwrap_or(0) });
+                *prev = Some(end);
+            }
+        }
+        Kind::Rapid | Kind::Feed => {
+            let from = prev.unwrap_or(to);
+            moves.push(VerifyMove { from, to, rapid: matches!(m.kind, Kind::Rapid), radius, slot, op, index: moves.len(), line: u32::try_from(m.line).unwrap_or(0) });
+            *prev = Some(to);
+        }
+    }
+}
+
+/// The endpoints of an arc walked in chords, mirroring `cam::push_moves` **exactly** — same sweep,
+/// same step count, and the same cumulative Z recurrence (`prev_z + (to_z − start_z) · f`), which is
+/// what a helix in the plan's own program uses. The simulator must see the points the plan was
+/// walked with, or the two reports would differ about a cell rather than about the program.
+fn arc_points(start: [f64; 3], end: [f64; 3], centre: [f64; 2], clockwise: bool, chord: f64) -> Vec<[f64; 3]> {
+    let radius = dist2([start[0], start[1]], centre);
+    if radius <= 1e-9 {
+        return vec![end];
+    }
+    let a0 = (start[1] - centre[1]).atan2(start[0] - centre[0]);
+    let a1 = (end[1] - centre[1]).atan2(end[0] - centre[0]);
+    let tau = std::f64::consts::TAU;
+    let mut sweep = if clockwise { a0 - a1 } else { a1 - a0 };
+    while sweep <= 0.0 {
+        sweep += tau;
+    }
+    if (start[0] - end[0]).abs() < 1e-9 && (start[1] - end[1]).abs() < 1e-9 {
+        sweep = -tau;
+    }
+    let sweep = if clockwise { -sweep } else { sweep };
+    let step = if radius > chord { 2.0 * (1.0 - (chord / radius).min(1.0)).acos() } else { std::f64::consts::FRAC_PI_2 };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
+    let n = ((sweep.abs() / step.max(1e-3)).ceil() as u32).clamp(1, 128);
+    let mut out = Vec::with_capacity(n as usize);
+    let mut prev = start;
+    for k in 1..=n {
+        #[allow(clippy::cast_precision_loss)]
+        let f = f64::from(k) / f64::from(n);
+        let a = a0 + sweep * f;
+        let p = [centre[0] + radius * a.cos(), centre[1] + radius * a.sin(), prev[2] + (end[2] - start[2]) * f];
+        out.push(p);
+        prev = p;
+    }
+    out
+}
+
+#[cfg(test)]
+#[path = "cam_readback_tests.rs"]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests;

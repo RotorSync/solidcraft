@@ -1,0 +1,634 @@
+//! Circle milling (boring): a round hole cut by a cutter smaller than the hole.
+//!
+//! Drilling needs a tool the size of the hole — which is why a job either owns a drill
+//! for every hole size or pockets the odd one out. A bore does not: the cutter helixes
+//! down the middle of the hole to clear the core, then steps out to the wall in
+//! `stepover` rings at every depth. Any hole larger than the cutter comes out round,
+//! with one tool, and the wall is where the drawing says it is.
+//!
+//! The finish pass is the other half of it. `radial_stock` leaves the wall oversize on
+//! the rough rings and a second set of rings, cut at the finished radius, takes it off.
+//! In foam and plastic that is mostly a surface question; in metal it is the whole
+//! reason the operation exists.
+//!
+//! Rings are cut from the floor upwards. The first pass down the middle is whatever entry the
+//! [`crate::entry`] planner found for the hole: a helix where the cutter has room to wind down,
+//! a ramp where it has a straight run, and a straight plunge where it has neither and the
+//! material allows one — a hole only slightly larger than the cutter, which is bored to size by
+//! the single step-out ring that follows.
+
+use crate::emit::PathBuilder;
+use crate::direction::{CutSense, DirectionPolicy, DirectionReport};
+use crate::entry::{self, EntryMode, EntryRequest, DEFAULT_RAMP_ANGLE_DEG};
+use crate::error::{Error, Result};
+use crate::geom::P2;
+use crate::model::{OpType, Operation};
+use crate::ops::{Reach, allows_plunge, check, finish_with, z_levels};
+use crate::order::nearest_neighbour_order;
+use crate::tool::{Settings, Tool};
+
+/// One hole to bore: its centre and its finished diameter, in the stock frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hole {
+    pub centre: P2,
+    pub diameter: f64,
+}
+
+impl Hole {
+    pub fn new(centre: P2, diameter: f64) -> Self {
+        Hole { centre, diameter }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BoreRequest<'a> {
+    pub id: String,
+    pub tool: &'a Tool,
+    pub settings: Settings,
+    /// The holes to bore. Each must be larger than the cutter.
+    pub holes: &'a [Hole],
+    /// Hole floor, negative.
+    pub depth: f64,
+    /// Material left on the wall by the rough rings, mm. Zero when there is no finish
+    /// pass: the rough rings then cut to size themselves.
+    pub radial_stock: f64,
+    /// Cut the finished wall after the rough rings.
+    pub finish: bool,
+    pub entry: EntryMode,
+    pub ramp_angle_deg: f64,
+    /// The **cutter's** own limit, when the caller knows one: a flute that cannot reach the
+    /// entry's depth, or a number nobody stated. It is carried into every
+    /// [`crate::entry::EntryRecord`] so the plan prints the tool limit that forced a plunge,
+    /// rather than blaming the geometry for a gap in the tool's description.
+    pub entry_limit: Option<String>,
+    /// Material name, used only for the plunge policy.
+    pub material: String,
+    /// How the spindle turns and which way each ring is asked to cut. Defaults to `M3` and
+    /// climb, which walks every ring counter-clockwise: the material of a bore lies outside its
+    /// rings (on the right of CCW travel).
+    pub policy: DirectionPolicy,
+    /// What the stock already is where this operation cuts: the surface it starts at and the
+    /// room its shank has beside the wall. [`Reach::default`] is the pristine blank.
+    pub reach: Reach,
+}
+
+impl<'a> BoreRequest<'a> {
+    pub fn new(
+        id: impl Into<String>,
+        tool: &'a Tool,
+        settings: Settings,
+        holes: &'a [Hole],
+        depth: f64,
+    ) -> Self {
+        BoreRequest {
+            id: id.into(),
+            tool,
+            settings,
+            holes,
+            depth,
+            radial_stock: 0.0,
+            finish: true,
+            entry: EntryMode::default(),
+            ramp_angle_deg: DEFAULT_RAMP_ANGLE_DEG,
+            entry_limit: None,
+            material: String::new(),
+            policy: DirectionPolicy::default(),
+            reach: Reach::default(),
+        }
+    }
+}
+
+/// Coincident holes from a drawing with doubled entities are one hole, not two.
+fn dedupe(holes: &[Hole], tol: f64) -> Vec<Hole> {
+    let mut out: Vec<Hole> = Vec::with_capacity(holes.len());
+    for h in holes {
+        if !out.iter().any(|o| o.centre.dist(h.centre) <= tol) {
+            out.push(*h);
+        }
+    }
+    out
+}
+
+pub fn plan(req: &BoreRequest<'_>) -> Result<Operation> {
+    let tool = req.tool;
+    let settings = req.settings;
+    check(&req.id, tool, &settings, req.depth, req.reach)?;
+    if req.holes.is_empty() {
+        return Err(Error::geometry(format!("{}: no holes to bore", req.id)));
+    }
+    if !req.radial_stock.is_finite() || req.radial_stock < 0.0 {
+        return Err(Error::config(format!(
+            "{}: radial stock must be zero or positive, got {}",
+            req.id, req.radial_stock
+        )));
+    }
+
+    let tool_r = tool.diameter / 2.0;
+    let holes = dedupe(req.holes, 1e-3);
+    for h in &holes {
+        if !h.diameter.is_finite() || h.diameter <= 0.0 {
+            return Err(Error::config(format!(
+                "{}: hole diameter must be positive, got {}",
+                req.id, h.diameter
+            )));
+        }
+        // A cutter that does not fit in the hole cannot enter it. Saying so is better
+        // than emitting a path that rubs the wall away before the first ring.
+        if h.diameter <= tool.diameter + 1e-9 {
+            return Err(Error::config(format!(
+                "{}: hole ⌀{} at ({:.3}, {:.3}) is not bigger than the ⌀{} cutter; drill it instead of boring it",
+                req.id, h.diameter, h.centre.x, h.centre.y, tool.diameter
+            )));
+        }
+    }
+
+    let levels = z_levels(req.depth, settings.stepdown)?;
+    let order = order_permutation(&holes);
+
+    let mut b = PathBuilder::new(settings, req.depth).with_arc_fitting(true);
+    b.retract()?;
+
+    let mut report = DirectionReport::new(&req.policy);
+    // One entry record per hole: this is what the plan quotes when the operator asks why a hole
+    // plunged instead of spiralling in.
+    let mut entries: Vec<crate::entry::EntryRecord> = Vec::new();
+    // A bore's material lies outside its rings, like a pocket's: M3 climb is counter-clockwise.
+    let clockwise = !req.policy.walk_counter_clockwise(false);
+    let sense = req.policy.sense_of(false, !clockwise);
+
+    for i in order {
+        let Some(hole) = holes.get(i).copied() else {
+            continue;
+        };
+        bore_one(&mut b, req, hole, &levels, tool_r, clockwise, &sense, &mut report, &mut entries)?;
+    }
+
+    b.retract()?;
+    b.validate()?;
+    let mut op = finish_with(&req.id, OpType::Bore, tool, settings, b.into_segments(), Some(report));
+    op.entries = entries;
+    Ok(op)
+}
+
+/// Nearest-neighbour from the first hole, so the cutter does not tour the plate.
+fn order_permutation(holes: &[Hole]) -> Vec<usize> {
+    let points: Vec<P2> = holes.iter().map(|h| h.centre).collect();
+    nearest_neighbour_order(points.first().copied(), &points)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bore_one(
+    b: &mut PathBuilder,
+    req: &BoreRequest<'_>,
+    hole: Hole,
+    levels: &[f64],
+    tool_r: f64,
+    clockwise: bool,
+    sense: &CutSense,
+    report: &mut DirectionReport,
+    entries: &mut Vec<crate::entry::EntryRecord>,
+) -> Result<()> {
+    let hole_r = hole.diameter / 2.0;
+    // Where the cutter's centre goes for the finished wall, and the wall the rough
+    // rings are allowed to reach.
+    let wall_r = hole_r - tool_r;
+    let rough_r = (wall_r - req.radial_stock).max(0.0);
+
+    let region = crate::ops::drill::hole_region(hole.centre, hole.diameter, 1e-4);
+    if region.is_empty() {
+        return Err(Error::geometry(format!(
+            "{}: hole at ({:.3}, {:.3}) has no area to bore",
+            req.id, hole.centre.x, hole.centre.y
+        )));
+    }
+    let allowed = region.inflate(-(tool_r + req.radial_stock));
+
+    let entry_request = EntryRequest {
+        region: &region,
+        allowed: &allowed,
+        tool_radius: tool_r,
+        stepdown: req.settings.stepdown.min(-req.depth),
+        ramp_angle_deg: req.ramp_angle_deg,
+        mode: req.entry,
+        allow_plunge: allows_plunge(&req.material),
+        towards: Some(hole.centre),
+    };
+    let entry_plan = entry::plan(&entry_request)?;
+    // Recorded before the moves are cut, so the record and the path are the same decision.
+    entries.push(crate::entry::EntryRecord::of(&entry_request, &entry_plan, req.depth, req.entry_limit.as_deref()));
+
+    b.hop_to(hole.centre)?;
+    // Descent: the entry planner decided how the cutter gets in, and the bore follows it. A
+    // helix clears the core of the hole on a spiral; a ramp slides down a straight run; a
+    // plunge is the answer when the hole gives the cutter room for neither and the material
+    // allows one — a hole only a hair larger than the cutter, where there is no room for a
+    // spiral or a run, and refusing it was the invariant this branch used to hit.
+    match entry_plan.mode {
+        EntryMode::Helix => entry::helix(b, &entry_plan, 0.0, req.depth)?,
+        EntryMode::Ramp => entry::ramp(b, &entry_plan, 0.0, req.depth)?,
+        EntryMode::Plunge | EntryMode::Auto => {
+            b.feed_to(crate::geom::P3::at(entry_plan.point, req.depth), req.settings.plunge)?;
+        }
+    }
+
+    let start_r = entry_plan.helix_radius.max(0.0);
+    let radii = ring_radii(start_r, rough_r, req.settings.stepover);
+
+    // Rough rings, floor to top: at each depth the cutter steps out from the core it
+    // just made to the oversize wall, scaling feed per ring from its actual radial engagement.
+    // On small internal bores where orbit radius `r < tool_r`, internal circular curvature already
+    // multiplies peripheral flute velocity by `(r + tool_r) / r > 2x`, so never boost above nominal
+    // feed (`<= nom_feed`). Pinned operator feeds (`req.settings.pin_feed`) are never scaled.
+    let tool_d = req.tool.diameter.max(1e-6);
+    let nom_feed = req.settings.feed;
+    for z in levels.iter().rev().copied() {
+        let mut prev_r = start_r;
+        for &r in &radii {
+            let dr = if prev_r <= 1e-4 {
+                (2.0 * r).min(tool_d)
+            } else {
+                (r - prev_r).max(0.0).min(tool_d)
+            };
+            let ae_ratio = if dr <= 1e-4 {
+                0.35
+            } else {
+                (dr / tool_d).clamp(0.05, 1.0)
+            };
+            let raw_feed = super::engagement_feed_for(&req.settings, ae_ratio, &req.material);
+            let ring_feed = if !req.settings.pin_feed && r < tool_r {
+                raw_feed.min(nom_feed)
+            } else {
+                raw_feed
+            };
+            b.set_feed(Some(ring_feed));
+            cut_ring(b, hole.centre, r, z, clockwise)?;
+            report.pass(*sense, std::f64::consts::TAU * r.abs());
+            prev_r = r;
+        }
+    }
+
+    if req.finish && req.radial_stock > 0.0 && wall_r > 0.0 {
+        // Light radial finishing allowance: never derate below nominal feed.
+        b.set_feed(None);
+        for z in levels.iter().rev().copied() {
+            cut_ring(b, hole.centre, wall_r, z, clockwise)?;
+            report.pass(*sense, std::f64::consts::TAU * wall_r);
+        }
+    }
+    b.set_feed(None);
+
+    b.retract()?;
+    Ok(())
+}
+
+/// Radii to step through, from the core the entry cleared out to the wall.
+fn ring_radii(start: f64, wall: f64, stepover: f64) -> Vec<f64> {
+    if wall <= start + 1e-9 {
+        return vec![wall.max(0.0)];
+    }
+    let step = stepover.max(1e-3);
+    let mut out = Vec::new();
+    let mut r = start.max(0.0);
+    let mut guard = 0;
+    while r < wall - 1e-9 {
+        out.push(r);
+        r += step;
+        guard += 1;
+        if guard > 100_000 {
+            break;
+        }
+    }
+    out.push(wall);
+    out
+}
+
+/// One full circle at `radius`, cut at constant `z`.
+///
+/// The points are dense and handed to [`PathBuilder::feed_polyline`], which fits the
+/// contract's arcs back out of them: the post gets `G2`/`G3`, not a hundred chords.
+fn cut_ring(b: &mut PathBuilder, centre: P2, radius: f64, z: f64, clockwise: bool) -> Result<()> {
+    let r = radius.abs();
+    if r < 1e-6 {
+        // A zero-radius ring is the cutter spinning in place: nothing to cut.
+        return Ok(());
+    }
+    const SEGMENTS: usize = 72;
+    let mut pts = Vec::with_capacity(SEGMENTS + 1);
+    for i in 0..=SEGMENTS {
+        #[allow(clippy::cast_precision_loss)]
+        let turn = i as f64 / SEGMENTS as f64;
+        let a = std::f64::consts::TAU * if clockwise { -turn } else { turn };
+        pts.push(centre + P2::polar(r, a));
+    }
+    let feed = b.settings().feed;
+    b.feed_polyline(&pts, z)?;
+    // feed_polyline cuts at the operation's feed; restate it for the next call's arclength.
+    let _ = feed;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Segment;
+    use crate::tool::{Tool, ToolType};
+
+    fn mill() -> Tool {
+        let mut t = Tool::new("T1", ToolType::Flat, 3.175);
+        t.flute_length = 12.0;
+        t
+    }
+
+    fn holes(diameter: f64) -> Vec<Hole> {
+        vec![
+            Hole::new(P2::new(0.0, 0.0), diameter),
+            Hole::new(P2::new(30.0, 0.0), diameter),
+        ]
+    }
+
+    fn cut_points(op: &Operation) -> Vec<[f64; 3]> {
+        op.segments
+            .iter()
+            .filter(|s| s.is_cut())
+            .map(Segment::to)
+            .collect()
+    }
+
+    fn max_radius(op: &Operation, centre: P2, upto_z: f64) -> f64 {
+        cut_points(op)
+            .iter()
+            .filter(|p| (p[2] - upto_z).abs() < 1e-6)
+            .map(|p| P2::new(p[0], p[1]).dist(centre))
+            .fold(0.0_f64, f64::max)
+    }
+
+    #[test]
+    fn a_hole_bigger_than_the_cutter_is_bored_round() {
+        let tool = mill();
+        let h = holes(20.0);
+        let req = BoreRequest::new("b1", &tool, Settings::default(), &h, -8.0);
+        let op = plan(&req).expect("plan");
+        assert_eq!(op.kind, OpType::Bore);
+        assert!((op.min_z() + 8.0).abs() < 1e-9, "reached the floor");
+        // Both holes were bored.
+        let near_first = cut_points(&op)
+            .iter()
+            .filter(|p| P2::new(p[0], p[1]).dist(P2::new(0.0, 0.0)) < 15.0)
+            .count();
+        let near_second = cut_points(&op)
+            .iter()
+            .filter(|p| P2::new(p[0], p[1]).dist(P2::new(30.0, 0.0)) < 15.0)
+            .count();
+        assert!(near_first > 0 && near_second > 0, "both holes cut");
+    }
+
+    #[test]
+    fn every_cut_stays_inside_the_finished_wall() {
+        let tool = mill();
+        let h = vec![Hole::new(P2::ORIGIN, 20.0)];
+        let req = BoreRequest::new("b1", &tool, Settings::default(), &h, -8.0);
+        let op = plan(&req).expect("plan");
+        // The cutter centre may never be further out than hole radius minus tool radius.
+        let limit = 10.0 - 1.5875 + 1e-6;
+        for p in cut_points(&op) {
+            let r = P2::new(p[0], p[1]).dist(P2::ORIGIN);
+            assert!(r <= limit, "cut at radius {r} beyond the wall {limit}");
+        }
+    }
+
+    #[test]
+    fn a_hole_only_a_hair_larger_than_the_cutter_is_bored_to_size() {
+        // The case that used to be refused: 0.225 mm of hole over the cutter leaves no room for
+        // a helix (the entry wants 0.4·r) and none for a ramp, so the entry is a straight plunge
+        // and the bore's one step-out ring has to take the last 0.1125 mm to the wall.
+        let tool = mill();
+        let h = vec![Hole::new(P2::ORIGIN, 3.4)];
+        let req = BoreRequest::new("b1", &tool, Settings::default(), &h, -6.0);
+        let op = plan(&req).expect("a snug hole is bored, not refused");
+        assert!((op.min_z() + 6.0).abs() < 1e-9, "reached the floor");
+        // The step-out ring's radius is the annulus: cutter centre 0.1125 from the hole's axis, so
+        // the cutter's edge lands on Ø3.4 rather than leaving 0.1125 mm of wall standing.
+        let ring = max_radius(&op, P2::ORIGIN, -6.0);
+        assert!((ring - 0.1125).abs() < 1e-3, "the ring takes the wall to size: {ring}");
+        for p in cut_points(&op) {
+            let r = P2::new(p[0], p[1]).dist(P2::ORIGIN);
+            assert!(r <= 0.1125 + 1e-6, "cut at radius {r} beyond the annulus");
+        }
+    }
+
+    #[test]
+    fn a_hole_the_size_of_the_cutter_is_refused() {
+        let tool = mill();
+        let h = vec![Hole::new(P2::ORIGIN, 3.175)];
+        let req = BoreRequest::new("b1", &tool, Settings::default(), &h, -5.0);
+        match plan(&req) {
+            Err(Error::Config(m)) => assert!(m.contains("drill it"), "{m}"),
+            other => panic!("expected a config error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn radial_stock_leaves_the_wall_oversize() {
+        let tool = mill();
+        let h = vec![Hole::new(P2::ORIGIN, 20.0)];
+        let mut req = BoreRequest::new("b1", &tool, Settings::default(), &h, -8.0);
+        req.radial_stock = 0.5;
+        req.finish = false;
+        let op = plan(&req).expect("plan");
+        // The widest ring the rough pass cuts sits `radial_stock` inside the wall.
+        let widest = cut_points(&op)
+            .iter()
+            .map(|p| P2::new(p[0], p[1]).dist(P2::ORIGIN))
+            .fold(0.0_f64, f64::max);
+        let expected = 10.0 - 1.5875 - 0.5;
+        assert!(
+            (widest - expected).abs() < 0.02,
+            "rough wall at {widest}, expected about {expected}"
+        );
+    }
+
+    #[test]
+    fn the_finish_pass_cuts_the_wall_the_rough_pass_left() {
+        let tool = mill();
+        let h = vec![Hole::new(P2::ORIGIN, 20.0)];
+        let mut req = BoreRequest::new("b1", &tool, Settings::default(), &h, -8.0);
+        req.radial_stock = 0.5;
+        let op = plan(&req).expect("plan");
+        let wall = 10.0 - 1.5875;
+        let widest = cut_points(&op)
+            .iter()
+            .map(|p| P2::new(p[0], p[1]).dist(P2::ORIGIN))
+            .fold(0.0_f64, f64::max);
+        assert!(
+            (widest - wall).abs() < 0.02,
+            "finish wall at {widest}, expected {wall}"
+        );
+        assert!(max_radius(&op, P2::ORIGIN, -8.0) > wall - 0.02);
+    }
+
+    #[test]
+    fn without_a_finish_pass_the_wall_is_not_recut() {
+        let tool = mill();
+        let h = vec![Hole::new(P2::ORIGIN, 20.0)];
+        let mut req = BoreRequest::new("b1", &tool, Settings::default(), &h, -8.0);
+        req.radial_stock = 0.5;
+        req.finish = false;
+        let op = plan(&req).expect("plan");
+        let widest = cut_points(&op)
+            .iter()
+            .map(|p| P2::new(p[0], p[1]).dist(P2::ORIGIN))
+            .fold(0.0_f64, f64::max);
+        assert!(
+            widest <= 10.0 - 1.5875 - 0.5 + 1e-3,
+            "cut past the oversize wall at {widest}"
+        );
+    }
+
+    #[test]
+    fn every_rapid_is_at_or_above_the_safe_plane() {
+        let tool = mill();
+        let h = holes(16.0);
+        let settings = Settings::default();
+        let req = BoreRequest::new("b1", &tool, settings, &h, -6.0);
+        let op = plan(&req).expect("plan");
+        for seg in &op.segments {
+            if let Segment::Rapid { to } = seg {
+                assert!(to[2] >= settings.safe_z - 1e-9, "rapid at z={}", to[2]);
+            }
+        }
+    }
+
+    #[test]
+    fn holes_are_visited_by_nearest_neighbour_not_by_file_order() {
+        let tool = mill();
+        // Deliberately out of order: the far hole is listed before its neighbours.
+        let cents = [
+            P2::new(0.0, 0.0),
+            P2::new(50.0, 50.0),
+            P2::new(6.0, 0.0),
+            P2::new(0.0, 6.0),
+        ];
+        let h: Vec<Hole> = cents.iter().map(|c| Hole::new(*c, 12.0)).collect();
+        let req = BoreRequest::new("b1", &tool, Settings::default(), &h, -5.0);
+        let op = plan(&req).expect("plan");
+        // Which hole each cut point belongs to, in the order the file visits them.
+        let mut seen: Vec<usize> = Vec::new();
+        for p in cut_points(&op) {
+            let q = P2::new(p[0], p[1]);
+            let mut best = 0usize;
+            let mut best_d = f64::MAX;
+            for (i, c) in cents.iter().enumerate() {
+                let d = q.dist(*c);
+                if d < best_d {
+                    best_d = d;
+                    best = i;
+                }
+            }
+            if seen.last() != Some(&best) {
+                seen.push(best);
+            }
+        }
+        assert_eq!(seen.first().copied(), Some(0), "starts at the first hole");
+        // The next hole is a neighbour, not the far corner.
+        let second = seen.get(1).copied().unwrap_or(1);
+        assert!(second == 2 || second == 3, "went to the far hole: {seen:?}");
+    }
+
+    #[test]
+    fn duplicate_holes_are_bored_once() {
+        let tool = mill();
+        let h = vec![
+            Hole::new(P2::new(1.0, 1.0), 12.0),
+            Hole::new(P2::new(1.0 + 1e-9, 1.0), 12.0),
+        ];
+        let req = BoreRequest::new("b1", &tool, Settings::default(), &h, -5.0);
+        let op = plan(&req).expect("plan");
+        let max_r = cut_points(&op)
+            .iter()
+            .map(|p| P2::new(p[0], p[1]).dist(P2::new(1.0, 1.0)))
+            .fold(0.0_f64, f64::max);
+        // One hole's worth of rings, never a second pass at a distant centre.
+        assert!(max_r < 12.0, "{max_r}");
+    }
+
+    #[test]
+    fn no_holes_is_an_error() {
+        let tool = mill();
+        let h: Vec<Hole> = Vec::new();
+        let req = BoreRequest::new("b1", &tool, Settings::default(), &h, -5.0);
+        assert!(matches!(plan(&req), Err(Error::Geometry(_))));
+    }
+
+    #[test]
+    fn ring_radii_step_out_and_finish_on_the_wall() {
+        let r = ring_radii(2.0, 6.0, 2.0);
+        assert_eq!(r.first().copied(), Some(2.0));
+        assert_eq!(r.last().copied(), Some(6.0));
+        assert!((r.len() as f64 - 3.0).abs() < 1e-9, "{r:?}");
+        // A wall inside the core is one ring at the wall, never a negative radius.
+        assert_eq!(ring_radii(5.0, 2.0, 1.0), vec![2.0]);
+    }
+
+    #[test]
+    fn small_bore_does_not_boost_above_nominal_and_pinned_feed_is_exact() {
+        // Round 3 [Finding 3]: Ø2.20 mm bore with Ø2.00 mm mill has orbit radius 0.10 mm < tool_r 1.0 mm.
+        // Chip-thinning boost MUST be capped at nominal (540 mm/min), never accelerated to 729 mm/min!
+        let mut t2 = Tool::new("T2", ToolType::Flat, 2.0);
+        t2.flute_length = 10.0;
+        let small_settings = Settings {
+            feed: 540.0,
+            plunge: 260.0,
+            stepdown: 0.6,
+            stepover: 0.6,
+            ..Settings::default()
+        };
+        let small_holes = vec![Hole::new(P2::ORIGIN, 2.20)];
+        let mut req = BoreRequest::new("small-bore", &t2, small_settings, &small_holes, -2.0);
+        req.material = "aluminum_6061".to_string();
+        let op = plan(&req).expect("small bore plans");
+        let max_feed = op
+            .segments
+            .iter()
+            .filter_map(|s| match s {
+                Segment::Feed { feed, .. } => Some(*feed),
+                Segment::Arc { feed, .. } => Some(feed.unwrap_or(op.settings.feed)),
+                Segment::Rapid { .. } => None,
+            })
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_feed <= 540.0 + 1e-6,
+            "small bore (r_orbit=0.10 < tool_r=1.0) must never boost above nominal 540, got {max_feed}"
+        );
+
+        // Round 3 [Finding 2]: large bore with `pin_feed: true` MUST run every cutting move at exact 333.0.
+        let t1 = mill();
+        let pinned = Settings {
+            feed: 333.0,
+            plunge: 111.0,
+            stepdown: 1.0,
+            stepover: 0.6,
+            pin_feed: true,
+            ..Settings::default()
+        };
+        let big_holes = vec![Hole::new(P2::ORIGIN, 12.0)];
+        let mut preq = BoreRequest::new("pinned-bore", &t1, pinned, &big_holes, -2.0);
+        preq.material = "aluminum_6061".to_string();
+        let pop = plan(&preq).expect("pinned bore plans");
+        for seg in &pop.segments {
+            match seg {
+                Segment::Feed { feed, .. } => assert!(
+                    (*feed - 333.0).abs() < 1e-6 || (*feed - 111.0).abs() < 1e-6,
+                    "pinned bore feed mutated to {feed}"
+                ),
+                Segment::Arc { feed, .. } => {
+                    let f = feed.unwrap_or(pop.settings.feed);
+                    assert!(
+                        (f - 333.0).abs() < 1e-6 || (f - 111.0).abs() < 1e-6,
+                        "pinned bore arc feed mutated to {f}"
+                    );
+                }
+                Segment::Rapid { .. } => {}
+            }
+        }
+    }
+}

@@ -1,0 +1,12 @@
+# Paths a merge resolves by REGENERATING them, never by hand.
+#
+# One path or glob per line ('#' starts a comment). A conflict on one of these is not a seam
+# finding: nothing in the file is anybody's intent, so no choice is being made when it is
+# rewritten. The runner reports these separately from source conflicts, keeps them out of the
+# hotspot ledger, and the resolver takes the incoming side and regenerates the file.
+#
+# Why Cargo.lock is here: both sides add packages to one dependency graph, so upstream's bump and
+# our crates land on the same lines every single cycle, and the answer is always "the graph, not
+# the text". Resolve with `cargo metadata --offline` / `cargo update -p <crate>` and commit what
+# the tool wrote.
+Cargo.lock

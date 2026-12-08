@@ -1,0 +1,16 @@
+{
+  "en": {
+    "ui.manufacture_lettering_region": "LETTERING — WHAT THE CUT FOLLOWS",
+    "ui.manufacture_lettering_blurb": "The letters are a sketch: pick the drawing the cutter follows, drawn parallel to the face at its own height (z = {z} mm in the job's frame). A flat cutter cannot cut lettering — mount the V-bit, chamfer mill or engraving bit the rack holds.",
+    "ui.manufacture_lettering_no_sketch": "This design has no sketch to engrave: draw the lettering as a sketch first — the cut follows its closed outlines.",
+    "ui.manufacture_lettering_pick": "Pick the sketch the letters are drawn in.",
+    "ui.manufacture_lettering_tool": "Bit",
+    "ui.manufacture_lettering_shape": "T{slot} {name} · {shape}",
+    "ui.manufacture_lettering_width": "Groove width, mm",
+    "ui.manufacture_lettering_flat_depth": "Deepest cut, mm (blank: as deep as the region asks)",
+    "ui.manufacture_lettering_too_narrow": "A {width} mm groove is narrower than the Ø{tip} mm flat at {tool}'s point, so no depth makes it — the flat cuts that wide as soon as it touches. Ask for at least {tip} mm, or mount a bit with a smaller tip.",
+    "ui.manufacture_lettering_added": "Lettering added:",
+    "ui.manufacture_region_sketch": "region: sketch · {loops} loops",
+    "ui.manufacture_z_levels": "Z levels"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "en": {
+    "ui.manufacture_rack_by_hand": "hand-loaded (no ATC)",
+    "ui.manufacture_rack_hand_loaded_note": "No M6 is posted for this cutter and no tool length is measured: the Z zero you set with it in the spindle is its only length",
+    "ui.manufacture_rack_one_by_hand": "two rows are hand-loaded: a program can hold one cutter in the spindle, so keep one and give the other a pocket —",
+    "ui.manufacture_post_hand_loaded": "hand-loaded {slots}: no M6 and no tool-length measurement in this program — set Z with it in the spindle, and cut it in the air first"
+  }
+}

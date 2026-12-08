@@ -1,0 +1,18 @@
+{
+  "en": {
+    "ui.manufacture_view_title": "What the view draws over the stock",
+    "ui.manufacture_show_toolpaths": "Toolpaths",
+    "ui.manufacture_show_stock": "Stock",
+    "ui.manufacture_show_table": "Machine table, origin and envelope",
+    "ui.manufacture_show_tool": "Tool",
+    "ui.manufacture_show_envelope": "Machine clearance sweep (diagnostic): the padded boxes the check walks",
+    "ui.manufacture_show_labels": "Labels and view buttons",
+    "ui.manufacture_show_region": "Face region: its loops, and the one the operation takes",
+    "ui.manufacture_region_face": "region: the whole face",
+    "ui.manufacture_region_loops": "region: loops",
+    "ui.manufacture_region_polygon": "region: polygon",
+    "ui.manufacture_region_bound": "picked loop bound to the operation: loop",
+    "ui.manufacture_region_whole": "whole face",
+    "ui.manufacture_region_other_face": "that operation is planned on another face: click a loop after choosing one this face carries"
+  }
+}

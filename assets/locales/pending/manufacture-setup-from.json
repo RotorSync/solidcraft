@@ -1,0 +1,9 @@
+{
+  "en": {
+    "ui.manufacture_job_from_blank": "created from a blank (no reference face here)",
+    "ui.manufacture_job_from_face": "created from {body}, face {face}",
+    "ui.manufacture_job_face_missing": "This job needs the face it was created from and that face is missing — pick it in the design, then press Create job.",
+    "ui.manufacture_job_unrestorable": "This job cannot be replanned: {reason} — pick the face in the design, then press Create job.",
+    "ui.manufacture_canvas_unrestorable": "The setup in this design could not be replanned — the Setup page says what is wrong and where to fix it."
+  }
+}

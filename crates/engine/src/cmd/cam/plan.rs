@@ -1,0 +1,5666 @@
+//! Split out of `cmd::cam` by a pure move; see `super` for the module's own docs.
+
+use super::*;
+
+/// Write the job's setup into the document. Called by every command that changes the job: the
+/// document is what a save keeps, so the job and the document never disagree about the setup.
+pub(crate) fn write_setup(s: &mut Session) {
+    let setup = s.cam.as_ref().map(|job| job.setup.clone());
+    s.doc_mut().cam = setup;
+}
+
+/// The area an operation is planned on when it names a face of its own, in the job's frame.
+/// `None` means the job's own face, which needs no lookup.
+///
+/// `pub(crate)` because the planner resolves the same face when it proposes an operation on a
+/// level of the part other than the machined one, and again when that row is accepted: a level
+/// pocket has to be planned against *its* face, never the job's.
+pub(crate) fn operation_area(s: &Session, job: &CamJob, face: Option<u64>, cmd: &'static str) -> Result<Option<FaceArea>> {
+    let Some(index) = face else { return Ok(None) };
+    let index = usize::try_from(index).map_err(|_| bad(cmd, "the face index is too large"))?;
+    let state = s.world_state()?;
+    let body = state.bodies.iter().find(|b| b.name == job.body).ok_or_else(|| bad(cmd, format!("there is no body named `{}`", job.body)))?;
+    Ok(Some(operation_face(body, index, &job.frame)?))
+}
+
+/// The area a **side-A** operation is planned on when it names a face: `None` when the number is
+/// the job's own face, because that face needs no lookup.
+///
+/// **A number that is the job's own face is the job's own face, not a second reading of it.**
+/// [`operation_area`] resolves a number into that face's *own* boundary; the job's own region is
+/// that boundary with the mouths of the levels cut into it subtracted (they are already open). The
+/// two are the same surface and different areas, so an operation that spelled the number would cut
+/// slightly differently from the same operation that left it out — and it is the view that makes
+/// the number unavoidable, because `cam.job` prints `face` on every operation whose plan it
+/// reports. Copying a whole-face pocket out of its own view therefore produced a copy that swept
+/// the pocket's mouth the original had never entered. A flat job has one area per surface, so the
+/// number and the silence are one answer; the planner's own `None` path is the one every operation
+/// took before a face could be named at all, and it is the one this returns.
+///
+/// A later setup keeps its number: side B names the face of the *turned-over* part, and the same
+/// index there is a different surface (rotary indices likewise), which is why only side A of a
+/// flat job collapses here.
+pub(super) fn named_face_area(s: &Session, job: &CamJob, face: Option<u64>, cmd: &'static str) -> Result<Option<FaceArea>> {
+    if !job.is_rotary() && face.and_then(|f| usize::try_from(f).ok()) == Some(job.face) {
+        return Ok(None);
+    }
+    operation_area(s, job, face, cmd)
+}
+
+/// The area a **side-B** operation is planned on: the same face, read off the part as the flip
+/// leaves it.
+///
+/// The body passed in is the model turned over in the job's own frame (so the face that pointed
+/// down points up), and the frame is the job's, unchanged: the flip is in the frame, which is why
+/// the loops and the height that come back are already the second program's coordinates. An
+/// operation that names no face gets the top of the turned-over part, which is the face that was
+/// on the plate.
+pub(crate) fn operation_area_on(body: &ModelBody, job: &CamJob, face: Option<u64>, cmd: &'static str) -> Result<FaceArea> {
+    let index = match face {
+        Some(index) => usize::try_from(index).map_err(|_| bad(cmd, "the face index is too large"))?,
+        // **The face a setup chooses is the plane it lies in.** A later setup names no face: the
+        // planner takes the one left on top of the turned body, and that part's flat side can be
+        // split into several coplanar faces (the E13g lid's back, cut in two by its o-ring groove),
+        // so the single face would plan against half the side. See [`crate::cmd::cam::face::plane_area`].
+        None => return crate::cmd::cam::face::plane_area(body, top_face(body, cmd)?, &job.frame, cmd),
+    };
+    operation_face(body, index, &job.frame)
+}
+
+/// The body a setup's operations are planned against: the part turned the way the machine turns
+/// it for that setup.
+///
+/// A rotary setup turns about the X axis through the blank's centre; a two-sided job's side B is
+/// the blank turned over on the plate. Both are the same idea — read the named face off the part
+/// as the setup leaves it — so an index reuses the whole face/region/operation path rather than a
+/// second planner.
+pub(crate) fn body_for_setup(s: &Session, job: &CamJob, setup: u8, cmd: &'static str) -> Result<ModelBody> {
+    let index = usize::from(setup);
+    if !job.is_rotary() {
+        if index == 0 {
+            let state = s.world_state()?;
+            return state
+                .bodies
+                .iter()
+                .find(|b| b.name == job.body)
+                .cloned()
+                .ok_or_else(|| bad(cmd, format!("there is no body named `{}`", job.body)));
+        }
+        return crate::cmd::cam_flip::flipped_body(s, job, cmd);
+    }
+    let state = s.world_state()?;
+    let body = state
+        .bodies
+        .iter()
+        .find(|b| b.name == job.body)
+        .ok_or_else(|| bad(cmd, format!("there is no body named `{}` any more: this setup cannot be planned against it", job.body)))?;
+    let axis_y = job.frame.centre.y;
+    let axis_z = job.frame.top + job.rotary_axis_z();
+    rotated_body_about(body, axis_y, axis_z, job.setup.index_of(index), cmd)
+}
+
+/// **Which cells of `field` lie inside `region`**, read a row at a time instead of a point at a time.
+///
+/// Every raster in this file that asks "is this cell on the level?" uses
+/// [`Region::contains`](cam_core::region::Region::contains), which walks **every vertex of every
+/// loop** per point. On the operator's lid a level's region carries thousands of vertices over a
+/// loop set assembled from a tessellated relief, so a pass over the level's bounding box costs
+/// `cells × vertices` — around 10⁹ edge tests for one 4000 mm² level, which is the minutes-per-level
+/// the plan spends in [`standing_above`], [`level_apron`] and the already-open ground reading. The
+/// answer does not depend on the order the question is asked in, so it is read here the way a
+/// rasteriser reads a polygon: per row, the loop edges that cross that row's `y` give a sorted list
+/// of crossings, and the cells whose centre lies between crossing 1 and 2, 3 and 4, … are inside
+/// (even-odd, the same rule `contains` applies). That is `vertices + cells` per row: the cost falls
+/// with the number of rows instead of rising with the number of cells in every row.
+///
+/// The grid is the field's own; `i0..i1` and `j0..j1` are the window the caller means to ask about,
+/// and the returned mask is indexed `j * field.nx + i`.
+pub(crate) fn region_cell_mask(
+    region: &Region,
+    field: &crate::cmd::cam_field::Field,
+    i0: usize,
+    i1: usize,
+    j0: usize,
+    j1: usize,
+) -> Vec<bool> {
+    let nx = field.nx;
+    let mut mask = vec![false; nx * field.ny];
+    if region.is_empty() {
+        return mask;
+    }
+    let [cw, ch] = field.cell_size();
+    let (w, h) = (field.width, field.height);
+    if !(cw.is_finite() && ch.is_finite() && cw > 0.0 && ch > 0.0) {
+        return mask;
+    }
+    let mut xs: Vec<f64> = Vec::new();
+    // **An A/B switch for the reading itself.** `SC_CAM_LEVEL_BRUTE=1` asks the region about every
+    // cell, one `contains` at a time, exactly as the three rasters did before the scanline above —
+    // so a plan that moved can be attributed to this reading or ruled out of it, at the price the
+    // old reading cost. Off by default and it changes nothing.
+    if std::env::var_os("SC_CAM_LEVEL_BRUTE").is_some() {
+        let mut mask = vec![false; nx * field.ny];
+        for j in j0..j1 {
+            #[allow(clippy::cast_precision_loss)]
+            let y = -h / 2.0 + (j as f64 + 0.5) * ch;
+            for i in i0..i1 {
+                #[allow(clippy::cast_precision_loss)]
+                let x = -w / 2.0 + (i as f64 + 0.5) * cw;
+                if region.contains(P2::new(x, y)) {
+                    mask[j * nx + i] = true;
+                }
+            }
+        }
+        return mask;
+    }
+    for j in j0..j1 {
+        #[allow(clippy::cast_precision_loss)]
+        let y = -h / 2.0 + (j as f64 + 0.5) * ch;
+        xs.clear();
+        for l in region.loops() {
+            let n = l.len();
+            if n < 3 {
+                continue;
+            }
+            for k in 0..n {
+                let a = l[k];
+                let b = l[(k + 1) % n];
+                // The same half-open crossing rule a ray cast uses: an edge counts when it straddles
+                // the row, and a vertex shared by two edges counts once.
+                if (a.y > y) != (b.y > y) {
+                    let t = (y - a.y) / (b.y - a.y);
+                    xs.push(a.x + t * (b.x - a.x));
+                }
+            }
+        }
+        if xs.len() < 2 {
+            continue;
+        }
+        xs.sort_by(f64::total_cmp);
+        for pair in xs.chunks_exact(2) {
+            let (lo, hi) = (pair[0], pair[1]);
+            if !(hi > lo) {
+                continue;
+            }
+            // Cell centres: `x_i = -w/2 + (i + ½)·cw`. Inside means `lo <= x_i < hi`, so the cell
+            // indices form one contiguous run on every even-odd span.
+            let from = (((lo + w / 2.0) / cw) - 0.5).ceil();
+            let upto = (((hi + w / 2.0) / cw) - 0.5).ceil();
+            if !(from.is_finite() && upto.is_finite()) {
+                continue;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let from = from.max(i0 as f64).max(0.0) as usize;
+            #[allow(clippy::cast_possible_truncation)]
+            let upto = upto.clamp(0.0, i1 as f64).max(0.0) as usize;
+            for i in from..upto.min(nx) {
+                mask[j * nx + i] = true;
+            }
+        }
+    }
+    mask
+}
+
+/// **What a level row really clears, and which reading produced it.**
+///
+/// [`cleared_elsewhere`] answers with this rather than a bare region because two readers need the
+/// region and one of them needs to know whether the region is the level's own footprint or the
+/// *leftover* the rows ahead left of it: `plan_operation` trims a loop-named level row to that
+/// leftover, and it may only do so when this is the leftover — intersecting a loop with the
+/// unclipped level would be a second, different region for a row whose program must not move.
+pub(crate) struct Cleared {
+    /// The face with the hole mouths that go through it filled in and only the features that stand
+    /// on it left out, less the ground the rows ahead already opened where the stock says they did.
+    pub region: Region,
+    /// **True when `region` is the level minus the ground already open below this row's floor.**
+    pub from_leftover: bool,
+}
+
+/// The region an area-clearing row on **another face** really takes: the face's region with the
+/// mouths of the holes that go through it filled in, and only the features that stand on it left
+/// out ([`crate::cmd::cam_plan::level_region`]).
+///
+/// This is `None` — and then every caller plans the row from the face's own subtracted region,
+/// exactly as it always did — where the operation clears no area (`drill`, `bore`, `contour`,
+/// `trace`, a `rest` pass that derives its own region), where it cuts the job's own face (that path
+/// predates regions and must not move), and where the part cannot be read for this setup.
+///
+/// Three callers decide a level row's region and all three must ask here, or the plan, the program
+/// and the model disagree: [`plan_proposed_on_face`] (what `cam.plan` measures and
+/// `cam.plan.accept` installs), `cam::job::plan_job` (what a job rebuilt from a document plans) and
+/// `cam::ops` (what `cam.toolpath.add` plans).
+pub(crate) fn cleared_elsewhere(
+    s: &Session,
+    job: &CamJob,
+    spec: &solidcraft_doc::cam::CamOperation,
+    elsewhere: Option<&FaceArea>,
+    stock: Option<&StockModel>,
+    cmd: &'static str,
+) -> Option<Cleared> {
+    let face = elsewhere?;
+    if !matches!(spec.op.trim().to_ascii_lowercase().as_str(), "pocket" | "adaptive") {
+        return None;
+    }
+    let body = body_for_setup(s, job, spec.setup, cmd).ok()?;
+    let t_surface = std::time::Instant::now();
+    let surface = crate::cmd::cam_plan::PartSurface::of_body(&body, job).ok()?;
+    let surface_ms = t_surface.elapsed().as_secs_f64() * 1000.0;
+    let t_region = std::time::Instant::now();
+    let r = crate::cmd::cam_plan::level_region(face, Some(&surface), Some((&body, job)));
+    let region_ms = t_region.elapsed().as_secs_f64() * 1000.0;
+    if std::env::var_os("SC_RIM_DEBUG").is_some() {
+        eprintln!("cleared_elsewhere `{}` face z={:.3}: {} loops", spec.id, face.z, r.loops().len());
+        for (i, l) in r.loops().iter().enumerate() {
+            let xs = l.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+            let xe = l.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+            let ys = l.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+            let ye = l.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+            eprintln!("  region loop {} n={} hole={} bbox {:.2}x{:.2}", i + 1, l.len(), r.is_hole(i), xe - xs, ye - ys);
+        }
+    }
+    // **The ground the rows ahead already opened is not cut again.** The region above is the
+    // face's own geometry; the stock the row will be planned on may already stand at, or below,
+    // the floor this row cuts to — the facing pass, a hand-added operation, or a neighbouring
+    // clear took it off. A pass over that ground removes nothing, so it is taken out of the
+    // region the row is planned over. `None` (no stock in hand, a row with no floor of its own)
+    // keeps the old reading exactly.
+    // **Only a row the document's own setup does not hold** is cut against the leftover. A row of
+    // the program's own is planned exactly as it was — the clip is a planner choice about a
+    // feature still being proposed, and shrinking a stored row's region can make it unplannable (a
+    // 2 mm cutter that fitted the feature before no longer fits the remainder), which would fail
+    // the whole job's restore rather than improve a proposal.
+    let stored = s
+        .doc
+        .cam
+        .as_ref()
+        .is_some_and(|setup| setup.operations.iter().any(|o| o.id == spec.id && o.setup == spec.setup));
+    let (r, from_leftover) = match (stock, spec.depth, stored) {
+        (Some(stock), Some(depth), false) => {
+            let t_open = std::time::Instant::now();
+            let opened = crate::cmd::cam_plan::stock_open_below(job.stock.size, &r, stock, depth);
+            let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+            if std::env::var_os("SC_CAM_LEVEL_DEBUG").is_some() {
+                eprintln!(
+                    "  cleared_elsewhere `{}`: surface {surface_ms:.0} ms, level_region {region_ms:.0} ms, stock_open_below {open_ms:.0} ms",
+                    spec.id
+                );
+            }
+            match opened {
+                Some(open) => (r.difference(&open).unwrap_or_else(|_| r.clone()), true),
+                None => (r, false),
+            }
+        }
+        _ => (r, false),
+    };
+    Some(Cleared { region: r, from_leftover })
+}
+
+/// The loops a **sketch** hands the cutter, as a selection the planner can offset.
+///
+/// The job resolved the sketch's closed profiles into the stock frame when it was planned
+/// (`plan_job`), so this is a lookup and a nesting analysis: every loop of the drawing becomes a
+/// loop of the region, and the ones inside another are the holes the cutter keeps clear of. It is
+/// the same `Selection` a face region produces, which is why nothing downstream — offsets, the
+/// sheet, the viewport, the check — has to know the area came from a drawing rather than a face.
+fn sketch_selection(job: &CamJob, id: u64, cmd: &'static str) -> Result<cam_core::select::Selection> {
+    let region = job
+        .sketch_regions
+        .get(&id)
+        .ok_or_else(|| bad(cmd, format!("there are no loops resolved for sketch {id}: this is a bug in the CAM engine")))?;
+    let loops = cam_core::select::Loops::new(region.loops().to_vec());
+    let all: Vec<usize> = (0..loops.len()).collect();
+    Ok(cam_core::select::Selection { area: loops.region(), outer: loops.outer(), loops: all.clone(), holes: loops.holes(), chosen: all })
+}
+
+/// **The rims a `deburr` breaks**, and the words for the cutter that breaks them.
+///
+/// Two sources, joined — and the join is the point of the operation rather than a convenience:
+///
+/// * **the cut edges of the stock the rows ahead leave** ([`crate::cmd::cam_edges::edges`] over
+///   the planner's own stock model) say *which* rims exist, how tall each wall is, the dihedral
+///   angle at the arris, which side the material is on and whether a cutter can reach it. That is
+///   the question only the in-process stock can answer, because the edge did not exist before the
+///   cut that made it;
+/// * **the drawing's own loops** say exactly *where* each rim runs. The height field places a wall
+///   to its own cell — half a millimetre here — and a 0.5 mm break positioned half a millimetre
+///   into the material is a pass that leaves the arris standing, so a rim that matches a loop of
+///   the face is snapped onto that loop and the cut follows the line the part was drawn with.
+///
+/// A rim with no loop behind it (a groove an engraving cut, a wall a V-bit left slopey) keeps the
+/// field's own reading and says so in [`CutEdge::exact`], so the plan can tell the operator which
+/// lines are the drawing's and which are the stock's.
+fn deburr_rims(
+    job: &CamJob,
+    spec: &solidcraft_doc::cam::CamOperation,
+    elsewhere: Option<&FaceArea>,
+    stock: &StockModel,
+    tool: &cam_core::Tool,
+    cmd: &'static str,
+) -> Result<(Vec<Vec<P2>>, Vec<crate::cmd::cam_edges::CutEdge>)> {
+    let field = stock.surface_field();
+    let cell = field.cell_size()[0].max(1e-6);
+    // How close a cutter of this shape can get to a rim from above. A cone reaches its waist
+    // radius; a ball its own radius; the field's own cell is the floor of the measurement.
+    let clear = tool.radius().max(cell);
+    let found = crate::cmd::cam_edges::edges(&field, clear);
+    if found.is_empty() {
+        return Err(bad(
+            cmd,
+            format!(
+                "a `deburr` breaks the edges a cut leaves, and the stock this operation is planned on has none: \
+                 none of the operations ahead of `{}` leaves a floor meeting a wall. Cut the pockets, holes or \
+                 outline first, or put the deburr after the operation that makes the rim",
+                spec.id
+            ),
+        ));
+    }
+    // **Which rims.** No `edges` is the default the operator means: every rim a cutter can reach
+    // whose upper face is the highest one there is — the top of each pocket, each hole and the
+    // outline. A rim under material is one the pass cannot get to, and a rim on a lower level is a
+    // step inside a pocket, not an edge the part is handled by.
+    let chosen: Vec<crate::cmd::cam_edges::CutEdge> = if spec.edges.is_empty() {
+        let reachable: Vec<&crate::cmd::cam_edges::CutEdge> = found.iter().filter(|e| e.reachable).collect();
+        if reachable.is_empty() {
+            return Err(bad(
+                cmd,
+                format!(
+                    "every one of the {} cut edges this stock has stands under material a cutter cannot pass \
+                     over, so a deburr has nothing it can reach: cut the level over them first",
+                    found.len()
+                ),
+            ));
+        }
+        let top_of_reachable = reachable.iter().map(|e| e.above).fold(f64::NEG_INFINITY, f64::max);
+        reachable.into_iter().filter(|e| (e.above - top_of_reachable).abs() <= cell * 2.0 + 1e-9).cloned().collect()
+    } else {
+        let mut picked = Vec::with_capacity(spec.edges.len());
+        for id in &spec.edges {
+            let want = id.trim();
+            match found.iter().find(|e| e.id == want) {
+                Some(e) => picked.push(e.clone()),
+                None => {
+                    let ids = found.iter().map(|e| e.id.as_str()).collect::<Vec<_>>().join(", ");
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "`{want}` is not a cut edge of the stock this operation is planned on: it has {ids} \
+                             (run `cam.edges` for where each one is). An edge a cut does not create is not an \
+                             edge a deburr can break"
+                        ),
+                    ));
+                }
+            }
+        }
+        picked
+    };
+    if chosen.is_empty() {
+        return Err(bad(cmd, format!("no cut edge of this stock is at the top face, so a deburr on `{}` would break nothing", spec.id)));
+    }
+    // **Where exactly.** Each rim that matches a loop of the face is replaced by that loop.
+    let loops = elsewhere.map_or(&job.loops, |a| &a.loops);
+    let tol = cell * 4.0;
+    let mut rims: Vec<Vec<P2>> = Vec::with_capacity(chosen.len());
+    let mut refined: Vec<crate::cmd::cam_edges::CutEdge> = Vec::with_capacity(chosen.len());
+    for mut e in chosen {
+        if let Some(exact) = snap_rim(&e.rim, loops, tol) {
+            e.rim = exact;
+            e.exact = true;
+            e.length = rim_length(&e.rim);
+            let is_hole = matches!(e.material, crate::cmd::cam_edges::Material::Outside);
+            e.prior_cutter_radius = prior_cutter_radius_for_rim(
+                job,
+                spec.setup,
+                elsewhere.map_or(job.face, |a| a.index),
+                e.above,
+                &e.rim,
+                None,
+                is_hole,
+            );
+        }
+        rims.push(e.rim.clone());
+        refined.push(e);
+    }
+    Ok((rims, refined))
+}
+
+/// Find the smallest radius of a prior cylindrical milling cutter (in the same setup) that cut
+/// along `rim`, so an exact CAD deburr rim can follow the as-cut concave corner fillets instead of
+/// grooving into uncut stock at sharp CAD corners.
+fn prior_cutter_radius_for_rim(
+    job: &CamJob,
+    setup: u8,
+    face_index: usize,
+    face_z: f64,
+    rim: &[P2],
+    loop_ordinal: Option<u64>,
+    is_hole: bool,
+) -> Option<f64> {
+    if rim.len() < 3 {
+        return None;
+    }
+    // Sample up to 64 evenly-spaced vertices along the rim for fast proximity matching.
+    let step = (rim.len() / 64).max(1);
+    let samples: Vec<P2> = rim.iter().step_by(step).copied().collect();
+    if samples.is_empty() {
+        return None;
+    }
+    let mut best: Option<f64> = None;
+    for prev_op in &job.operations {
+        if matches!(
+            prev_op.kind,
+            cam_core::model::OpType::Deburr
+                | cam_core::model::OpType::Face
+                | cam_core::model::OpType::Drill
+        ) {
+            continue;
+        }
+        let prev_spec = job.setup.operations.iter().find(|s| s.id == prev_op.id);
+        let prev_setup = prev_spec.map_or(0, |s| s.setup);
+        if prev_setup != setup {
+            continue;
+        }
+        let tool_slot = job
+            .placement
+            .get(&prev_op.id)
+            .map(|p| p.tool)
+            .or_else(|| prev_spec.and_then(|s| s.tool));
+        let Some(jt) = job.tool_for(tool_slot) else {
+            continue;
+        };
+        if !matches!(
+            jt.tool.kind,
+            cam_core::ToolType::Flat | cam_core::ToolType::Ball | cam_core::ToolType::Bull
+        ) {
+            continue;
+        }
+        let r = jt.tool.radius();
+        if !r.is_finite() || r <= 1e-4 {
+            continue;
+        }
+        // Check 1: explicit loop / outer-contour match in the same setup.
+        let explicit_match = match (loop_ordinal, prev_spec) {
+            (Some(ord), Some(ps)) => {
+                let in_loops = ps.region.as_ref().is_some_and(|reg| reg.loops.contains(&ord));
+                let outer_contour = ord == 1
+                    && !is_hole
+                    && ps.op.eq_ignore_ascii_case("contour")
+                    && ps.face.unwrap_or(job.face as u64) == face_index as u64
+                    && ps.region.as_ref().is_none_or(|reg| reg.silhouette || reg.loops.is_empty() || reg.loops.contains(&1));
+                in_loops || outer_contour
+            }
+            _ => false,
+        };
+        // Check 2: geometric proximity — at least 2 sampled rim points within `r + 0.35 mm` of
+        // cutting segments below `face_z - 0.05 mm`.
+        let near_match = if explicit_match {
+            true
+        } else {
+            let tol = r + 0.35;
+            let tol2 = tol * tol;
+            let mut hits = 0usize;
+            let need = 2usize.min(samples.len());
+            'sample: for &pt in &samples {
+                let mut prev_pos: Option<[f64; 3]> = None;
+                for seg in &prev_op.segments {
+                    let to = seg.to();
+                    if let Some(from) = prev_pos {
+                        if seg.is_cut() && from[2].min(to[2]) < face_z - 0.05 {
+                            let dx = to[0] - from[0];
+                            let dy = to[1] - from[1];
+                            let len2 = dx * dx + dy * dy;
+                            let t = if len2 > 1e-12 {
+                                (((pt.x - from[0]) * dx + (pt.y - from[1]) * dy) / len2).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let px = from[0] + t * dx - pt.x;
+                            let py = from[1] + t * dy - pt.y;
+                            if px * px + py * py <= tol2 {
+                                hits += 1;
+                                if hits >= need {
+                                    break 'sample;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    prev_pos = Some(to);
+                }
+            }
+            hits >= need
+        };
+        if near_match {
+            best = Some(match best {
+                Some(cur) => cur.min(r),
+                None => r,
+            });
+        }
+    }
+    best
+}
+
+/// Collect exact physical holding-tab bridges left by earlier contour operations on the same setup
+/// (computed directly from the contour geometry via `contour::tab_keepouts_for`, never by scanning
+/// emitted Z-levels or double-padding by the prior cutter radius).
+fn prior_tab_keepouts(job: &CamJob, spec: &solidcraft_doc::cam::CamOperation) -> Vec<cam_core::ops::deburr::TabKeepout> {
+    let mut out = Vec::new();
+    for prior_op in &job.operations {
+        if prior_op.kind != cam_core::model::OpType::Contour {
+            continue;
+        }
+        let Some(prior_spec) = job.setup.operations.iter().find(|s| s.id == prior_op.id) else {
+            continue;
+        };
+        if prior_spec.setup != spec.setup {
+            continue;
+        }
+        if let Some(place) = job.placement.get(prior_op.id.as_str()) {
+            out.extend_from_slice(&place.tab_keepouts);
+        }
+    }
+    out
+}
+
+/// **The drawing's own version of a rim**, when one of the face's loops is it.
+///
+/// A rim read off a height field is the cut as the field sees it: a staircase one cell at a time
+/// round a hole, a stair along a wall. The loop the cut was made on is the same line at the
+/// drawing's own precision, and a break of a few tenths cannot afford the difference — so a rim
+/// whose centre and area agree with a loop's is replaced by that loop. A loop that does not is not
+/// the rim (a level cut inside a bigger region, a groove a cone left) and the field's reading stands.
+pub(super) fn snap_rim(rim: &[P2], loops: &cam_core::select::Loops, tol: f64) -> Option<Vec<P2>> {
+    if rim.len() < 3 || loops.is_empty() {
+        return None;
+    }
+    let rc = centroid(rim);
+    let ra = rim_area(rim).abs();
+    if ra <= 1e-9 {
+        return None;
+    }
+    let mut best: Option<(f64, usize)> = None;
+    for i in 0..loops.len() {
+        let Some(lc) = loops.centroid(i) else { continue };
+        let la = loops.area(i).abs();
+        if la <= 1e-9 {
+            continue;
+        }
+        // The two lines have to be the same feature: a quarter of the area either way is a
+        // different region, and a cutter's radius of centre is a different hole.
+        if (la - ra).abs() > la.max(ra) * 0.25 {
+            continue;
+        }
+        let d = lc.dist(rc);
+        if d > tol {
+            continue;
+        }
+        if best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, i));
+        }
+    }
+    let (_, i) = best?;
+    loops.loop_at(i).map(<[P2]>::to_vec)
+}
+
+/// The signed area of a closed polyline, mm²: positive when it runs anticlockwise.
+fn rim_area(rim: &[P2]) -> f64 {
+    let n = rim.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut a = 0.0;
+    for i in 0..n {
+        let p = rim[i];
+        let q = rim[(i + 1) % n];
+        a += p.x * q.y - q.x * p.y;
+    }
+    a / 2.0
+}
+
+/// True when at least one side of `rim` has a cut below `face_z` (or air outside the stock) on
+/// `field`. Used as a coarse plan-time guard before `cam.verify` performs its fine-grid check.
+fn loop_touches_cut(field: &crate::cmd::cam_field::Field, rim: &[P2], face_z: f64) -> bool {
+    let n = rim.len();
+    if n < 2 || field.nx == 0 || field.ny == 0 {
+        return true;
+    }
+    let [cw, ch] = field.cell_size();
+    let probe = cw.max(ch).max(0.1) * 1.5;
+    let face_d = (-face_z).max(0.0);
+    let drop_tol = crate::cmd::cam_edges::MIN_STEP_MM;
+    let is_cut = |x: f64, y: f64| -> bool {
+        let gx = (x + field.width / 2.0) / cw;
+        let gy = (y + field.height / 2.0) / ch;
+        if gx < 0.0 || gy < 0.0 || gx >= field.nx as f64 || gy >= field.ny as f64 {
+            return true;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let i = (gx.floor() as usize).min(field.nx - 1);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let j = (gy.floor() as usize).min(field.ny - 1);
+        let idx = j * field.nx + i;
+        if field.material.get(idx).copied().unwrap_or(1) == 0 {
+            return true;
+        }
+        field.depth[idx] >= face_d + drop_tol
+    };
+    let stride = (n / 64).max(1);
+    for k in (0..n).step_by(stride) {
+        let a = rim[k];
+        let b = rim[(k + 1) % n];
+        let len = a.dist(b);
+        if len <= 1e-9 {
+            continue;
+        }
+        let mid = P2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+        let nx = (b.y - a.y) / len;
+        let ny = -(b.x - a.x) / len;
+        if is_cut(mid.x + nx * probe, mid.y + ny * probe) || is_cut(mid.x - nx * probe, mid.y - ny * probe) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The length of a closed rim, mm.
+fn rim_length(rim: &[P2]) -> f64 {
+    let n = rim.len();
+    if n < 2 {
+        return 0.0;
+    }
+    (0..n).map(|i| rim[i].dist(rim[(i + 1) % n])).sum()
+}
+
+/// What a cutter is, in the words the plan's note prints.
+fn shape_words(tool: &cam_core::Tool) -> String {
+    match tool.kind {
+        cam_core::ToolType::Cone => format!(
+            "a {} point{}",
+            tool.tip_angle.map_or_else(|| "cone".to_string(), |a| format!("{a:.0}° cone")),
+            if tool.tip_diameter > 0.0 { format!(" with a {:.2} mm flat", tool.tip_diameter) } else { "".to_string() }
+        ),
+        cam_core::ToolType::Ball => format!("a Ø{:.3} mm ball nose", tool.diameter),
+        other => format!("a {}", other.as_str()),
+    }
+}
+
+/// The part of its face an operation names, resolved against the face's own loops.
+///
+/// One of the two forms is used, never both and never neither. `loops` are the ordinals `cam.job`
+/// reports, counting from 1, and `polygon` is a boundary in the job's stock frame. The geometry and
+/// its refusals live in `cam-core` (`cam_core::select`), so a region that cannot be cut says why in
+/// the same words whether it was refused here, checked against the plan, or reported by the
+/// viewport.
+pub(super) fn select_region(
+    loops: &cam_core::select::Loops,
+    want: &solidcraft_doc::cam::CamRegion,
+    cmd: &'static str,
+) -> Result<cam_core::select::Selection> {
+    let has_loops = !want.loops.is_empty();
+    let has_polygon = !want.polygon.is_empty();
+    if want.given() > 1 {
+        return Err(bad(
+            cmd,
+            "`region` is one answer to what this operation cuts: the face's loops (`{\"loops\": [2]}`), a boundary you \
+             draw (`{\"polygon\": [[x, y], …]}`) or a sketch (`{\"sketch\": <id>}`). It names more than one",
+        ));
+    }
+    if !has_loops && !has_polygon && want.sketch.is_none() {
+        return Err(bad(
+            cmd,
+            "`region` names nothing: give the face's `loops` (`cam.job` lists them by ordinal), a `polygon`, or the id of \
+             a `sketch` to follow — or leave `region` out to cut the whole face",
+        ));
+    }
+    if let Some(id) = want.sketch {
+        // A sketch's loops are resolved against the model when the job is planned (`plan_job`),
+        // and this function has no job: the caller that does resolves it (see `sketch_selection`).
+        return Err(bad(cmd, format!("the sketch {id} region is resolved by the planner, not here: this is a bug in the CAM engine")));
+    }
+    if has_loops {
+        let mut ordinals: Vec<usize> = Vec::with_capacity(want.loops.len());
+        for n in &want.loops {
+            if *n == 0 {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "loops are numbered from 1 (loop 1 is the face's outline), so there is no loop 0: `cam.job` lists \
+                         the {} loop(s) this face has",
+                        loops.len()
+                    ),
+                ));
+            }
+            ordinals.push(usize::try_from(*n - 1).unwrap_or(usize::MAX));
+        }
+        return loops.select(&ordinals).map_err(|e| bad(cmd, e.to_string()));
+    }
+    let points: Vec<P2> = want.polygon.iter().map(|p| P2::new(p[0], p[1])).collect();
+    // **A column of stock in a hole is a boundary, not a patch of the face.** Nothing of the face's
+    // material is under a mouth whose plate this setup does not machine, so the on-face test would
+    // refuse the one row that clears it; the planner has already proved the mouth holds no material
+    // at all (`cam_plan::ThroughOpen`). Every other polygon — anything an operator draws — is still
+    // held to the face.
+    if want.column {
+        return loops.ring(&points).map_err(|e| bad(cmd, e.to_string()));
+    }
+    loops.polygon(&points).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// One operation's numbers: its own where it set any, its tool's otherwise.
+///
+/// A tool carries the numbers it was set up with (its library preset, or the job's own for a tool
+/// that has none), so an operation on a second tool does not inherit the first tool's feed.
+pub(super) fn op_settings(tool: &JobTool, spec: &solidcraft_doc::cam::CamOperation, cmd: &'static str) -> Result<Settings> {
+    let c = &spec.cut;
+    let mut settings = tool.settings;
+    if let Some(v) = c.feed {
+        settings.feed = v;
+        settings.pin_feed = true;
+    }
+    if let Some(v) = c.plunge {
+        settings.plunge = v;
+    }
+    if let Some(v) = c.stepdown {
+        settings.stepdown = v;
+    }
+    if let Some(v) = c.stepover {
+        settings.stepover = v;
+    }
+    settings.rpm = c.rpm.or(tool.settings.rpm);
+    // **The cutter's own published chip load is a planning number, not a postmortem.** The rack
+    // row states the feed the job was created with, and `cam.verify` holds every operation to the
+    // heaviest chip per tooth the cutter's own library presets ever take (`feed_ceiling`), judged
+    // at the speed the program runs: a Ø3.175 mm one-flute O-flute tops out at 0.1267 mm a tooth,
+    // so 2 670 mm/min at 15 000 rpm is 0.1780 mm and the post refuses the whole program — the 61
+    // failing findings of the pinned two-setup E13g job were every T2 row, one number. A row
+    // planned at a feed the gate it is posted through will not take is the same defect as a depth
+    // the part does not allow, so the number is held here, where the speed it is judged at is
+    // known; `cutter_feed_hold` also hands the row the sentence that says what it was given and
+    // what it cuts at.
+    if let Some((held, _)) = cutter_feed_hold(tool, spec, settings.rpm.or(Some(tool.tool.rpm))) {
+        settings.feed = held;
+    }
+    // **A stepover the plan filled in is chosen against this cutter, not inherited.** `Settings`'
+    // own default is 2.0 mm, which is the right step for a Ø6 cutter and a full-width slot for a
+    // Ø2 one — the number travelled from the rack row of a cutter the job no longer holds, which is
+    // exactly how "it steps over 2.00 mm on a 2.00 mm cutter, a full-width slot" got posted on this
+    // job's small mills. And it is not only load: the *shape of the tip* is what turns a step into a
+    // ridge, so a ball-nose or a V-bit's step is set from the residual height the plan promises
+    // (`cam_coverage::RESIDUAL_TOL_MM`) and a flat cutter's is left at its own number, because a flat
+    // sweeps its whole band and "40 % of the diameter" would buy path length and no accuracy. A
+    // stepover the caller *stated* (`spec.cut.stepover`) is the operator's own number and is judged
+    // where it is typed (`check_stepover`), never silently rewritten here.
+    if spec.cut.stepover.is_none() {
+        let tip = crate::cmd::cam_field::Tip::of(&tool.tool);
+        let fitted = crate::cmd::cam_coverage::stepover_for_tolerance(
+            &tip,
+            tool.tool.radius(),
+            crate::cmd::cam_coverage::RESIDUAL_TOL_MM,
+        );
+        if settings.stepover > fitted + 1e-9 {
+            settings.stepover = fitted;
+        }
+    }
+    settings.validate().map_err(|e| bad(cmd, e.to_string()))?;
+    Ok(settings)
+}
+
+/// **A feed held to the cutter's own published chip load**, mm/min, and the sentence the row
+/// carries about it.
+///
+/// [`crate::tool_library::LibraryTool::max_chipload`] is the library's own reading of the heaviest
+/// chip any of the cutter's presets takes; multiplied by the speed the row will run at and by its
+/// flute count, that is the feed at which the maker's own numbers stop. `cam.verify`'s
+/// `feed_ceiling` branch computes exactly this product, so a row planned past it is a row the post
+/// gate refuses the whole program for — the pinned two-setup E13g job lost 61 rows that way, every
+/// one of them the same number the rack stated.
+///
+/// `Some` only when the feed is the **rack's** (a `cut.feed` the operation states itself is the
+/// operator's own number and is judged by name, never silently rewritten), when that feed is above
+/// the ceiling, and when the cutter publishes a ceiling at all. `None` for a tool that is not from
+/// the library, and for one whose presets publish no feed (a drill, whose chip load is the job's
+/// own) — those rows are left exactly as they were.
+fn cutter_feed_hold(
+    tool: &JobTool,
+    spec: &solidcraft_doc::cam::CamOperation,
+    rpm: Option<f64>,
+) -> Option<(f64, String)> {
+    if spec.cut.feed.is_some() {
+        return None;
+    }
+    let rpm = rpm.filter(|r| r.is_finite() && *r > 0.0)?;
+    let flutes = tool.tool.flutes;
+    if flutes == 0 {
+        return None;
+    }
+    let heaviest = crate::tool_library::library().ok()?.tool(tool.library.as_deref()?)?.max_chipload()?;
+    if !heaviest.is_finite() || heaviest <= 0.0 {
+        return None;
+    }
+    let ceiling = rpm * f64::from(flutes) * heaviest;
+    if !ceiling.is_finite() || tool.settings.feed <= ceiling + 1e-6 {
+        return None;
+    }
+    // Rounded down a thousandth: a held feed still sitting an epsilon above the ceiling would be
+    // refused by the very gate it was lowered for.
+    let held = (ceiling * 1000.0).floor() / 1000.0;
+    if held < MIN_CUT_MM {
+        return None;
+    }
+    let stated = tool.settings.feed;
+    Some((
+        held,
+        format!(
+            "this row feeds {held:.0} mm/min, not the {stated:.0} mm/min its rack row states: at {rpm:.0} rpm on {flutes} \
+             flute(s) that stated feed is {per_tooth:.4} mm per tooth, above the {heaviest:.4} mm per tooth the {} (Ø{dia:.2} mm) \
+             ever takes in its own presets, so `cam.verify` would refuse the program this row posts into — this cutter tops out here \
+             at {ceiling:.0} mm/min",
+            tool.name,
+            dia = tool.tool.diameter,
+            per_tooth = stated / (rpm * f64::from(flutes)),
+        ),
+    ))
+}
+
+/// A stepover held to the cutter that would make it, at both ends of the range.
+///
+/// `Settings::validate` says only that a stepover is a positive number, which a stepover of 1000 mm
+/// on a 3.175 mm cutter satisfies: the planner then quietly takes 95 % of the cutter
+/// ([`Settings::effective_stepover`]) and the job's row still says 1000 — the caller asked for one
+/// cut and got another, with `ok` in the reply. So a stepover the caller typed is judged where it
+/// is typed, and refused by name with the pass it should be:
+///
+/// - wider than the cutter's own diameter is not a step over: the widest pass that still removes
+///   the ridge between passes is the cutter's diameter;
+/// - under [`MIN_CUT_MM`] is under the resolution of the machine that would cut it.
+///
+/// A stepover the build *filled in* (the 2 mm default of a rack with no material preset) is not
+/// judged here: the planner's clamp is what a small cutter has always used, and refusing the
+/// default would make a Ø1 mm job that names no numbers impossible to create or reopen.
+pub(super) fn check_stepover(cmd: &'static str, at: &str, stepover: f64, diameter: f64) -> Result<()> {
+    let prefix = if at.is_empty() { String::new() } else { format!("{at}: ") };
+    if stepover > diameter {
+        return Err(bad(
+            cmd,
+            format!(
+                "{prefix}stepover {stepover} is wider than the Ø{diameter:.3} mm cutter that would make it: a stepover is the \
+                 radial engagement between passes, so it is at most the cutter's own diameter — at {stepover} the planner \
+                 would cut at {:.3} mm a pass and the operation would still say {stepover}",
+                diameter * 0.95
+            ),
+        ));
+    }
+    if stepover < MIN_CUT_MM {
+        return Err(bad(
+            cmd,
+            format!(
+                "{prefix}stepover {stepover} is under the {MIN_CUT_MM} mm this build plans: a pass that steps over less than a \
+                 thousandth of a millimetre cuts no wider, it only makes the program longer — give a stepover of \
+                 {MIN_CUT_MM} mm or more (a cutter of Ø{diameter:.3} mm is usually stepped over by {:.3} mm)",
+                diameter * 0.4
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// A stepdown held to the blank it is cut in, at both ends of the range.
+///
+/// A stepdown deeper than the stock is not a pass — one plunge cannot go through a blank thicker
+/// than the blank, and the Z levels silently become one full-depth cut — and a stepdown under
+/// [`MIN_CUT_MM`] meets no material at all. As with [`check_stepover`], only a number the caller
+/// typed is judged; a default one stays the planner's to use.
+pub(super) fn check_stepdown(cmd: &'static str, at: &str, stepdown: f64, stock_z: f64) -> Result<()> {
+    let prefix = if at.is_empty() { String::new() } else { format!("{at}: ") };
+    if stepdown > stock_z {
+        return Err(bad(
+            cmd,
+            format!(
+                "{prefix}stepdown {stepdown} is deeper than the {stock_z:.3} mm stock: a stepdown is one pass down, and no pass \
+                 into this blank can be deeper than the blank is thick — give a stepdown of {stock_z:.3} mm or less"
+            ),
+        ));
+    }
+    if stepdown < MIN_CUT_MM {
+        return Err(bad(
+            cmd,
+            format!(
+                "{prefix}stepdown {stepdown} is under the {MIN_CUT_MM} mm this build plans: a pass that goes down less than a \
+                 thousandth of a millimetre meets no material — give a stepdown of {MIN_CUT_MM} mm or more"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The part's own surface in the job's stock frame, as a setup sees it, for the planner to hold a
+/// contour against.
+///
+/// `None` is a part this build cannot read — no body, no surface that faces up, a triangulation too
+/// heavy to rasterise — which is exactly the case `cam.verify` reports as `UNKNOWN`: a cut the
+/// build cannot see is not a cut it may refuse.
+///
+/// `cell_mm` is the resolution the map is read at: the surface pass's own [`CamOperation::cell`]
+/// when it states one, and the check's default ([`DEFAULT_CELL_MM`]) otherwise — so a plan and the
+/// check of it are one reading of one surface, at the tolerance the operation was bought at.
+///
+/// [`CamOperation::cell`]: solidcraft_doc::cam::CamOperation::cell
+pub(crate) fn part_under(s: &Session, job: &CamJob, setup: u8, cell_mm: Option<f64>, cmd: &'static str) -> Option<cam_verify::Target> {
+    // **The cell is the operation's, not the build's.** A surface pass states the accuracy it was
+    // planned at (`CamOperation::cell`), and the target it follows is read at that cell; an
+    // operation that states none gets the check's own default, which is every pass planned before
+    // the control existed.
+    let cell = cell_mm.filter(|c| c.is_finite() && *c > 0.0).unwrap_or(DEFAULT_CELL_MM);
+    // **One reading of the part per design state, setup and cell.** It is the same part for every
+    // row of a plan, and it used to be tessellated again for each of them — the whole of a plan's
+    // minutes on the operator's job. See [`super::PartTargets`].
+    let key = part_key(s, job, setup, cell);
+    // **A switch that reads the part afresh every time**, for the one experiment that isolates this
+    // cache: `SC_NO_PART_CACHE=1` plans exactly as the planner did before it existed, so a plan that
+    // proposes different rows with it on and off names the cache as the cause.
+    let cached = std::env::var_os("SC_NO_PART_CACHE").is_none();
+    if cached
+        && let Some(target) = s.cam_parts.lock().ok().and_then(|mut cache| cache.get(&key))
+    {
+        return Some((*target).clone());
+    }
+    let body = body_for_setup(s, job, setup, cmd).ok()?;
+    let mut notes: Vec<String> = Vec::new();
+    let target = part_target(&body, job, cell, part_offset_of(job, setup), &mut notes).ok().map(|(target, _)| target);
+    if let Some(target) = &target
+        && let Ok(mut cache) = s.cam_parts.lock()
+    {
+        cache.put(key, std::sync::Arc::new(target.clone()));
+    }
+    target
+}
+
+/// **What makes a reading of the part its own reading.** Everything `part_target` reads out of the
+/// job — the body, the setup's place for the part, the blank's envelope, the cell and the plan cell
+/// a later check is held to — plus the design state it is read from, by its revision and by the
+/// model state's own allocation: an edit, an undo or a reload that changes a body is another state
+/// even when the revision counter wraps.
+fn part_key(s: &Session, job: &CamJob, setup: u8, cell: f64) -> String {
+    let state = s.world_state().ok();
+    let ptr = state.as_ref().map_or(std::ptr::null(), std::sync::Arc::as_ptr);
+    format!(
+        "{}|{:p}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}",
+        s.revision,
+        ptr,
+        job.body,
+        setup,
+        cell,
+        job.frame.centre,
+        job.frame.top,
+        part_offset_of(job, setup),
+        job.stock.size,
+        job.part_size,
+        job.finest_surface_cell(),
+        serde_json::to_string(&job.setup).unwrap_or_default(),
+    )
+}
+
+/// The operation kinds that are **planned on the part's own surface** rather than in a plane: a
+/// contour is judged against it, the three surface passes walk it, and level-set roughing steps
+/// Z levels down through it. Reading it costs a tessellation, so every other kind is planned
+/// without one.
+///
+/// One list, read by `cam.toolpath.add`, a replanned setup and this module: a kind that is added
+/// here starts being planned against the part in all three at once, instead of in whichever of them
+/// was remembered.
+pub(crate) fn follows_the_surface(op: &str) -> bool {
+    ["contour", "waterline", "parallel", "pencil", "rough3d"].iter().any(|kind| op.trim().eq_ignore_ascii_case(kind))
+}
+
+/// Whether this row is **read against the part's own surface** when it is planned.
+///
+/// The surface passes themselves are planned on it, and so is a **level clear** — a `pocket` on a
+/// face the operation names, which takes that level of the part down to its own floor. Its loop
+/// does not stop at the level it clears: on a relief it passes over ground whose own surface stands
+/// above that floor, and the row that clears the level would cut through it. The planner only sees
+/// that against the same map the check uses, so the map is read before the row is planned (see
+/// [`standing_above`], which is what the reading is for).
+///
+/// A `pocket` sunk below the face it names by a `depth` the caller gave is a blind pocket in a plane
+/// and keeps the old path: the depth clause is read where the floor is known, inside the planner.
+pub(crate) fn reads_the_part(op: &str, spec: &solidcraft_doc::cam::CamOperation) -> bool {
+    // **A row that names a loop of the face is a level clear too.** An operation with a `face` and
+    // an operation with a `region: {loops: […]}` both cut everything a boundary loop encloses down
+    // to one floor, and that ground can have part material standing in it — the cover lid's bowl
+    // mouth is one loop of the rim's own face and the shelf inside it stands 6.10 mm above the floor
+    // the loop pocket was laid to (t_537aa27c). Without this reading `part` is `None` for the row,
+    // so neither `standing_above` nor `level_room` can protect the shelf: the plan measured 767
+    // gouge moves and `cam.verify` charged 2.99 M gouge cells. A polygon or a sketch draws its own
+    // area and pays for no tessellation here.
+    let names_a_loop = spec.region.as_ref().is_some_and(|r| !r.loops.is_empty());
+    follows_the_surface(op) || (op.trim().eq_ignore_ascii_case("pocket") && (spec.face.is_some() || names_a_loop))
+}
+
+/// The worst place a planned contour's **cutting** moves go below the part's own surface, **when
+/// the loop cannot be cut at one depth at all**: one span of it is in air and another is in the
+/// part.
+///
+/// The moves are the ones the check walks — `push_moves` at [`PATH_CHORD`], so an arc is judged
+/// along the arc and not across its chord — and every one of them is held by
+/// [`cam_verify::Target::cut_into`], which is `cam.verify`'s own gouge rule applied to a single
+/// move. A contour with holding tabs lifts over its tabs, so the lift is judged as the air it is;
+/// a rapid is not a cut and is skipped.
+///
+/// **Only a loop that spans two surfaces is refused, and that is deliberate.** A pass that is in
+/// the part over its *whole* length is a groove the operator asked to cut — an inside profile on a
+/// top face is exactly that today, `cam.verify` reports it as the gouge it is, and the post refuses
+/// to write it; the planner has never second-guessed that shape and does not start here. What the
+/// planner cannot do is cut one depth for a loop that is right in air and wrong in the part: no
+/// shorter depth, wider tolerance or cleverer offset makes one number correct on both sides of a
+/// step, and that is the pinned E13g job (its outline runs outside the part over most of its 75 mm
+/// and across a 3.65 mm slot floor for the rest).
+fn contour_crosses_a_step(operation: &Operation, job_tool: &JobTool, part: &cam_verify::Target, at: f64) -> Option<cam_verify::Under> {
+    let mut cur: Option<[f64; 3]> = None;
+    let mut views: Vec<CamMoveView> = Vec::new();
+    let mut segs: Vec<u32> = Vec::new();
+    push_moves(operation, job_tool.number, at, &mut cur, PATH_CHORD, &mut views, &mut segs);
+    // The cut's own floor, so a move that never reaches it — the retract into position, the lift
+    // between passes — is not counted as a span of the loop that runs in air.
+    let floor = operation.min_z();
+    let mut worst: Option<cam_verify::Under> = None;
+    let mut into = 0_usize;
+    let mut clear = 0_usize;
+    for m in &views {
+        if m.kind == "rapid" {
+            continue;
+        }
+        // The first move of an operation records no start, so it is judged from its own end — the
+        // same reading the check and the simulator make.
+        let from = m.start.unwrap_or(m.end);
+        if from[2] > floor + 1e-6 && m.end[2] > floor + 1e-6 {
+            continue;
+        }
+        // **Judged at the radius the caller reads it at.** `at` is the cutter's radius for the
+        // reading this function exists to make, and `push_moves` is handed the same number so an
+        // arc is judged along the arc. Zero is the axis-only reading the release ring is held to
+        // (`cam.verify`'s own `edge_here` distinction), and `cut_into` answers `None` for it.
+        match part.cut_into(from, m.end, at) {
+            Some(under) => {
+                into += 1;
+                if worst.is_none_or(|w: cam_verify::Under| under.into > w.into) {
+                    worst = Some(under);
+                }
+            }
+            None => clear += 1,
+        }
+    }
+    // Air on one span, part on another: no single depth is right on both, so the loop is refused.
+    // Clear over its whole length, or in material over its whole length: the plan stands.
+    //
+    // **A loop that is in material everywhere is a groove, and judging it is `cam.verify`'s job.**
+    // The surface under such a loop is one surface (the part's own face) for its whole length, so
+    // there is no step for a single depth to be wrong about — one depth is right, or wrong, on the
+    // whole loop together. Refusing it here instead made the planner take the check's place and
+    // refused the ordinary profile cut (`a_contour_under_one_flat_surface_still_plans_as_it_
+    // always_did`): a contour one cutter radius inside the outline is in material on every span by
+    // construction. This briefly answered the worst reading for that case (t_c0d77203), on the
+    // reading that the E13g lid's side-B release ring lay 18 mm inside the part; that reading came
+    // from a part raster registered off the toolpath frame (t_a99ade04), not from a buried loop,
+    // and it cost the gate 23 tests before the tree noticed.
+    if into > 0 && clear > 0 { worst } else { None }
+}
+
+/// **Does the contour's axis ever stand over part material that is not the wall it cuts beside?**
+///
+/// This is the release ring's own question, asked the way `cam.verify` asks it: a wall is a vertical
+/// plane placed to a cell, so a cutter clearing the outside of the part is judged by where its
+/// *axis* is rather than by its disc, which necessarily overhangs the wall it runs beside. The disc
+/// reading ([`contour_crosses_a_step`] at the cutter's radius) is correct for a loop that has to
+/// stop on a step, and wrong for every parting pass there is: on the E13g lid's side B it refuses a
+/// ring that runs 0.4 mm outside the part's silhouette because the Ø3.175 cutter's disc reaches one
+/// cell back over the wall (t_c0d77203).
+///
+/// `None` — the ring is outside the part, so there is no material under the cut at any depth and no
+/// step for a single depth to be wrong about. `Some(at)` — the axis stands over material at `at`,
+/// the row is a gouge whatever depth it is planned at, and the caller refuses it in its own words.
+fn contour_axis_in_material(
+    operation: &Operation,
+    job_tool: &JobTool,
+    part: &cam_verify::Target,
+) -> Option<[f64; 3]> {
+    let mut cur: Option<[f64; 3]> = None;
+    let mut views: Vec<CamMoveView> = Vec::new();
+    let mut segs: Vec<u32> = Vec::new();
+    // Zero radius: the moves are wanted as they are posted, not opened out into the cutter's disc.
+    push_moves(operation, job_tool.number, 0.0, &mut cur, PATH_CHORD, &mut views, &mut segs);
+    let floor = operation.min_z();
+    let step = (0.5 * part.cell_mm.max(1e-3)).max(0.05);
+    for m in &views {
+        if m.kind == "rapid" {
+            continue;
+        }
+        let from = m.start.unwrap_or(m.end);
+        if from[2] > floor + 1e-6 && m.end[2] > floor + 1e-6 {
+            continue;
+        }
+        let (dx, dy, dz) = (m.end[0] - from[0], m.end[1] - from[1], m.end[2] - from[2]);
+        let n = (((dx * dx + dy * dy).sqrt() / step).ceil() as usize).max(1);
+        for k in 0..=n {
+            #[allow(clippy::cast_precision_loss)]
+            let t = k as f64 / n as f64;
+            let (px, py, pz) = (from[0] + dx * t, from[1] + dy * t, from[2] + dz * t);
+            // A cell at the part's own edge is the wall the cutter is clearing (the raster places a
+            // wall a cell wide); material anywhere else is the part under the cut.
+            if part.at(px, py).is_finite() && !part.edge_here(px, py) {
+                return Some([px, py, pz]);
+            }
+        }
+    }
+    None
+}
+
+/// The step that caps a release contour's one depth, as the acceptance path measures it.
+///
+/// `cam.plan` chooses a release contour's depth from the part's own surface, and it used to do so
+/// with a sampling heuristic (`cam_plan::outline_floor`: 96 points of the loop, five outward
+/// offsets). Sampling misses a narrow step — on the pinned E13g face 26 it read 24.90 mm where the
+/// part's floor stands at z = -4.15 mm — so the proposal asked for a depth
+/// [`contour_depth_refusal`] then refused: the row could not be accepted at all, which is the one
+/// thing a proposal may never be (t_08070cd5). This asks the refusal's own reader first, so the row
+/// that is offered is the row the acceptance path takes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StepCeiling {
+    /// The depth the part's own floor allows, mm below the top of the stock — the number a
+    /// `cam.toolpath.add` takes, and exactly what the refusal names as "the depth this floor
+    /// allows".
+    pub allowed: f64,
+    /// The part's own surface under the loop at the binding point, z in the job's stock frame.
+    pub surface: f64,
+    /// Where the binding step is on the loop, mm in the stock frame.
+    pub at: [f64; 2],
+}
+
+/// The deepest depth a contour may take for this loop, or `None` when the loop crosses no step.
+///
+/// This is [`contour_crosses_a_step`] — the same reader, the same raster, the same gouge tolerance
+/// as `cam.plan.accept` and `cam.toolpath.add` — asked *before* the refusal instead of after it.
+/// The loop's XY is the same at any depth a contour cuts at (the boundary and the cutter's offset
+/// do not move with Z), so the geometry is measured at the depth the row asks for, which is the
+/// deepest one under consideration: a span that is in the part there is in it lower down too, so
+/// the binding floor is found either way.
+///
+/// `None` also covers the cases where there is nothing to say: a part this build cannot read (the
+/// check is `UNKNOWN` for the same reason), a cutter the job does not hold, and a row that does not
+/// plan at all — the caller reports that refusal itself, in its own words.
+pub(crate) fn contour_step_ceiling(s: &Session, job: &CamJob, spec: &solidcraft_doc::cam::CamOperation, cmd: &'static str) -> Option<StepCeiling> {
+    let job_tool = job.tool_for(spec.tool)?;
+    let part = part_under(s, job, spec.setup, None, cmd)?;
+    // No part in hand: this is the loop's geometry, not the check. The refusal is what the caller
+    // is trying to avoid, so it must not fire here.
+    let (operation, _) = plan_operation(job, spec, None, None, None, None, cmd).ok()?;
+    let under = contour_crosses_a_step(&operation, job_tool, &part, job_tool.tool.diameter / 2.0)?;
+    Some(StepCeiling { allowed: -under.surface, surface: under.surface, at: [under.at[0], under.at[1]] })
+}
+
+/// **How far a level row's floor may sit above the level it clears**, mm: the tolerance on the
+/// reading "this pocket cuts to the level of the face it was picked on". A level clear takes the
+/// stock down to the level's own face, so its floor and the face are the same z; a blind pocket
+/// sunk into that face is below it by the depth it was asked for, and no part of this reading
+/// applies to it.
+#[allow(dead_code)]
+const LEVEL_SAME_MM: f64 = 0.05;
+
+/// The ground inside `region` that stands above `floor_z`: the ground a level clear must not cut,
+/// traced into a region the row's own area is cut against.
+#[derive(Clone)]
+pub(crate) struct StandingAbove {
+    /// The ground, as rings a boolean can subtract: every cell inside `region` whose part surface
+    /// is higher than the floor, grown by one cell so the cutter keeps clear of the step it leaves.
+    #[allow(dead_code)]
+    stands: Region,
+    /// The same ground **without** that growth: the cells the part genuinely keeps. Subtracting this
+    /// rather than `stands` is what a row planned on an apron needs — the clearance from the step is
+    /// the planner's own radius erosion there, and growing the mask as well ate every level narrower
+    /// than one cell beside a wall (the tapering rim of the E13g lid's levels, whose last half
+    /// millimetre by a step was cut out of the row's region and left standing).
+    pub(crate) bare: Region,
+    /// How much of the loop runs over it, mm².
+    area: f64,
+    /// The highest surface it finds, z in the stock frame (negative), and where.
+    z: f64,
+    at: [f64; 2],
+}
+
+/// **What a level clear has to leave standing, read from the check's own map.**
+///
+/// A level clear is one `pocket` at one depth over one loop of a level of the part. On a relief the
+/// loop does not stop at the level it clears: it passes over ground — a step beside a shelf, the top
+/// of a boss the loop wraps — whose own surface stands above that floor, and the row that clears the
+/// level would cut straight through it. `cam.verify` finds exactly that as a gouge, once per move of
+/// the pass, each as deep as the step: 946 of them on the E13g lid, every one the 2.30 mm step beside
+/// a shelf, and the program refused at post time.
+///
+/// The remedy is the one `cam_core::ops::contour` already makes where its loop crosses a step — it
+/// stops short of what it cannot cut and says so — moved one level up: the pass is not cut deeper or
+/// shallower, the ground the part keeps is cut *out of the region*, and the level that ground belongs
+/// to clears it with its own row.
+///
+/// The surface read is [`cam_verify::Target`], the same map the check judges the program against and
+/// at the same cell, so a plan and the check of it cannot disagree about where the step is. `None`
+/// is a loop with nothing standing above its floor — every level clear of a part whose levels really
+/// are flat, which is the case this must leave byte for byte as it was.
+pub(crate) fn standing_above(job_stock: [f64; 3], region: &Region, part: &cam_verify::Target, floor_z: f64) -> Option<StandingAbove> {
+    let b = region.bounds()?;
+    let cell = part.cell_mm.max(1e-3);
+    let field = crate::cmd::cam_field::Field::at_cell(job_stock, cell);
+    let [cw, ch] = field.cell_size();
+    let (nx, ny) = (field.nx, field.ny);
+    let (w, h) = (field.width, field.height);
+    // The cells the loop can touch, and one more each way: the step's own cells sit on the loop's
+    // edge and a mask clipped to the loop's box would cut the ground it is meant to leave.
+    let i0 = (((b.min.x + w / 2.0) / cw).floor() as isize - 1).max(0) as usize;
+    let mut i1 = (((b.max.x + w / 2.0) / cw).ceil() as isize + 1).clamp(0, nx as isize) as usize;
+    let j0 = (((b.min.y + h / 2.0) / ch).floor() as isize - 1).max(0) as usize;
+    let mut j1 = (((b.max.y + h / 2.0) / ch).ceil() as isize + 1).clamp(0, ny as isize) as usize;
+    if i1 <= i0 {
+        i1 = (i0 + 1).min(nx);
+    }
+    if j1 <= j0 {
+        j1 = (j0 + 1).min(ny);
+    }
+    let ceil = floor_z + cam_verify::GOUGE_TOL_MM;
+    let mut mask = vec![false; nx * ny];
+    let (mut area, mut z, mut at) = (0.0_f64, f64::NEG_INFINITY, [f64::NAN, f64::NAN]);
+    let dbg = std::env::var_os("SC_CAM_POCKET_DEBUG").is_some();
+    let mut tally: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+    let t_start = std::time::Instant::now();
+    let inside = region_cell_mask(region, &field, i0, i1, j0, j1);
+    for j in j0..j1 {
+        let y = -h / 2.0 + (j as f64 + 0.5) * ch;
+        for i in i0..i1 {
+            let x = -w / 2.0 + (i as f64 + 0.5) * cw;
+            if !inside[j * nx + i] {
+                continue;
+            }
+            let surface = part.at(x, y);
+            if dbg && surface.is_finite() {
+                *tally.entry((surface * 100.0).round() as i64).or_insert(0) += 1;
+            }
+            // No surface here is air over the blank: the stock above the level has to come off, so
+            // the cell stays in the cut. Only the part's own ground above the floor is left.
+            if !surface.is_finite() || surface <= ceil {
+                continue;
+            }
+            mask[j * nx + i] = true;
+            area += cw * ch;
+            if surface > z {
+                z = surface;
+                at = [x, y];
+            }
+        }
+    }
+    if dbg {
+        let mut rows: Vec<(i64, usize)> = tally.into_iter().collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1));
+        eprintln!(
+            "  standing-above at floor z {floor_z:.3}: {} cells in region; levels {:?}",
+            rows.iter().map(|r| r.1).sum::<usize>(),
+            rows.iter().take(6).map(|(l, n)| format!("{:.2}mm:{n}", *l as f64 / 100.0)).collect::<Vec<_>>()
+        );
+    }
+    let t_mask = std::time::Instant::now();
+    if area <= 0.0 {
+        return None;
+    }
+    // Grown by a cell, so the ring the cutter is offset from stands a cell clear of the step: a mask
+    // boundary that snapped to the near cell would put the tool's flank back on the step's face.
+    let grow_cells: isize = std::env::var("SC_CAM_LEVEL_GROW").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let mut grows = mask.clone();
+    if grow_cells > 0 {
+        let mut cur = mask.clone();
+        for _ in 0..grow_cells {
+            let mut next = cur.clone();
+            for j in j0..j1 {
+                for i in i0..i1 {
+                    if next[j * nx + i] {
+                        continue;
+                    }
+                    let hit = [(-1_isize, 0_isize), (1, 0), (0, -1), (0, 1)].iter().any(|(di, dj)| {
+                        let (x, y) = (i as isize + di, j as isize + dj);
+                        x >= 0 && y >= 0 && (x as usize) < nx && (y as usize) < ny && cur[y as usize * nx + x as usize]
+                    });
+                    if hit {
+                        next[j * nx + i] = true;
+                    }
+                }
+            }
+            cur = next;
+        }
+        grows = cur;
+    }
+    let t_outline = std::time::Instant::now();
+    let stands = Region::new(crate::cmd::cam_rest::outline(&grows, &field));
+    let bare = Region::new(crate::cmd::cam_rest::outline(&mask, &field));
+    let outline_ms = t_outline.elapsed().as_secs_f64() * 1000.0;
+    if std::env::var_os("SC_CAM_LEVEL_DEBUG").is_some() {
+        eprintln!(
+            "  standing-above: {} px mask built in {:.0} ms, outlines+normalize in {outline_ms:.0} ms ({} / {} rings)",
+            (i1 - i0) * (j1 - j0),
+            t_mask.duration_since(t_start).as_secs_f64() * 1000.0,
+            stands.loops().len(),
+            bare.loops().len()
+        );
+    }
+    Some(StandingAbove { stands, bare, area, z, at })
+}
+
+/// Which reading of a level a clear row is planned on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum LevelWhere {
+    /// The level's own loop, with the ground standing above its floor cut out: the ordinary case,
+    /// planned byte for byte as it always was.
+    Own,
+    /// The ground beside the level, which stands at or below the same floor and so may be cut at
+    /// it: the level had nowhere for this cutter to stand (see [`level_apron`]).
+    Apron,
+    /// Neither: the ground standing above the level covers all of it, so a row planned as it
+    /// stands would cross the step.
+    AsItStands,
+}
+
+/// **The room a level clear may actually put its cutter in**, and how it was read.
+///
+/// One reading, because two callers have to agree about it: the planner that plans the row
+/// ([`plan_operation`]) and the planner that decides *whether* a level gets a row at all, in
+/// `cam_plan::blank_levels`. That second caller used to measure only the level's own polygon and so
+/// refused, as unreachable, levels a millimetre wide that the cutter reaches perfectly well from
+/// the air beside them — the fins this part carries at −9.15 and −11.35 mm are exactly that, and
+/// `cam.verify` charged every one of them as missed material.
+pub(crate) struct LevelRoom {
+    /// The ground inside the level's own loop that stands above its floor.
+    #[allow(dead_code)]
+    pub(crate) stand: StandingAbove,
+    /// The level's own area with that ground cut out.
+    pub(crate) kept: Region,
+    /// The area a row is planned on: `kept`, or the apron around it when `kept` holds no disc of
+    /// this cutter.
+    pub(crate) room: Region,
+    /// Which of the two `room` is.
+    #[allow(dead_code)]
+    pub(crate) kind: LevelWhere,
+}
+
+impl StandingAbove {
+    /// **Nothing stands above the floor**: the level is flat, and its own loop is all there is to
+    /// keep. The reading a level with no step on it gets, so that the room decision below is made
+    /// the same way whether or not the part puts a step in it — a flat rib a millimetre wide has
+    /// exactly the same problem a stepped shelf has, and used to be refused for it.
+    pub(crate) fn empty() -> Self {
+        Self { stands: Region::new(Vec::new()), bare: Region::new(Vec::new()), area: 0.0, z: f64::NEG_INFINITY, at: [f64::NAN; 2] }
+    }
+
+    /// **What stands over the level, in figures**: the area of its ground that is under part
+    /// material (mm²), the highest surface over it (z in the stock frame) and where that is.
+    ///
+    /// Read by `cam_plan::blank_levels` to decide whether a level is visible from the machined face
+    /// at all: ground under most of a level's loop means the part itself covers it, which no cutter
+    /// coming down can reach (see the note there on `b-plan-15-pocket`).
+    #[allow(dead_code)]
+    pub(crate) fn over(&self) -> (f64, f64, [f64; 2]) {
+        (self.area, self.z, self.at)
+    }
+}
+
+impl LevelRoom {
+    /// The widest place a disc of `reach` radius can stand in, mm, and the area it is given. `None`
+    /// when there is none: the cutter cannot enter this level at all.
+    pub(crate) fn cutter_room(&self, reach: f64) -> Option<(f64, f64)> {
+        if self.kept.area().abs() <= 1e-6 || self.room.inflate(-reach).is_empty() {
+            return None;
+        }
+        self.room.max_inscribed_point().map(|(_, half)| (half, self.room.area().abs()))
+    }
+}
+
+/// Read a level clear's room for a cutter of `reach` radius.
+///
+/// **A flat level is read by the same rule as a stepped one.** Until this returned `Some` for a
+/// level with nothing standing above its floor, a level's own polygon was the whole answer for
+/// it, and a polygon narrower than the cutter was refused outright — however much room the ground
+/// *beside* it left. The E13g lid's fins at −9.15 and −11.35 mm are bands one to one-and-a-half
+/// millimetres wide with lower ground on both sides: every mill in the rack is wider than the
+/// band, so every mill was refused, and `cam.verify` charged the whole band as material the
+/// program never planned to remove. The cutter does not need the level under its axis; over ground
+/// at or below the same floor it is cutting air, so the room is the apron there too.
+pub(crate) fn level_room(job_stock: [f64; 3], region: &Region, part: &cam_verify::Target, floor_z: f64, reach: f64) -> Option<LevelRoom> {
+    let stand = standing_above(job_stock, region, part, floor_z).unwrap_or_else(StandingAbove::empty);
+    level_room_on(job_stock, region, part, floor_z, reach, stand)
+}
+
+/// [`level_room`] with the ground above the floor **already read for this level**.
+///
+/// [`standing_above`] reads the part row by row over the level's whole bounding box, and its answer
+/// depends on the level's floor and nothing else — not on the cutter. A level is asked about once
+/// per mounted mill and once more for its finish pass, so reading that raster inside
+/// [`level_room`] paid it again for every candidate cutter: on the operator's lid 72 s for a 4000 mm²
+/// level, per call. A caller that holds one level reads the ground once and asks here for each reach.
+pub(crate) fn level_room_on(job_stock: [f64; 3], region: &Region, part: &cam_verify::Target, floor_z: f64, reach: f64, stand: StandingAbove) -> Option<LevelRoom> {
+    let dbg = std::env::var_os("SC_CAM_LEVEL_DEBUG").is_some();
+    let t_all = std::time::Instant::now();
+    let t = std::time::Instant::now();
+    // Flat: nothing inside the loop stands above the floor (an empty `bare`), so `difference`
+    // hands the loop back entire and the apron is still consulted below if it cannot hold this
+    // cutter — exactly the reading the old `None` arm made.
+    let kept = region.difference(&stand.bare).ok()?;
+    let t_stand = t.elapsed().as_secs_f64() * 1000.0;
+    if dbg {
+        eprintln!(
+            "    level_room reach {reach:.3}: kept in {t_stand:.0} ms ({} rings, kept {:.2} mm2)",
+            region.loops().len(),
+            kept.area().abs()
+        );
+    }
+    if kept.area().abs() <= 1e-6 {
+        if dbg {
+            eprintln!("    level_room reach {reach:.3}: nothing kept, {} ms", t_all.elapsed().as_secs_f64() * 1000.0);
+        }
+        return Some(LevelRoom { stand, kept: kept.clone(), room: kept, kind: LevelWhere::AsItStands });
+    }
+    if !kept.inflate(-reach).is_empty() {
+        // **The row may hang outward over ground the level below already owns.** Being able to
+        // hold the disc *inside* the level is not the end of the question, because the pass does
+        // not stay inside: the ground standing above the floor has been cut out of `kept` (a wall's
+        // footprint, an island's, the cell-ring `standing_above` keeps), and those cuts leave a
+        // notch the offset loop of a pocket cannot enter — the path stays its reach clear of the
+        // notch, and the level's own floor at the foot of the wall is never swept. On the operator's
+        // cover lid side B this was four failing `missed_material` places at the foot of the bowl's
+        // wall and the shelf's step: between 0.88 and 3.45 mm short of the nearest pass, over a
+        // level the row's own region contained.
+        //
+        // The disc does not need the level under its axis: over ground that stands at or below this
+        // floor it is cutting air, and the only ground it must keep off — what stands **above** the
+        // floor — `standing_above` has already taken out. So the room is the level plus the ground
+        // beside it it may cut, out to its own reach ([`level_apron`]), and the pass swings out over
+        // the step to take the level's edge off instead of stopping at the notch. The apron is
+        // clipped to the floor cell by cell, so hanging outward can never climb the wall.
+        let t_apron = std::time::Instant::now();
+        // **A level with nothing standing over its floor has no notch to reach into**, and the
+        // apron is only for reaching into one: its own loop is already the whole of its ground, so
+        // planning it on a wider region would cut ground the level does not own (and spend a
+        // raster read finding out). `bare` empty is exactly that level, flat under the machined
+        // face — the row keeps its own loop, byte for byte.
+        let apron = if stand.bare.area().abs() > 1e-9 {
+            level_apron(job_stock, region, part, floor_z, reach)
+        } else {
+            None
+        };
+        let apron_ms = t_apron.elapsed().as_secs_f64() * 1000.0;
+        let t_bool = std::time::Instant::now();
+        let hang = apron
+            .and_then(|a| a.difference(&stand.bare).ok())
+            .and_then(|a| kept.union(&a).ok());
+        let bool_ms = t_bool.elapsed().as_secs_f64() * 1000.0;
+        if dbg {
+            eprintln!(
+                "    level_room reach {reach:.3}: courtyard fits; apron {apron_ms:.0} ms, differences/union {bool_ms:.0} ms, total {:.0} ms",
+                t_all.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        let room = match hang {
+            Some(room) if room.area().abs() > kept.area().abs() + 1e-6 => room,
+            _ => kept.clone(),
+        };
+        return Some(LevelRoom { stand, kept: kept.clone(), room, kind: LevelWhere::Own });
+    }
+    // **Nowhere inside the level for the cutter to stand**, so the ground beside it is the room:
+    // over ground at or below this floor the pass is cutting air, and `standing_above` has already
+    // taken out the only ground it must keep off (see [`level_apron`]).
+    let t_apron = std::time::Instant::now();
+    let apron = level_apron(job_stock, region, part, floor_z, reach).and_then(|a| a.difference(&stand.bare).ok());
+    let apron_ms = t_apron.elapsed().as_secs_f64() * 1000.0;
+    if dbg {
+        eprintln!(
+            "    level_room reach {reach:.3}: apron-only path {apron_ms:.0} ms, total {:.0} ms",
+            t_all.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    match apron {
+        Some(a) if !a.inflate(-reach).is_empty() => Some(LevelRoom { stand, kept, room: a, kind: LevelWhere::Apron }),
+        _ => Some(LevelRoom { stand, kept: kept.clone(), room: kept, kind: LevelWhere::AsItStands }),
+    }
+}
+
+/// **Where a level clear may put its cutter**: the level's own area plus the ground beside it that
+/// already stands at or below this floor.
+///
+/// A level's polygon is a height-field reading — "the cells whose surface *is* this level" — and
+/// that is not a machining statement. On a relief the same level is frequently a band one to two
+/// millimetres wide with **lower** ground on both sides, or a wedge running out beside a step, and a
+/// row planned on the polygon alone has its region eroded by the cutter's radius before any path
+/// exists: `plan-17-pocket` on the E13g lid was planned on 28.14 mm² and had **0.75 mm²** left after
+/// the erosion, so it could not cut the level it was named for and `cam.verify` charged every
+/// millimetre of it — 257 places on side A of the pinned job.
+///
+/// The cutter does not need the level under its axis. Over ground that stands at or below this
+/// floor it is cutting air (or roughing material its own level's row will finish), and the only
+/// thing it must keep off is ground that stands **above** this floor — which
+/// [`standing_above`] already cuts out. So the row gets the level **grown by the cutter's reach**,
+/// clipped to ground at or below the floor: enough room for the disc to stand beside the band and
+/// take its edge off, and no more. `None` when the level itself is empty here.
+pub(super) fn level_apron(job_stock: [f64; 3], region: &Region, part: &cam_verify::Target, floor_z: f64, reach: f64) -> Option<Region> {
+    let b = region.bounds()?;
+    let cell = part.cell_mm.max(1e-3);
+    let field = crate::cmd::cam_field::Field::at_cell(job_stock, cell);
+    let [cw, ch] = field.cell_size();
+    let (nx, ny) = (field.nx, field.ny);
+    let (w, h) = (field.width, field.height);
+    // How far the apron reaches, in cells: the cutter's own reach, rounded up, and never less than
+    // one cell (a level a cell wide still needs the ground beside it).
+    let k = ((reach / cell).ceil() as isize).max(1);
+    let i0 = (((b.min.x + w / 2.0) / cw).floor() as isize - k - 1).max(0) as usize;
+    let mut i1 = (((b.max.x + w / 2.0) / cw).ceil() as isize + k + 2).clamp(0, nx as isize) as usize;
+    let j0 = (((b.min.y + h / 2.0) / ch).floor() as isize - k - 1).max(0) as usize;
+    let mut j1 = (((b.max.y + h / 2.0) / ch).ceil() as isize + k + 2).clamp(0, ny as isize) as usize;
+    if i1 <= i0 {
+        i1 = (i0 + 1).min(nx);
+    }
+    if j1 <= j0 {
+        j1 = (j0 + 1).min(ny);
+    }
+    let ceil = floor_z + cam_verify::GOUGE_TOL_MM;
+    // The level's own cells, and only where this floor may cut: a cell whose surface stands above
+    // the floor is ground the part keeps and belongs to the level above this one.
+    let t_start = std::time::Instant::now();
+    let inside = region_cell_mask(region, &field, i0, i1, j0, j1);
+    let mut mask = vec![false; nx * ny];
+    let mut any = false;
+    for j in j0..j1 {
+        let y = -h / 2.0 + (j as f64 + 0.5) * ch;
+        for i in i0..i1 {
+            let x = -w / 2.0 + (i as f64 + 0.5) * cw;
+            if !inside[j * nx + i] {
+                continue;
+            }
+            let surface = part.at(x, y);
+            if surface.is_finite() && surface > ceil {
+                continue;
+            }
+            mask[j * nx + i] = true;
+            any = true;
+        }
+    }
+    let t_mask = std::time::Instant::now();
+    if !any {
+        return None;
+    }
+    // Grown by that reach, into ground this floor may cut and no further: each ring is re-tested
+    // against the floor, so the apron wraps a ridge on both sides but never climbs the step beside
+    // it.
+    let mut cur = mask;
+    for _ in 0..k {
+        let mut next = cur.clone();
+        for j in j0..j1 {
+            for i in i0..i1 {
+                if next[j * nx + i] {
+                    continue;
+                }
+                let hit = [(-1_isize, 0_isize), (1, 0), (0, -1), (0, 1)].iter().any(|(di, dj)| {
+                    let (x, y) = (i as isize + di, j as isize + dj);
+                    x >= 0 && y >= 0 && (x as usize) < nx && (y as usize) < ny && cur[y as usize * nx + x as usize]
+                });
+                if !hit {
+                    continue;
+                }
+                let x = -w / 2.0 + (i as f64 + 0.5) * cw;
+                let y = -h / 2.0 + (j as f64 + 0.5) * ch;
+                let surface = part.at(x, y);
+                if surface.is_finite() && surface > ceil {
+                    continue;
+                }
+                next[j * nx + i] = true;
+            }
+        }
+        cur = next;
+    }
+    let t_outline = std::time::Instant::now();
+    let out = Region::new(crate::cmd::cam_rest::outline(&cur, &field));
+    if std::env::var_os("SC_CAM_LEVEL_DEBUG").is_some() {
+        eprintln!(
+            "  level-apron reach {reach:.3}: {} px mask in {:.0} ms, grow in {:.0} ms, outline+normalize in {:.0} ms ({} rings), area {:.0} mm2",
+            (i1 - i0) * (j1 - j0),
+            t_mask.duration_since(t_start).as_secs_f64() * 1000.0,
+            t_outline.duration_since(t_mask).as_secs_f64() * 1000.0,
+            t_outline.elapsed().as_secs_f64() * 1000.0,
+            out.loops().len(),
+            out.area().abs()
+        );
+    }
+    Some(out)
+}
+
+/// **The fingers of a level that no disc of this cutter can stand inside, and the ground beside them
+/// it can stand on instead.**
+///
+/// A level row is planned on the level's own ground, and on a relief that ground is not all of one
+/// width: the E13g lid leaves bands one to two millimetres wide below its −7.75 mm and −14.55 mm
+/// shelves, and the widest mill that fits the level's *widest* place is several times that wide.
+/// The ring planner cuts inside the region's own wall offset, so a finger narrower than the cutter
+/// is never entered: the passes stop at its mouth and the material over the whole finger stays
+/// standing, while a pass standing **beside** it — on ground that already stands at or below the
+/// same floor, where the disc is cutting air — would sweep its top off.
+///
+/// That is room, not a rack limit: the cutter is wide for the finger, not too wide for the ground
+/// beside it, and the same reading an orphan level gets ([`level_apron`]) finds it. Applied here to
+/// the part of the level the cutter's own opening cannot reach:
+///
+/// * the level less the cutter's opening (`erode(r)` then `inflate(r)`) is what no disc of this
+///   cutter can stand inside;
+/// * the corner shadow the check excuses (`r(√2 − 1)` round the reachable part) is dropped, so a
+///   square corner — which every pocket has — is not a finger;
+/// * each remaining piece is grown by [`level_apron`] into ground at or below the floor, and kept
+///   only when that ground holds a disc **outside** the level: at a level's straight edge the
+///   ground beside it is either ground above the floor (clipped away) or another level's air, and
+///   the second is what a terrace rim needs.
+///
+/// Returns the level's own area unioned with the aprons it earned, and the finger area that made it
+/// worth doing. `None` when no piece qualifies, which is every ordinary level.
+pub(super) fn level_fingers(job_stock: [f64; 3], kept: &Region, part: &cam_verify::Target, floor_z: f64, reach: f64) -> Option<(Region, f64)> {
+    if kept.is_empty() || reach <= 1e-9 {
+        return None;
+    }
+    // **An A/B switch.** `SC_CAM_NO_LEVEL_FINGERS` turns the finger laps off without editing the
+    // tree, so a program that moved can be attributed to them or ruled out — the same purpose
+    // `SC_CAM_LEVEL_KEEP` serves for the level list. Off by default and it changes nothing.
+    if std::env::var_os("SC_CAM_NO_LEVEL_FINGERS").is_some() {
+        return None;
+    }
+    let opening = kept.erode(reach).inflate(reach);
+    let stranded = kept.difference(&opening).ok()?;
+    if stranded.area().abs() <= 1e-9 {
+        return None;
+    }
+    // The corner shadow of what the cutter **can** reach is its own radius's business, not a
+    // finger: the check says the same thing (`FILLET_SHADOW`), and without this every pocket corner
+    // in the job would qualify.
+    let shadow = opening.inflate(LEVEL_FINGER_SHADOW * reach);
+    let fingers = stranded.difference(&shadow).ok()?;
+    if fingers.area().abs() <= LEVEL_FINGER_MM2 {
+        return None;
+    }
+    let mut room = kept.clone();
+    let mut earned = 0.0_f64;
+    for (index, ring) in fingers.loops().iter().enumerate() {
+        if fingers.is_hole(index) || ring.len() < 3 {
+            continue;
+        }
+        let piece = Region::new(vec![ring.clone()]);
+        let area = piece.area().abs();
+        if area <= LEVEL_FINGER_MM2 {
+            continue;
+        }
+        let Some(apron) = level_apron(job_stock, &piece, part, floor_z, reach) else { continue };
+        // **Ground beside it, and enough of it to be room.** A level standing against a step gets
+        // nothing here — the apron is clipped at the step — while one standing over lower ground
+        // gets a strip a cutter's reach wide on each side, which is exactly the room the disc needs
+        // to bring its flank over the band. Measure the strip itself: asking the *strip* to hold a
+        // whole disc is asking for two reach-widths, which the apron (grown by one) never gives.
+        let Ok(beyond) = apron.difference(kept) else { continue };
+        if beyond.area().abs() <= LEVEL_FINGER_MM2 {
+            continue;
+        }
+        match room.union(&apron) {
+            Ok(unioned) => {
+                room = unioned;
+                earned += area;
+            }
+            Err(_) => return None,
+        }
+    }
+    if earned <= LEVEL_FINGER_MM2 {
+        return None;
+    }
+    Some((room, earned))
+}
+
+/// The smallest finger of a level worth planning a lap beside, mm²: below this it is a rounding
+/// artefact of the offsets, not a band the part left standing.
+const LEVEL_FINGER_MM2: f64 = 0.20;
+
+/// The check's own corner-shadow share, `√2 − 1` of the cutter's radius (`cam_verify`'s
+/// `FILLET_SHADOW`): material within it of a place the cutter reached is the fillet a round tool
+/// leaves in a corner, and no row can take it either.
+const LEVEL_FINGER_SHADOW: f64 = std::f64::consts::SQRT_2 - 1.0;
+
+/// What a level clear says when it earned a lap beside its own fingers: which tool, how much of the
+/// level could not be entered, and the ground it was given instead.
+fn level_fingers_note(floor_z: f64, tool: &str, fingers_mm2: f64, room: &Region, level: &Region) -> String {
+    format!(
+        "this level at z = {floor_z:.2} mm leaves {fingers_mm2:.2} mm² of its own ground in fingers narrower than the {tool}: no disc of it can stand inside them, \
+         so the row is planned on {room:.2} mm² — the level's {level:.2} mm² plus the ground beside those fingers that already stands at or below this floor, \
+         where the same pass is cutting air — and their tops come off from the side",
+        room = room.area().abs(),
+        level = level.area().abs(),
+    )
+}
+
+/// What a level clear says when it was planned on **the ground beside its own level**, because the
+/// level itself had nowhere for the cutter to stand: the tool that cannot get in, and the room it was
+/// given instead.
+fn level_apron_note(floor_z: f64, tool: &str, stand: &StandingAbove, level: &Region, room: &Region) -> String {
+    // **Why the level has nowhere to stand, said in the reading that found it.** A stepped level
+    // loses its room to the ground standing above its floor; a flat one loses it to its own width,
+    // and the two sentences must not be swapped — "0.00 mm² of ground stands above it" would read
+    // as a mistake rather than a measurement.
+    let lost = if stand.area > 0.0 {
+        format!(
+            "with the {stand:.2} mm² of ground that stands above its floor at z = {floor_z:.2} mm taken out of it",
+            stand = stand.area
+        )
+    } else {
+        format!(
+            "and on its floor at z = {floor_z:.2} mm nothing stands above it at all, the loop being simply narrower than the cutter"
+        )
+    };
+    format!(
+        "this level's own loop is {level:.2} mm², and {lost} there is nowhere in it for the {tool} to stand: the row is therefore planned on the {room:.2} mm² of ground beside it that this floor may cut — \
+         lower ground, where the same pass is cutting air — so the level's own edge still comes off",
+        level = level.area().abs(),
+        room = room.area().abs(),
+    )
+}
+
+/// The refusal for a level clear whose whole loop stands above its floor: there is nothing on this
+/// side of the step left to cut, and cutting it at all would go through the part.
+fn level_all_standing_refusal(id: &str, face_index: usize, floor_z: f64, stand: &StandingAbove) -> String {
+    format!(
+        "`{id}` clears face {face_index}'s level at z = {floor_z:.2} mm, and the part's own surface stands above that floor over the whole \
+         loop: at ({x:.2}, {y:.2}) mm it is at z = {z:.2} mm, {above:.2} mm higher. A pocket cuts one depth over one loop, so there is nothing \
+         here it could cut without going through the part: give it a floor at z = {z:.2} mm (depth {depth:.2} mm), or leave this level to the \
+         row that clears it",
+        x = stand.at[0],
+        y = stand.at[1],
+        z = stand.z,
+        above = stand.z - floor_z,
+        depth = -stand.z,
+    )
+}
+
+/// What a level clear says when it leaves ground standing: the loop, the step, and the two depths.
+fn level_standing_note(floor_z: f64, tool: &str, stand: &StandingAbove) -> String {
+    format!(
+        "the loop crosses a step: at ({x:.2}, {y:.2}) mm the part's own surface stands at z = {z:.2} mm, {above:.2} mm above this level's \
+         floor at z = {floor_z:.2} mm, so the {area:.2} mm² of the loop that runs over it is left standing and the {tool} stops at the step \
+         — that ground is cleared by the row that clears its own level",
+        x = stand.at[0],
+        y = stand.at[1],
+        z = stand.z,
+        above = stand.z - floor_z,
+        area = stand.area,
+    )
+}
+
+/// **A cut deeper than the flutes is a cut the shank makes.** Worked out per operation, not per
+/// pass: nine 4 mm passes under a 19.05 mm flute are each inside the flute and the ninth reaches
+/// 31.35 mm — 12.30 mm of cutter body above its flutes is in the wall, and the flutes have nowhere
+/// left to clear the chip. `cam.verify` already names such a pass (`exceeds_flute`), but it judges
+/// one pass against the flute, so a release cut planned to a depth that only the accumulation
+/// reaches goes unnoticed until the post refuses it. The row that asks for the depth is the row
+/// that has to change, so the check belongs here, at accept time.
+///
+/// Only a **stated** flute length is judged: a job that does not say how long its cutters are is
+/// planned as it always was, and the check's own `limits` already tells the operator the shank was
+/// measured against the planner's default.
+///
+/// **A cut with no wall beside it is not a wall cut.** `gorge` is the radius of the void the row
+/// cuts inside, mm — the mouth of a hole right through the part, which a column row clears — and a
+/// cutter whose body has [`cam_core::ops::SHANK_CLEARANCE_MM`] of air all round it cannot rub on
+/// anything, however far below its flutes the floor is. Without this the E13g lid's Ø42.20 opening
+/// could not be cut from side A at all: 31.55 mm deep inside a Ø42.20 mouth on a Ø12.7 with
+/// 19.05 mm of flute, and the cutter body sits in the design's own void (t_b4be9a31). A pocket in
+/// a wall gets `gorge` 0 and is refused exactly as before; the forgiveness is the planner's own
+/// priced rule, applied where the acceptance path can see the same geometry.
+fn flute_depth_refusal(id: &str, op: &str, tool: &JobTool, floor: f64, gorge: f64) -> Option<String> {
+    // Drills are the exception the trade already knows: a peck cycle clears the chips, and a
+    // drill's shank is turned down below its flutes exactly so the hole may be deeper than they
+    // are (see `material_floor`). Only a side cut needs its flutes over the whole depth.
+    if !matches!(op, "pocket" | "adaptive" | "contour" | "trace" | "face" | "engrave" | "vcarve" | "deburr") {
+        return None;
+    }
+    let flute = tool.flute_length.filter(|f| f.is_finite() && *f > 0.0)?;
+    if floor <= flute + 1e-6 {
+        return None;
+    }
+    let room = gorge - tool.tool.diameter / 2.0;
+    if room + 1e-9 >= cam_core::ops::SHANK_CLEARANCE_MM {
+        return None;
+    }
+    Some(format!(
+        "`{id}` cuts to {floor:.2} mm below the top of the blank and T{n}'s flutes are {flute:.2} mm long, so the cutter body above \
+         them is {over:.2} mm into the wall at the floor of the cut: the flutes cannot clear their own chips over that depth, and a \
+         pass that steps down inside the flute still accumulates past it. Give this operation a cutter with at least {floor:.2} mm of \
+         flute, or cut to {flute:.2} mm here and take the rest from another setup",
+        n = tool.number,
+        over = floor - flute,
+    ))
+}
+
+/// The refusal for a contour whose one depth cuts through the surface the part keeps under it.
+///
+/// The allowed depth is named twice on purpose: as a `depth` — millimetres below the top of the
+/// stock, which is the number `cam.toolpath.add` takes — and as the `z` it lands on, which is the
+/// number the program and `cam.verify` speak in. On the pinned E13g job the loop runs at
+/// z = -9.50 mm, the slot floor under it is z = -4.15 mm, and the cutter is 5.35 mm inside the part
+/// over ~75 mm of cut; the allowed depth there is 4.15 mm (3.65 mm below the face, which stands at
+/// z = -0.50 mm).
+fn contour_depth_refusal(id: &str, depth: f64, face_z: f64, under: &cam_verify::Under) -> String {
+    let allowed = -under.surface;
+    let below_face = face_z - under.surface;
+    let what = if under.through {
+        format!("the part keeps a floor there whose underside is z = {:.2} mm, and the cut passes {:.2} mm below it", under.surface, under.into)
+    } else {
+        format!("the part's own surface there is z = {:.2} mm, so the cutter is {:.2} mm below it", under.surface, under.into)
+    };
+    if allowed < MIN_CUT_MM {
+        return format!(
+            "`{id}` would cut {into:.2} mm into the part: at ({x:.2}, {y:.2}) mm its loop runs at z = {z:.2} mm, and {what}. \
+             A contour takes one depth for the whole loop, and there is no depth at all that is correct everywhere on this \
+             one: the surface it crosses stands at the top of the stock itself, so the blank this job was given has no \
+             material over it to cut. Give the job a thicker `stock`, or finish this part from another setup",
+            into = under.into,
+            x = under.at[0],
+            y = under.at[1],
+            z = under.at[2],
+        );
+    }
+    format!(
+        "`{id}` would cut {into:.2} mm into the part: at ({x:.2}, {y:.2}) mm its loop runs at z = {z:.2} mm, and {what}. \
+         A contour takes one depth for the whole loop, and this loop crosses a step in the part's surface, so one depth \
+         cannot be right on both sides of it: the depth this floor allows is {allowed:.2} mm (z = {surface:.2} mm, \
+         {below_face:.2} mm below the face at z = {face_z:.2} mm), and this operation asks for {depth:.2} mm. Give it \
+         {allowed:.2} mm, or finish the rest of that profile on a second setup — a contour cuts the whole loop it is given \
+         at one depth, and this build has no way to split one loop between two depths",
+        into = under.into,
+        x = under.at[0],
+        y = under.at[1],
+        z = under.at[2],
+        surface = under.surface,
+        below_face = below_face,
+        face_z = face_z,
+        depth = depth,
+    )
+}
+
+/// **Cut a loop that crosses a step in the pieces it has to be cut in — before refusing it.**
+///
+/// A contour takes one depth for the whole loop it is given, and where the loop crosses a step in
+/// the part's own surface no one depth is right: the pass is either a gouge on the shallow side or
+/// a cut that never reaches the floor on the deep one. This build used to refuse that outright and
+/// send the operator to a second setup; his answer was to pull the path out of a temporary contour
+/// and hand it back as several traces (t_e0c65216). The split is what he was doing by hand:
+/// [`cam_step`](crate::cmd::cam_step) reads the surface under the loop, cuts the loop at
+/// the points where it crosses, and hands each piece the depth that is right for it — the part's own
+/// surface where it is over the part, the floor that was asked for where it is over nothing.
+///
+/// Each piece is planned with the **trace** planner at `side`, so the cutter's centre runs exactly
+/// where the contour's would have, one radius off the wall; the pieces are then joined into the one
+/// operation the job already had, so the post, the setup sheet and `cam.verify` see one row. `Ok(None)`
+/// is a loop that reads as one level after all (nothing to split, and the caller's own refusal or
+/// plan stands); `Err(why)` is a split that was attempted and failed, naming the intersections.
+#[allow(clippy::too_many_arguments)]
+fn split_crossing_contour(
+    job: &CamJob,
+    job_tool: &JobTool,
+    settings: Settings,
+    floor: f64,
+    outer: &Region,
+    part: &cam_verify::Target,
+    outside: bool,
+    entry: cam_core::entry::EntryMode,
+    ramp_angle: f64,
+    stock: Option<&StockModel>,
+    id: &str,
+) -> std::result::Result<Option<(Operation, String)>, String> {
+    // The loop the contour walks: the largest boundary of the region that is not a hole, which is
+    // the same ring the contour's own offset is taken from.
+    let loops = outer.loops();
+    let ring: Option<&Vec<P2>> = loops
+        .iter()
+        .enumerate()
+        .filter(|(i, ring)| !outer.is_hole(*i) && ring.len() >= 3)
+        .max_by(|a, b| {
+            let aa = Region::new(vec![a.1.clone()]).area().abs();
+            let ab = Region::new(vec![b.1.clone()]).area().abs();
+            aa.total_cmp(&ab)
+        })
+        .map(|(_, ring)| ring);
+    let Some(ring) = ring else { return Ok(None) };
+    let reading = crate::cmd::cam_step::split(ring, part, -floor, part.cell_mm);
+    let split = match reading {
+        crate::cmd::cam_step::Reading::OneLevel => return Ok(None),
+        crate::cmd::cam_step::Reading::Defeated(why) => return Err(why),
+        crate::cmd::cam_step::Reading::Split(split) => split,
+    };
+    // Which side of the direction of travel is **outside** the part: left of a counter-clockwise
+    // loop, right of a clockwise one. The pieces are walked the way the loop was, so the offset that
+    // puts the cutter beside the wall is the same one on every piece.
+    let mut doubled = 0.0;
+    for i in 0..ring.len() {
+        let p = ring[i];
+        let q = ring[(i + 1) % ring.len()];
+        doubled += p.x * q.y - q.x * p.y;
+    }
+    let ccw = doubled > 0.0;
+    let side = match (outside, ccw) {
+        (true, true) => cam_core::ops::trace::TraceSide::Right,
+        (true, false) => cam_core::ops::trace::TraceSide::Left,
+        (false, true) => cam_core::ops::trace::TraceSide::Left,
+        (false, false) => cam_core::ops::trace::TraceSide::Right,
+    };
+    let start_surface = highest_surface(stock, outer);
+    let mut merged: Option<Operation> = None;
+    for (k, piece) in split.pieces.iter().enumerate() {
+        let one = format!("{id}-{}", k + 1);
+        let path: Vec<Prim> = piece.pts.windows(2).map(|w| Prim::line(w[0], w[1])).collect();
+        if path.is_empty() {
+            continue;
+        }
+        let mut req = TraceRequest::new(one, &job_tool.tool, settings, &path, piece.floor_z);
+        req.side = side;
+        req.material = job.material.clone();
+        req.arcs = false;
+        req.entry = entry;
+        req.ramp_angle_deg = ramp_angle;
+        // A profile leaves the other side of its loop in air, so there is no gorge for a shank to
+        // bear on — the same reading the contour's own reach makes.
+        req.reach = Reach { surface: start_surface, clearance: f64::INFINITY, ..Reach::default() };
+        let op = cam_core::ops::trace::plan(&req).map_err(|e| {
+            format!(
+                "segment {} of the split — {:.1} mm of loop at {:.2} mm deep — could not be planned: {e}",
+                k + 1,
+                piece.length_mm(),
+                piece.depth_mm()
+            )
+        })?;
+        match merged.as_mut() {
+            None => merged = Some(op),
+            Some(m) => m.segments.extend(op.segments),
+        }
+    }
+    // The row keeps the id the operation was added under: its placement, its comments in the
+    // program and `cam.path` all look it up by that, and a merged operation called `flange-1`
+    // would be one the job does not hold.
+    Ok(merged.map(|mut m| {
+        m.id = id.to_string();
+        (m, split.words())
+    }))
+}
+
+/// The surface a cut into `region` starts from, mm in the stock frame: the highest surface standing
+/// anywhere over it, which is the material the cut has to come down through. `None` — a caller with
+/// no sequence in hand — is the blank's top.
+fn highest_surface(stock: Option<&StockModel>, region: &Region) -> f64 {
+    stock.map_or(0.0, |s| s.highest_surface_in(region))
+}
+
+/// The same, under a set of hole centres: the highest surface any of them opens on, which is the
+/// one the operation's flute reach has to cover. `None` is the blank's top.
+fn highest_surface_under(stock: Option<&StockModel>, centres: impl Iterator<Item = P2>) -> f64 {
+    match stock {
+        // `NEG_INFINITY` to start, not `0.0`: surfaces are at or below the blank's top, so a fold
+        // seeded at zero silently discards every cut surface and measures every hole from the
+        // pristine blank — the very error this model exists to end. The model's own method holds
+        // that rule once, so the row's quoted surface and the check's surface cannot disagree.
+        Some(s) => s.highest_surface_under(centres),
+        None => 0.0,
+    }
+}
+
+/// The radial room between a cutter's shank and the wall of a hole it bores down, mm:
+/// `(hole − shank)/2`, the worst hole of the set. The shank is the tool's stated one, or the
+/// cutting diameter when the job states none — a cutter and its shank are the same width unless
+/// the setup says otherwise.
+fn shank_room(holes: &[Hole], tool: &Tool) -> f64 {
+    let shank = tool.shank.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(tool.diameter);
+    holes.iter().map(|h| ((h.diameter - shank) / 2.0).max(0.0)).fold(f64::INFINITY, f64::min)
+}
+
+/// **The underside of the material a hole cuts through**, mm in the stock frame.
+///
+/// A through hole is commanded past the part's own underside — it has to break out — and on the
+/// E13g blank the part stands 0.9 mm off the table, so the row's depth reaches the blank's floor
+/// while the cut through material ends at the part's. The flutes cover the material, not the air
+/// under it. The reading is the **lowest** underside the part has in the mouth (the worst case for
+/// reach) and `-stock` when the map knows of none: that is a hole through the whole blank, and
+/// then there is nothing but material to the table.
+fn material_floor(part: Option<&cam_verify::Target>, holes: &[Hole], stock: f64) -> f64 {
+    let mut bottom = -stock;
+    if std::env::var_os("CAM_DEBUG_STOCK").is_some() {
+        eprintln!("material_floor: part={} holes={} stock={stock}", part.is_some(), holes.len());
+    }
+    let Some(part) = part else { return bottom };
+    // The centre of a hole is the hole itself — no part surface — so the reading has to come from
+    // the wall: a ring just **outside** the mouth, the material the cutter is actually in. Inside
+    // the mouth (`r * 0.9`) every sample lies in the void, `floor_at` answers `NEG_INFINITY` for
+    // all of them, and the clamp below never fires — which measured every hole from the blank's
+    // underside again, the very error this reader exists to end.
+    const AROUND: [(f64, f64); 8] = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (0.7, 0.7), (-0.7, 0.7), (0.7, -0.7), (-0.7, -0.7)];
+    for hole in holes {
+        let r = (hole.diameter / 2.0).max(0.05);
+        for (dx, dy) in std::iter::once((0.0, 0.0)).chain(AROUND) {
+            let at = part.floor_at(hole.centre.x + dx * r * 1.1, hole.centre.y + dy * r * 1.1);
+            if std::env::var_os("CAM_DEBUG_STOCK").is_some() {
+                eprintln!(
+                    "  hole {} r={r:.2} at ({:.2},{:.2}) floor_at={at}",
+                    hole.diameter,
+                    hole.centre.x + dx * r * 1.1,
+                    hole.centre.y + dy * r * 1.1
+                );
+            }
+            if at.is_finite() {
+                bottom = bottom.min(at);
+            }
+        }
+    }
+    bottom
+}
+
+/// The radial room between a cutter and the wall of a pocket it clears, mm: how much wider the
+/// pocket is than the cutter at its narrowest, which is the gorge its shank goes down.
+fn pocket_room(region: &Region, diameter: f64) -> f64 {
+    region.max_inscribed_point().map_or(0.0, |(_, r)| (r - diameter / 2.0).max(0.0))
+}
+
+/// The depth a **cone** operation really cuts, mm below the surface, worked out before it is
+/// planned — so that "deeper than the blank" or "past the Z travel" is a refusal with a number in
+/// it rather than a program the planner had already built.
+///
+/// * an `engrave` states a groove `width` (and the depth follows, `(width/2 − tip_radius) /
+///   tan(α/2)`) or a `depth` (and the width follows);
+/// * a `vcarve`'s depth is the region's own: the largest circle that fits in it, `R`, gives
+///   `(R − tip_radius) / tan(α/2)`, capped by a caller's `flat_depth` and by the bit's flute.
+///
+/// `None` when the caller has not said enough yet for the number to exist — an engrave with
+/// neither a width nor a depth — which is the planner's refusal to make in its own words.
+fn derived_depth(t: &JobTool, spec: &solidcraft_doc::cam::CamOperation, region: &Region) -> Option<f64> {
+    let tool = &t.tool;
+    match spec.op.trim().to_ascii_lowercase().as_str() {
+        "engrave" => match (spec.width, spec.depth) {
+            (Some(w), None) => tool.depth_for_width(w),
+            (_, Some(d)) => Some(d),
+            // Neither stated: the planner has no depth to check because it has none to cut. The
+            // engrave planner refuses the request in its own words, naming the two numbers.
+            (None, None) => None,
+        },
+        "vcarve" => {
+            let wanted = tool.depth_for_half_width(cam_core::ops::offset_at_which_empty(region))?;
+            let cap = spec.flat_depth.filter(|d| d.is_finite() && *d > 0.0).unwrap_or(f64::INFINITY).min(tool.flute_length);
+            Some(wanted.min(cap))
+        }
+        _ => None,
+    }
+}
+
+/// Whether this operation walks a boundary that is **not part of the face**: a `contour` cutting
+/// `outside` a polygon it draws.
+///
+/// Named once, here, because two readers depend on the same answer: the region resolution
+/// (`plan_operation`, above) and the ring a release cut walks. A contour's polygon is the release
+/// cut's ring — the part's silhouette on a part whose machined face is narrower than the body —
+/// and `side: outside` is what says the cutter rides beside it, so the cut clears the part instead
+/// of running through it. Anything else that names a polygon means "this much of the face", and
+/// keeps the on-face test.
+fn names_a_release_ring(spec: &solidcraft_doc::cam::CamOperation) -> bool {
+    let Some(region) = &spec.region else { return false };
+    // The part's own ring, stated by name instead of drawn: the planner refuses any other operation
+    // from taking it, and a ring cut from the inside would pass through the part, so a silhouette
+    // region is a release ring however the row was spelled.
+    if region.silhouette {
+        return true;
+    }
+    if !region.loops.is_empty() || region.polygon.is_empty() {
+        return false;
+    }
+    spec.side.as_deref().is_some_and(|s| s.trim().eq_ignore_ascii_case("outside"))
+}
+
+/// The region an area-clearing operation of a setup clears, in the stock frame. `None` is a face
+/// this caller has no loops for, and then nothing is claimed about it.
+///
+/// **The placement's own `area` comes first**, because it is the region the operation was actually
+/// planned from. On a level that is the face with its hole mouths filled in
+/// ([`crate::cmd::cam_plan::level_region`]) — the region the pocket really sweeps — so the stock
+/// this model advances agrees with the program about whether the mouths were taken, and the holes
+/// planned after that pocket are measured from the floor it leaves and not from the blank's top.
+/// The loop ordinals are only a fallback for a placement that carries no area: a
+/// polygon (`region: {polygon: …}`) and a sketch name no ordinals at all, so re-deriving from them
+/// fell back to the *whole face* and claimed the face was cleared when one 12 × 16 mm rectangle had
+/// been (t_4102ca24). `take_material` reads every row of the program through here, so that one
+/// wrong claim made `cam.edges` report the plate's 140 mm perimeter as the pocket's rim, put a
+/// bore's mouth 3 mm low, and planned every deburr of that rim 3 mm above the edge.
+fn cleared_region(job: &CamJob, place: &OpPlacement, area: Option<&FaceArea>) -> Option<Region> {
+    let dbg = std::env::var_os("SC_RIM_DEBUG").is_some();
+    let out = cleared_region_inner(job, place, area, dbg);
+    out
+}
+
+fn cleared_region_inner(job: &CamJob, place: &OpPlacement, area: Option<&FaceArea>, dbg: bool) -> Option<Region> {
+    if !place.area.is_empty() {
+        if dbg {
+            eprintln!("cleared_region: place.area {} loops", place.area.loops().len());
+            for (i, l) in place.area.loops().iter().enumerate() {
+                let xs = l.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+                let xe = l.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+                let ys = l.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+                let ye = l.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+                eprintln!("  area loop {} n={} hole={} bbox {:.2}x{:.2}", i + 1, l.len(), place.area.is_hole(i), xe - xs, ye - ys);
+            }
+        }
+        return Some(place.area.clone());
+    }
+    if place.region.loops.is_empty() {
+        return Some(match area {
+            Some(a) => a.region.clone(),
+            None => job.region.clone(),
+        });
+    }
+    let loops = match area {
+        Some(a) => &a.loops,
+        None => &job.loops,
+    };
+    let rings: Vec<Vec<P2>> = place
+        .region
+        .loops
+        .iter()
+        .filter_map(|o| usize::try_from(*o).ok().and_then(|i| i.checked_sub(1)).and_then(|i| loops.loop_at(i)).map(<[P2]>::to_vec))
+        .collect();
+    if dbg {
+        eprintln!("cleared_region: ordinals {:?} -> {} rings of {}", place.region.loops, rings.len(), loops.len());
+        for i in 0..loops.len() {
+            let Some(l) = loops.loop_at(i) else { continue };
+            let xs = l.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+            let xe = l.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+            let ys = l.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+            let ye = l.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+            eprintln!("  face loop {} n={} hole={} bbox {:.2}x{:.2} at ({:.2},{:.2})", i + 1, l.len(), loops.is_hole(i), xe - xs, ye - ys, (xs + xe) / 2.0, (ys + ye) / 2.0);
+        }
+    }
+    (!rings.is_empty()).then(|| Region::new(rings))
+}
+
+/// **The floor a stored row reaches**, mm below the top of the blank.
+///
+/// The document states it for almost every row — an operator typed it or the plan that accepted the
+/// row wrote it — and then the document's own number is the one read, exactly as it always was.
+///
+/// Two kinds of row legitimately state none:
+///
+/// * a **`rest` pass**, whose floor is the floor of the row it finishes;
+/// * a **level clear** (`pocket`, `adaptive`) on a level of another face, which `cam.plan` writes
+///   with `depth: null` because the floor belongs to the level rather than to the row.
+///
+/// For those the floor the row's own plan resolved (`OpPlacement::depth`) is the answer, and
+/// reading only the document left them taking **no material off the stock model at all** while
+/// [`take_target`] takes it in process — the disagreement that put a second, full-depth copy of a
+/// cleared level into the side-B plan (`b-plan-49-pocket`, planned over `hand-b-recess`' own
+/// ground). A kind with no derived floor never invents one: zero means "this row states nothing
+/// this model can act on", which is the recognised no-op.
+pub(crate) fn stored_row_floor(stated: Option<f64>, op: &str, resolved: f64) -> f64 {
+    match stated {
+        Some(d) if d.is_finite() && d > 0.0 => d,
+        _ if matches!(op, "rest" | "pocket" | "adaptive") => resolved,
+        _ => 0.0,
+    }
+}
+
+/// **Take one operation's material off the stock model.** Called once per accepted operation, in
+/// program order, so the row after it is planned against the material it leaves — the surface a
+/// hole in it opens on, and the room a shank has beside its wall.
+///
+/// What is taken is the material the operation is planned to remove: a facing pass's skim over the
+/// whole blank, a pocket's or level's region down to its floor, a drill's or bore's hole, and the
+/// band a release cut walks round the part's outline.
+///
+/// **Every arm here has to agree with [`take_target`]**, which is the same subtraction made while a
+/// plan is being built rather than after it has been saved. The two paths exist because one has the
+/// plan's own `Target` in hand and the other only the document; if they disagree, a plan measures
+/// its own rows against one block and a rebuilt one against another, and the carry into the second
+/// setup inherits whichever answered last.
+pub(crate) fn take_material(
+    stock: &mut StockModel,
+    job: &CamJob,
+    spec: &solidcraft_doc::cam::CamOperation,
+    place: &OpPlacement,
+    area: Option<&FaceArea>,
+    swept: &[cam_core::model::Segment],
+) {
+    let op = spec.op.trim().to_ascii_lowercase();
+    // **The facing pass is read before the depth guard, because it has no depth.** A `face` row
+    // carries a `skim` — the document writes `depth: None` for it, exactly as `cam.toolpath.add`
+    // does — so a guard on `depth` returned before this arm was ever reached and the skim was
+    // never taken off the model. On a two-setup job that is a carried stock 0.5 mm thicker than
+    // the plate all over: every depth of setup B then measured from a block the facing pass
+    // removed, and B's release cut written 0.5 mm too deep for the block it is standing on.
+    if op == "face" {
+        let skim = spec.skim.unwrap_or(job.allowance).abs();
+        if skim.is_finite() && skim > 0.0 {
+            // The whole blank's footprint, not the machined face's boundary: the pass goes over
+            // the face's holes and past the face's edge, exactly as [`take_target`] takes it.
+            stock.cut_region(&Region::rect(job.stock.xy_bounds()), skim);
+        }
+        return;
+    }
+    // **A row whose floor its own plan resolved takes it from there.** A `rest` pass states no
+    // depth — its floor is the floor of the row it finishes. Neither does a **level clear**:
+    // `cam.plan` writes `depth: null` for the pocket or adaptive pass it lays on a level of another
+    // face, because that floor is the level's, not the document's. Both live on the placement
+    // (`OpPlacement::depth`, the floor the row's own plan resolved to) — see [`stored_row_floor`].
+    //
+    // Reading only the document returned here, so a restored level clear took **no material off the
+    // model at all**, while [`take_target`] takes the very same row's level (`Target::Level`: the
+    // level's face at its own depth) whenever the plan builds it in process. That is exactly the
+    // one disagreement this function's contract forbids — "if they disagree, a plan measures its own
+    // rows against one block and a rebuilt one against another" — and on the trimmed side-B job it
+    // is what left `hand-b-recess`' recess standing in the block `cam.plan` measures from: the level
+    // over it was planned a second time at full depth (`b-plan-49-pocket`, an identical program, so
+    // the audit that walks the program's motion priced one of them at 100 % waste).
+    let depth = stored_row_floor(spec.depth, op.as_str(), place.depth);
+    if !depth.is_finite() || depth <= 0.0 {
+        return;
+    }
+    match op.as_str() {
+        "drill" | "bore" => {
+            for hole in &place.holes {
+                stock.cut_disc(hole.centre, hole.diameter / 2.0, depth);
+            }
+        }
+        "pocket" | "adaptive" => {
+            // **A level cleared on a face this caller has no loops for.** Its material is not claimed,
+            // because a rectangle round it would claim more than the cut takes — unless the plan
+            // recorded the region it really cut (`place.area`), which is the answer whenever there is
+            // one. An operation that names the face the job was made on is planned on the job's own
+            // region (see [`named_face_area`]) and still carries its area, so only a row with no loop
+            // list *and* no recorded area is left unclaimed.
+            if spec.face.is_some() && area.is_none() && place.area.is_empty() {
+                return;
+            }
+            // **The row is credited with the material its own path sweeps, not the region it was
+            // drawn in.** A level's region holds bands narrower than every mill in the rack, and a
+            // pocket's region is a rectangle round work the raster stops short of; claiming the
+            // whole region banks that ground as cleared, so no derived row above ever descends into
+            // it — the ground is invisible and the post refuses the program for material no row
+            // claims (the E13g lid's side A, t_88d6adb5). The region is an intention and the path is
+            // what the machine does; [`crate::cmd::cam_plan::take_swept`] is where the two writers of
+            // this model agree on that, and [`take_target`]'s `Pocket`/`Level` arms take it too. A
+            // row the job does not hold a path for (pending a rebuild) keeps the region claim.
+            let region = cleared_region(job, place, area);
+            let hit = job.tool_for(Some(place.tool)).is_some_and(|tool| crate::cmd::cam_plan::take_swept(stock, swept, tool.tool.diameter, region.as_ref()));
+            if std::env::var_os("SC_CAM_TAKE_DEBUG").is_some() {
+                eprintln!("take_material: {} op={op} depth={depth:.3} swept={} claim={}", spec.id, swept.len(), if hit { "sweep" } else { "region" });
+            }
+            if hit {
+                return;
+            }
+            if let Some(region) = region {
+                // The allowance a roughing pass leaves is material still standing: the surface it
+                // leaves is its floor less that allowance.
+                let left = spec.cut.stock_to_leave.unwrap_or(0.0).max(0.0);
+                stock.cut_region(&region, (depth - left).max(0.0));
+            }
+        }
+        // A rest pass's region is **derived**, so it is not recoverable from the face's loop
+        // ordinals: the placement carries the area it cleared.
+        "rest" => {
+            let left = spec.cut.stock_to_leave.unwrap_or(0.0).max(0.0);
+            stock.cut_region(&place.area, (depth - left).max(0.0));
+        }
+        // **A contour removes the band its cutter walks beside the line, not the loop's interior.** This
+        // is the arm that matters most to the carry: the release cut round the part's outline leaves
+        // a full-depth groove on the far side of the block, and a model that does not hold it hands
+        // the second setup a plate with the parting cut filled in — B then plans its own release
+        // through material that is not there. [`take_target`]'s `Outline` arm cuts the same band.
+        "contour" => {
+            let Some(tool) = job.tool_for(Some(place.tool)) else { return };
+            let radius = tool.tool.diameter / 2.0;
+            if !radius.is_finite() || radius <= 0.0 {
+                return;
+            }
+            // **A release cut that leaves holding tabs is carried off the program's own motion.**
+            // The band below cuts the whole kerf to one depth, which is right for a trim and wrong
+            // for the row that lets the part go: the planner's release cut bridges four tabs (and
+            // [`take_target`] credits them), so a carry that cuts straight across them hands the
+            // next setup a block whose part hangs by the skin alone. That was the cover lid's side
+            // B: planned after side A's release cut it read a 0.20 mm bridge from its very first
+            // row against a 1.20 mm rule, and every row of the flip was refused as cutting a part
+            // nothing held (t_826d6498) — the tabs were credited to A and erased by the carry.
+            //
+            // The row's own posted moves say where the cutter lifts, so they are what the model is
+            // advanced with, the same rule the trace/engrave arm below follows. A contour with no
+            // tabs has no lift to honour and keeps the geometric band cut, so no other program's
+            // numbers move.
+            if spec.tabs.as_ref().is_some_and(|t| t.count > 0 && t.width > 0.0)
+                && let Some(operation) = job.operations.iter().find(|o| o.id == spec.id)
+                // **The row is the one this setup holds, not a stale name from a program that was
+                // re-planned.** A motion carry of the wrong path — or of an empty one, which cuts
+                // nothing at all and would hand the next setup a block with the parting cut filled
+                // in — is worse than the geometric band. Same depth and a path to walk, or the
+                // band below does the work as it always did.
+                && !operation.segments.is_empty()
+                && -operation.min_z() >= spec.depth.unwrap_or(0.0) - 1e-3
+            {
+                stock.cut_operation(&operation.segments, radius, crate::cmd::cam_field::Tip::of(&tool.tool));
+                return;
+            }
+            // **Which side of the line the cutter stands on.** `outside` keeps the part inside the
+            // loop and puts the cutter out of it; `inside` is the other way. The kerf is therefore
+            // the band from the line to `2r` past it — *not* a band centred on the line, which
+            // would take a whole cutter radius off the part this row is releasing. On a two-setup
+            // job that half-band is the difference between B being told the part's edge is open
+            // and B being told the truth.
+            let outside = spec.side.as_deref().is_none_or(|s| !s.eq_ignore_ascii_case("inside"));
+            // The loops the row names; a contour given none cuts the face's own boundary, which is
+            // the region `cleared_region` resolves.
+            let rings: Vec<Vec<P2>> = if place.region.loops.is_empty() {
+                cleared_region(job, place, area).map(|r| r.loops().to_vec()).unwrap_or_default()
+            } else {
+                place
+                    .region
+                    .loops
+                    .iter()
+                    .filter_map(|o| usize::try_from(*o).ok().and_then(|i| i.checked_sub(1)).and_then(|i| job.loops.loop_at(i)).map(<[P2]>::to_vec))
+                    .collect()
+            };
+            for ring in &rings {
+                let beside = Region::new(vec![ring.clone()]).inflate(if outside { radius } else { -radius });
+                for band in beside.loops() {
+                    stock.cut_along(band, radius, depth);
+                }
+            }
+        }
+        // **A row whose material is its own motion.** A trace, an engraving, a V-carve, a deburr
+        // and the surface passes clear no rectangle: their cut is the groove the cutter sweeps
+        // along the line it walks. Claiming nothing for them is how a hand-added operation became
+        // invisible to the planner — `hand-b-rib-tops` took the ribs off in 12 544 moves and the
+        // next planned pocket re-cut the same ground for twenty minutes. The motion is already on
+        // the job (a planned row's `spec` is what produced it), so the sweep the simulator and the
+        // checker run is what advances this model: one reading, three consumers.
+        "trace" | "engrave" | "vcarve" | "deburr" | "rough3d" | "waterline" | "parallel" | "pencil" => {
+            let Some(operation) = job.operations.iter().find(|o| o.id == spec.id) else { return };
+            let Some(tool) = job.tool_for(Some(place.tool)) else { return };
+            let radius = tool.tool.radius();
+            if radius.is_finite() && radius > 0.0 {
+                stock.cut_operation(&operation.segments, radius, crate::cmd::cam_field::Tip::of(&tool.tool));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Plan one operation of a setup onto a job: the depth, the numbers, the stock left standing and
+/// the machine's limits, all checked here so `cam.toolpath.add` and a rebuilt job cannot differ.
+///
+/// `part` is the part's own surface in the job's frame, and `None` where the caller could not read
+/// one: a contour's one depth for the whole loop is held to it (see the `contour` arm), and a part
+/// this build cannot read is not a reason to refuse a cut — `cam.verify` says `UNKNOWN` for that
+/// and the planner plans what it always did.
+///
+/// `stock` is the material **as the operations ahead of this one have left it** (see
+/// [`crate::cmd::cam_stock::StockModel`]): the surface each cut starts from, and the room its shank
+/// has beside the wall. `None` is a caller with no sequence in hand, and then every cut is measured
+/// from the blank's top with no clearance — the conservative reading, never a more permissive one.
+///
+/// `cleared` is the region an area-clearing row on another face **really takes**, for the levels
+/// whose face carries holes: [`crate::cmd::cam_plan::level_region`] — the face with its hole mouths
+/// filled in and its islands still cut out. `elsewhere.region` subtracts every inner loop, which on
+/// a level leaves the holes' own mouths uncut (a full-height pillar, and every hole in that level
+/// measured from the blank's top). It is `None` for every row that is not an area-clearing row on
+/// another face, and then the regions here mean what they always meant.
+pub(super) fn plan_operation(
+    job: &CamJob,
+    spec: &solidcraft_doc::cam::CamOperation,
+    elsewhere: Option<&FaceArea>,
+    cleared: Option<&Cleared>,
+    part: Option<&cam_verify::Target>,
+    stock: Option<&StockModel>,
+    cmd: &'static str,
+) -> Result<(Operation, OpPlacement)> {
+    let op = spec.op.trim().to_ascii_lowercase();
+    let id = spec.id.trim().to_string();
+    // **What the level reading resolved**, and whether it is that level's *leftover*: `cleared` is
+    // the region an area-clearing row on another face really takes ([`cleared_elsewhere`]), and
+    // `from_leftover` is true only when it is the level minus the ground the rows ahead already
+    // opened — the one reading a loop-named row below is allowed to be trimmed to.
+    let cleared_region = cleared.map(|c| &c.region);
+    let from_leftover = cleared.is_some_and(|c| c.from_leftover);
+    if id.is_empty() {
+        return Err(bad(cmd, "an operation needs an id"));
+    }
+    // **The bench, in the frame this operation's plan is made in.** `body_for_setup` turns the blank
+    // *inside* the stock frame for a rotary index (`rotated_body_about`), so the moves this plan
+    // emits are stock-frame numbers; a keep-out is declared in that same frame — the sheet prints it
+    // from the blank's bottom-left corner — so its numbers are already the ones to compare against.
+    // Reading the bench at **every** index is the point: the blank turning does not move a clamp,
+    // and a pass at A90 was checked against no bench at all before this.
+    let keepouts = job.keepouts.clone();
+    // A drill of the machine's plate is the same operation with its positions taken from the bed
+    // instead of a face: everything that names a part feature is refused rather than ignored, so a
+    // selection cannot be silently combined with a region that means something else.
+    let on_bed = !spec.bed_holes.is_empty();
+    if on_bed && spec.op.trim().to_ascii_lowercase() != "drill" {
+        return Err(bad(cmd, format!("`bed_holes` names holes of the machine's plate, and only a `drill` plunges into them: `{op}` does not")));
+    }
+    if on_bed && spec.region.is_some() {
+        return Err(bad(cmd, "a drill of the machine's plate cuts where the plate says, not where a region on the part says: drop `region`"));
+    }
+    if on_bed && spec.hole_diameter.is_some() {
+        return Err(bad(
+            cmd,
+            "a drill of the machine's plate takes every hole in `bed_holes`; `hole_diameter` narrows a face's own holes, so drop it",
+        ));
+    }
+    // Which tool this operation runs with. A single-tool job has one and every operation names
+    // none; a multi-tool job names an ATC slot, and a slot the job does not hold is refused with
+    // the ones it does.
+    let Some(job_tool) = job.tool_for(spec.tool) else {
+        let have = job.tools.iter().map(|t| format!("T{}", t.number)).collect::<Vec<_>>().join(", ");
+        return Err(bad(
+            cmd,
+            format!(
+                "tool: this job has no tool in slot T{}: it holds {have}{}",
+                spec.tool.unwrap_or(0),
+                if job.tools.len() == 1 { " (a single-tool job runs every operation on that one)" } else { "" }
+            ),
+        ));
+    };
+    // A drill only plunges: its flutes do not clear a sideways cut, so every operation that
+    // moves it through material other than straight down refuses it by name.
+    if job_tool.tool.kind == cam_core::ToolType::Drill && op != "drill" {
+        return Err(bad(
+            cmd,
+            format!(
+                "tool: T{} is a drill, and `{op}` cuts sideways through the material: a drill only plunges, so it can run \
+                 `drill` and nothing else — give this operation a flat or ball cutter with `cam.job.create {{tools: [...]}}`",
+                job_tool.number
+            ),
+        ));
+    }
+    // Holding tabs are the plan's own business: cam-core places them at every level and rejects
+    // a count, width or height it cannot use, in its own words.
+    let tabs = spec.tabs.as_ref().map(|t| Tabs {
+        count: usize::try_from(t.count).unwrap_or(usize::MAX),
+        width: t.width,
+        height: t.height,
+        start_deg: t.start_deg,
+    });
+    if tabs.is_some() && op != "contour" {
+        return Err(bad(cmd, format!("tabs are holding bridges left across a profile, and `{op}` does not cut one: only `contour` takes `tabs`")));
+    }
+    if spec.peck.is_some() && op != "drill" {
+        return Err(bad(cmd, format!("peck is how deep one peck of a `drill` goes, and `{op}` is not a drill: only `drill` takes `peck`")));
+    }
+    // **The cell is a surface pass's tolerance, and nothing else reads it.** Refused by name rather
+    // than ignored: a number on a pocket that changed nothing in the program would be a control
+    // that lied about the accuracy the operator paid for.
+    if spec.cell.is_some() && !["waterline", "parallel", "pencil", "rough3d"].contains(&op.as_str()) {
+        return Err(bad(
+            cmd,
+            format!(
+                "`cell` is the size of one sample of the part's surface, which a `waterline`, `parallel`, `pencil` or `rough3d` pass is planned on, and `{op}` cuts in a plane where no cell is read: give it to one of those passes, or drop it"
+            ),
+        ));
+    }
+    if let Some(peck) = spec.peck
+        && (!peck.is_finite() || peck <= 0.0)
+    {
+        return Err(bad(cmd, "peck is the depth of one peck in mm, so it must be positive"));
+    }
+    if op == "face" && elsewhere.is_some() && !job.is_rotary() {
+        return Err(bad(
+            cmd,
+            "the `face` operation skims the top of the stock across its whole footprint, not one face's area, so it cannot be planned on another face: use pocket, adaptive or contour",
+        ));
+    }
+    let (face_index, face_z, face_depth, needs_depth) = match elsewhere {
+        Some(a) => (a.index, a.z, a.depth_available(), a.needs_depth()),
+        None => (job.face, job.face_z, job.depth_available(), job.needs_depth()),
+    };
+    // A drill of the machine's plate: every position and floor comes from the bed and the
+    // selection, resolved once here so the planner, view and sheet read the same numbers.
+    let bed = if on_bed { Some(bed_hole_drills(job, spec, cmd)?) } else { None };
+    // **A cone's depth is not commanded, it is derived.** An `engrave` cuts the groove a caller's
+    // width asks for, and a `vcarve` cuts as deep as the region it widens into is wide — so
+    // neither takes a `depth` as its floor, and both are held to the machine where the depth is
+    // known (`check_depth` below, and the plan's own `min_z` after it is made).
+    let derived = matches!(op.as_str(), "engrave" | "vcarve" | "deburr");
+    let mut floor = if op == "face" {
+        0.0
+    } else if let Some(bed) = &bed {
+        // A plate-hole drill's floors are its holes': resolved against the machine's own bed now,
+        // so every check below — the stock's bottom, the Z travel, the plan — sees the deepest.
+        bed.iter().map(|h| h.depth).fold(0.0, f64::max)
+    } else if derived {
+        // Provisional, and replaced by the depth the planner derives once the region it cuts is
+        // in hand (see `derived_depth` below). A caller may still give one: an `engrave` with a
+        // `depth` and no `width` is a groove whose width follows from the depth, and a `vcarve`
+        // with a `flat_depth` is a carve capped by it.
+        spec.depth.unwrap_or(0.0)
+    } else {
+        // **A rest pass's depth is derived**, like a cone's: it is the floor the row it finishes cut
+        // to, read from that row's own moves. Asking for it would be asking the operator to repeat a
+        // number the program already holds.
+        let depth = match spec.depth {
+            Some(d) => d,
+            None if op == "rest" => 0.0,
+            None if needs_depth => {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "face {face_index} of `{}` is at the top of the stock, so there is no face below it to cut down to: give `depth`, the floor of the cut in mm below \\
+                         the top of the stock",
+                        job.body
+                    ),
+                ));
+            }
+            None => face_depth,
+        };
+        // A rest pass with no stated depth has none yet: the derivation below supplies it, and the
+        // machine is held to that number there.
+        let pending_rest = op == "rest" && spec.depth.is_none();
+        if !pending_rest && (!depth.is_finite() || depth < MIN_CUT_MM) {
+            // A subnormal prints 324 zeroes; name it the way the caller typed it.
+            let shown = if depth != 0.0 && depth.abs() < 1e-6 { format!("{depth:e}") } else { format!("{depth}") };
+            return Err(bad(
+                cmd,
+                format!(
+                    "depth {shown} is not a cut: `depth` is the floor of the cut in mm below the top of the stock, so it \
+                     is positive and at least {MIN_CUT_MM} mm — a float this close to zero still passes a `> 0` test, \
+                     and a pocket planned to it is thousands of moves at z -0.000000 that take nothing off"
+                ),
+            ));
+        }
+        // What the machine allows, in its own words: a floor below the stock's bottom names
+        // `stock.size[2]`, and past the Z travel names `envelope.z_check`.
+        if !pending_rest {
+            job.machine.check_depth(depth, job.stock.size[2]).map_err(|v| bad(cmd, v.to_string()))?;
+        }
+        depth
+    };
+    let settings = op_settings(job_tool, spec, cmd)?;
+    // The operation's own cut numbers, held to the cutter and the blank where they are typed: a
+    // stepover wider than the cutter or a stepdown thicker than the stock is refused here, not
+    // planned into a cut the caller did not ask for (see `check_stepover`/`check_stepdown`).
+    if let Some(v) = spec.cut.stepover {
+        check_stepover(cmd, "", v, job_tool.tool.diameter)?;
+    }
+    if let Some(v) = spec.cut.stepdown {
+        check_stepdown(cmd, "", v, job.stock.size[2])?;
+    }
+    // The operation's numbers are held to the machine one by one: a per-operation feed is still
+    // a feed the machine has to survive.
+    job.machine.check_feed(settings.feed).map_err(|v| bad(cmd, v.to_string()))?;
+    job.machine.check_plunge(settings.plunge).map_err(|v| bad(cmd, v.to_string()))?;
+    if let Some(rpm) = settings.rpm {
+        job.machine.check_rpm(rpm).map_err(|v| bad(cmd, v.to_string()))?;
+    }
+    let stock_to_leave = spec.cut.stock_to_leave.unwrap_or(0.0);
+    if !stock_to_leave.is_finite() || stock_to_leave < 0.0 {
+        return Err(bad(cmd, "stock_to_leave is material left standing on the wall in mm, so it cannot be negative"));
+    }
+    // **What every pass of this operation is asked to do, against the cutter's real rotation.**
+    // `climb` on an `M3` machine and `climb` on an `M4` one are opposite windings, so the mode and
+    // the rotation travel together and the planners reverse a loop when the pair says to. A word
+    // nobody defined is refused rather than defaulted: guessing here changes which side of every
+    // wall the teeth enter from.
+    let direction_mode = match spec.direction.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+        None => cam_core::direction::CutMode::Climb,
+        Some(word) => cam_core::direction::CutMode::from_word(word).ok_or_else(|| {
+            bad(
+                cmd,
+                format!(
+                    "`direction` is what a pass does against the cutter's rotation, so it is `climb` (the default) or \
+                     `conventional` — not `{word}`"
+                ),
+            )
+        })?,
+    };
+    let policy = cam_core::direction::DirectionPolicy::new(job.rotation, direction_mode);
+    if stock_to_leave > 0.0 && op == "face" {
+        return Err(bad(cmd, "a `face` operation cuts no wall, so `stock_to_leave` has nothing to stand on: it is for pocket, adaptive and contour"));
+    }
+    // A region says where on the face to cut; a `face` operation skims the whole blank footprint
+    // and has no wall to shape, so a region on one would be a request it cannot honour.
+    if op == "face" && spec.region.is_some() {
+        return Err(bad(
+            cmd,
+            "a `face` operation skims the top of the stock across its whole footprint, so it takes no `region`: narrow a \
+             pocket, adaptive or contour instead, or leave the region out to face the blank",
+        ));
+    }
+    // The hole filter is how a drill or a bore picks the holes it takes off a face that carries two
+    // sizes; nothing else cuts holes.
+    if let Some(dia) = spec.hole_diameter {
+        if !matches!(op.as_str(), "drill" | "bore") {
+            return Err(bad(
+                cmd,
+                format!("`hole_diameter` picks which of a face's holes a `drill` or a `bore` cuts, and `{op}` cuts no holes: only those two take it"),
+            ));
+        }
+        if !dia.is_finite() || dia <= 0.0 {
+            return Err(bad(cmd, "`hole_diameter` is a hole's diameter in millimetres, so it must be positive"));
+        }
+    }
+    // **Holes the face draws no loop of** — the countersink's neck under its wall is the case
+    // (`CamOperation::holes`). Three things are checked where the row enters, so a typo never
+    // becomes a program: a stated hole is a number pair and a positive diameter, only a `drill`
+    // or a `bore` cuts one, and a stated list is the whole answer to *which* holes the row cuts —
+    // the two other answers (`region`, `bed_holes`) ask a different question and are refused
+    // beside it rather than silently merged into it.
+    if !spec.holes.is_empty() {
+        if !matches!(op.as_str(), "drill" | "bore") {
+            return Err(bad(
+                cmd,
+                format!("`holes` names the holes a row cuts where the face draws no loop of them, and only a `drill` or a `bore` cuts a hole: `{op}` does not"),
+            ));
+        }
+        for (n, h) in spec.holes.iter().enumerate() {
+            if !h.at[0].is_finite() || !h.at[1].is_finite() {
+                return Err(bad(cmd, format!("`holes` entry {} is a centre in millimetres, so it must be a finite [x, y] pair — got {:?}", n + 1, h.at)));
+            }
+            if !h.diameter.is_finite() || h.diameter <= 0.0 {
+                return Err(bad(cmd, format!(
+                    "`holes` entry {} is at ({:.2}, {:.2}) and its `diameter` is a hole's size in millimetres, so it must be positive — got {}",
+                    n + 1, h.at[0], h.at[1], h.diameter
+                )));
+            }
+        }
+        if let Some(r) = &spec.region
+            && r.given() > 0
+        {
+            return Err(bad(
+                cmd,
+                "`holes` states the holes this row cuts and `region` narrows the face's own: one row cuts the holes it names, so give it `holes`, or give it `region` to take the face's holes there, not both",
+            ));
+        }
+        if !spec.bed_holes.is_empty() {
+            return Err(bad(
+                cmd,
+                "`holes` states holes of the part and `bed_holes` holes of the machine's plate: one row plunges into one or the other — give it one list",
+            ));
+        }
+        if spec.hole_diameter.is_some() {
+            return Err(bad(
+                cmd,
+                "`hole_diameter` picks the face's holes of one size and `holes` states the holes outright: the stated holes already carry their diameters, so drop `hole_diameter`",
+            ));
+        }
+    }
+    // **A trace follows a line, and every other operation cuts an area.** The two are told apart
+    // here, by name, so a `path` on a pocket is a refusal rather than a silently ignored field —
+    // and a trace with no path is a refusal rather than a cut with nothing to follow.
+    if op == "trace" {
+        if spec.path.is_empty() {
+            return Err(bad(
+                cmd,
+                "a `trace` cuts the line it is given, and `path` is empty: give the pieces to follow — \
+                 [{\"kind\": \"line\", \"from\": [x0, y0], \"to\": [x1, y1]}, {\"kind\": \"arc\", \"centre\": [x, y], \
+                 \"radius\": r, \"start_deg\": a0, \"sweep_deg\": sweep}] — in the order they are cut",
+            ));
+        }
+        if spec.region.is_some() {
+            return Err(bad(cmd, "a `trace` follows the line in `path`, not an area on a face: drop `region`"));
+        }
+    } else if !spec.path.is_empty() {
+        return Err(bad(cmd, format!("`path` is the line a `trace` follows, and `{op}` cuts an area: only `trace` takes it")));
+    }
+    // How the cutter gets down, and how it gets on and off the line: checked where they enter the
+    // job, so a typo is a refusal by name rather than a quiet default. An operation that states
+    // nothing takes the **job's own word** (`cam.job.create`/`cam.job.set {entry}`) and falls back
+    // to `auto`, which is the planner's policy — never a silent plunge.
+    let spoken = if spec.entry.trim().is_empty() { job.setup.entry.as_str() } else { spec.entry.as_str() };
+    let entry = entry_word(cmd, Some(spoken))?;
+    let lead_in = lead_of(cmd, "lead_in", spec.lead_in.as_ref())?;
+    let lead_out = lead_of(cmd, "lead_out", spec.lead_out.as_ref())?;
+    let leads_supported = matches!(op.as_str(), "trace" | "contour");
+    if !leads_supported && (lead_in.is_some() || lead_out.is_some()) {
+        return Err(bad(
+            cmd,
+            format!(
+                "`lead_in` and `lead_out` are how the cutter gets on and off a **line** it follows, and `{op}` \
+                 cuts an area: give them to a `trace` or a `contour`"
+            ),
+        ));
+    }
+    if op == "face" && !matches!(entry, cam_core::entry::EntryMode::Auto | cam_core::entry::EntryMode::Ramp) {
+        return Err(bad(cmd, format!("a `face` pass enters on its own ramp and takes no `{}` entry: give `auto` or `ramp`", entry.as_str())));
+    }
+    let ramp_angle = spec.ramp_angle.unwrap_or(cam_core::entry::DEFAULT_RAMP_ANGLE_DEG);
+    if !ramp_angle.is_finite() || ramp_angle <= 0.0 || ramp_angle >= 90.0 {
+        return Err(bad(cmd, format!("ramp_angle is the angle a ramp descends at, in degrees between 0 and 90 — got {ramp_angle}")));
+    }
+    if !spec.overlap.is_finite() || spec.overlap < 0.0 {
+        return Err(bad(cmd, "overlap is how far past the seam a closed path keeps cutting, in mm, so it is zero or positive"));
+    }
+    if spec.overlap > 0.0 && op != "trace" {
+        return Err(bad(
+            cmd,
+            format!("`overlap` blends the seam of a closed `trace`, and `{op}` takes its own: a contour's is the profile's own entry blend"),
+        ));
+    }
+    // The holes the operation cuts, when it cuts any: kept on the placement so the setup sheet can
+    // print what was drilled or bored, not only that something was.
+    let mut holes: Vec<Hole> = Vec::new();
+    // --- where on the face this operation cuts -------------------------------
+    // No `region` is the whole face, and stays the job's own region handed straight to the
+    // planner: that is the path every job took before a region existed, and it must not change.
+    //
+    // On **another** face, the placement records the region the row clears — `cleared` where the
+    // caller worked one out (a level's, with its hole mouths filled: the pocket really sweeps
+    // them), and the face's own subtracted region otherwise. The placement's `area` is what
+    // `take_material` credits a row with, so it has to be the region the row cut, not a smaller
+    // one that would leave credited-but-standing stock or standing-but-unexplained pillars.
+    let (face_loops, face_region, face_outer, face_placed) = match elsewhere {
+        Some(a) => (&a.loops, &a.region, &a.outer, PlacedRegion::of_face(cleared_region.unwrap_or(&a.region))),
+        None => (&job.loops, &job.region, &job.outer, PlacedRegion::of_face(&job.region)),
+    };
+    let picked = match &spec.region {
+        Some(want) if want.given() > 1 => {
+            return Err(bad(
+                cmd,
+                "`region` is one answer to what this operation cuts: the face's loops (`{\"loops\": [2]}`), a boundary you \
+                 draw (`{\"polygon\": [[x, y], …]}`), a sketch (`{\"sketch\": <id>}`) or the part's own release ring \
+                 (`{\"kind\": \"silhouette\"}`). It names more than one",
+            ));
+        }
+        // **The part's own release ring, traced here and cut outside it.**
+        //
+        // Every other region names a piece of the machined face's material; this one names the
+        // *part*, which on a stepped part no face loop describes: the E13g lid's turned face is a
+        // 52 mm pad inside a 141 mm body, and this part's machined face is a Ø5 boss, so loop 1 is
+        // that boss's edge and a contour round it cuts through the part (`cam_plan::release_loop`
+        // decides the same thing for the planner's own release row, and this is the operator's
+        // way to ask for the same ring by name instead of copying several hundred points out of
+        // a program). The ring is traced from the same height field `cam.verify` judges a program
+        // against, at that target's own cell, so the cut and the check read one part.
+        Some(want) if want.silhouette => {
+            if op != "contour" {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "`region: {{\"kind\": \"silhouette\"}}` is the part's own release ring, and `{op}` clears an area \
+                         rather than following a profile: only a `contour` cuts round it"
+                    ),
+                ));
+            }
+            let Some(part) = part else {
+                return Err(bad(
+                    cmd,
+                    "`region: {\"kind\": \"silhouette\"}` is the part's own release ring, traced off the part's height \
+                     field, and this build could not read one for this job: no surface that faces up, or a triangulation \
+                     too fine to rasterise at the check's cell — `cam.verify` reports the same part as UNKNOWN",
+                ));
+            };
+            let Some(ring) = crate::cmd::cam_plan::part_outline_ring(job, part) else {
+                return Err(bad(
+                    cmd,
+                    "`region: {\"kind\": \"silhouette\"}` is the part's own release ring, and no cell of the part's \
+                     silhouette could be traced into a ring: the blank holds no part material on the face this job \
+                     machines",
+                ));
+            };
+            let points = crate::cmd::cam_snap::snap(&ring, part.cell_mm.max(1e-3)).ring;
+            Some(face_loops.ring(&points).map_err(|e| bad(cmd, e.to_string()))?)
+        }
+        Some(want) => Some(match want.sketch {
+            Some(id) => sketch_selection(job, id, cmd)?,
+            // **A release contour's ring is not part of the face.** `side: outside` rides the
+            // cutter beside its boundary, so the boundary it is given may be the part's own
+            // silhouette — material the machined face does not contain (see
+            // [`cam_core::select::Loops::ring`], and `t_c0d77203`: the E13g lid's side B, whose
+            // 52 mm pad face sits inside a 141 mm part). Every other operation still names a piece
+            // of the face it cuts, and keeps the on-face test.
+            None if op == "contour" && names_a_release_ring(spec) => {
+                let points: Vec<P2> = want.polygon.iter().map(|p| P2::new(p[0], p[1])).collect();
+                face_loops.ring(&points).map_err(|e| bad(cmd, e.to_string()))?
+            }
+            None => select_region(face_loops, want, cmd)?,
+        }),
+        None => None,
+    };
+    // **A rest pass's region is not given — it is derived from what the cutter before it left.**
+    //
+    // This is the only operation in the workspace whose *extent* comes from the stock rather than
+    // from the part, so it is resolved here, where every other operation's region is resolved, and
+    // the rest of the function — the keep-outs, the reaches, the depth checks — sees an ordinary
+    // area to clear. `cam_rest` holds the arithmetic: the reference cutter's reach opened out of its
+    // own region, the leftover that remains, and the threshold that drops feathers.
+    let mut rest: Option<crate::cmd::cam_rest::Rest> = if op == "rest" {
+        if spec.region.is_some() {
+            return Err(bad(
+                cmd,
+                "a `rest` pass derives its region from the stock the rows ahead leave — that is the operation — so it takes no `region`: name the \
+                 cutter it finishes (`reference_tool`) and the threshold (`ignore_below`), or cut a region you know with a `pocket`",
+            ));
+        }
+        let source_kind = crate::cmd::cam_rest::RestSource::of_word(&spec.rest_source).ok_or_else(|| {
+            bad(
+                cmd,
+                format!(
+                    "`rest_source` is where a rest pass reads its leftover from: `previous` (the operation before it, the default) or `stock` (the \
+                     whole in-process stock over the face) — not `{}`",
+                    spec.rest_source
+                ),
+            )
+        })?;
+        let threshold = spec.ignore_below.unwrap_or(0.0);
+        if !threshold.is_finite() || threshold < 0.0 {
+            return Err(bad(
+                cmd,
+                "`ignore_below` is the thinnest leftover a rest pass will chase, in mm, so it is zero or positive: a negative threshold would \
+                 ignore material that is not there",
+            ));
+        }
+        let rest = crate::cmd::cam_rest::derive(job, spec, source_kind, spec.reference_tool, threshold, spec.depth)
+            .map_err(|m| bad(cmd, format!("`{id}`: {m}")))?;
+        // **A rest pass with nothing left to cut is a refusal, not an empty program.** The operator
+        // asked for the material the last tool left; there is none, and the row has to say which
+        // reading of the stock it looked at and why the threshold left nothing.
+        if rest.empty() {
+            return Err(bad(cmd, format!("`{id}`: {}", rest.nothing_left())));
+        }
+        Some(rest)
+    } else {
+        // `ignore_below` is the pencil's threshold too — a corner worth less than it is left
+        // alone — so it is a number the two passes share and no other operation reads.
+        if spec.reference_tool.is_some() || !spec.rest_source.trim().is_empty() || (spec.ignore_below.is_some() && op != "pencil") {
+            return Err(bad(
+                cmd,
+                format!(
+                    "`reference_tool`, `rest_source` and `ignore_below` are how a `rest` pass reads what the previous cutter left (and how a `pencil` pass states its corner threshold), and `{op}` is \
+                     neither: give them to one of those passes"
+                ),
+            ));
+        }
+        None
+    };
+    let picked = match &rest {
+        Some(r) => Some(cam_core::select::Selection {
+            // The **grown** region: the leftover plus the room this pass's own cutter needs to stand
+            // beside it. `r.region` is the leftover itself, which is what the row reports.
+            area: r.cut_region.clone(),
+            outer: r.cut_region.clone(),
+            loops: Vec::new(),
+            holes: Vec::new(),
+            chosen: Vec::new(),
+        }),
+        None => picked,
+    };
+    let placed = if let Some(r) = &rest {
+        PlacedRegion {
+            kind: "rest",
+            loops: Vec::new(),
+            area: r.cut_region.area().abs(),
+            bounds: r.cut_region.bounds().map_or([0.0; 4], |b| [b.min.x, b.min.y, b.max.x, b.max.y]),
+        }
+    } else if op == "trace" {
+        // A trace's "region" is the path itself: its box is what the viewport frames and what a
+        // later operation's stock model reads as the neighbourhood it cut, and its area is zero
+        // because a line clears no area — the groove is the cutter's own width along it.
+        let b = trace_bounds(&spec.path);
+        PlacedRegion { kind: "path", loops: Vec::new(), area: 0.0, bounds: b }
+    } else {
+        match (&bed, &picked) {
+            // A plate-hole drill cuts where the bed says: the region it "clears" is the box round its
+            // holes, and it is named for what it is so the sheet and the viewport do not call it a face.
+            (Some(bed), _) => {
+                let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                let radius = job_tool.tool.diameter / 2.0;
+                for hole in bed {
+                    x0 = x0.min(hole.at[0] - radius);
+                    y0 = y0.min(hole.at[1] - radius);
+                    x1 = x1.max(hole.at[0] + radius);
+                    y1 = y1.max(hole.at[1] + radius);
+                }
+                PlacedRegion {
+                    kind: "bed_holes",
+                    loops: Vec::new(),
+                    area: bed.len() as f64 * std::f64::consts::PI * radius * radius,
+                    bounds: [x0, y0, x1, y1],
+                }
+            }
+            (None, Some(s)) => PlacedRegion {
+                kind: match spec.region.as_ref() {
+                    Some(r) if r.silhouette => "silhouette",
+                    Some(r) if r.sketch.is_some() => "sketch",
+                    Some(r) if !r.polygon.is_empty() => "polygon",
+                    _ => "loops",
+                },
+                loops: s.chosen.iter().map(|i| *i as u64 + 1).collect(),
+                area: s.area.area().abs(),
+                bounds: s.area.bounds().map_or([0.0; 4], |b| [b.min.x, b.min.y, b.max.x, b.max.y]),
+            },
+            (None, None) => face_placed,
+        }
+    };
+    // **The depth a cone really cuts, checked before it is planned.** An engraving's follows from
+    // the groove width it was asked for (or its width follows from the depth it states), and a
+    // V-carve's from the widest part of the region it fills — `(R − tip_radius) / tan(α/2)` with
+    // `R` the largest circle that fits there. Holding that number to the blank and to the
+    // machine's Z travel here is what makes "too deep for this bit" a refusal rather than a
+    // program that cuts into the table.
+    if derived {
+        let cut_region = picked.as_ref().map_or(face_region, |s| &s.area);
+        if let Some(d) = derived_depth(job_tool, spec, cut_region) {
+            job.machine.check_depth(d, job.stock.size[2]).map_err(|v| bad(cmd, format!("`{id}`: {v}")))?;
+            floor = floor.max(d);
+        }
+    }
+    // What the cone ops have to say about the cut they planned: the groove a caller asked for,
+    // the depths a carve varies between, and anything the geometry could not reach.
+    let mut notes: Vec<String> = Vec::new();
+    // **What this row's feed is against the cutter's published chip load**, said where the operator
+    // reads it — the operation's own note, which the job view and the setup sheet print — rather
+    // than left for `cam.verify` to explain at post time. The number itself was already held in
+    // `op_settings`; the sentence and the hold come from the same function so the two cannot
+    // disagree.
+    if let Some((_, why)) = cutter_feed_hold(job_tool, spec, settings.rpm.or(Some(job_tool.tool.rpm))) {
+        notes.push(why);
+    }
+    let mut rest_note_at: Option<usize> = None;
+    // **A rest pass cuts the floor the row it finishes cut to**, and says what it found there: the
+    // area that stood, the area the reference could reach, the area this pass cuts, and what the
+    // threshold deliberately left behind. The sentence is the placement's note, so it reaches the
+    // operation's row in `cam.job`, the setup sheet and the plan — one reading, three places.
+    if let Some(r) = &rest {
+        job.machine.check_depth(r.floor, job.stock.size[2]).map_err(|v| bad(cmd, format!("`{id}`: {v}")))?;
+        floor = r.floor;
+        // The sentence is written before the program exists, so it is replaced once the program
+        // has been measured: it quotes how far the descents travel, and only the built motion can
+        // say that. Its slot is remembered here so the refreshed sentence keeps its place at the
+        // head of the note rather than arriving after the engagement lines.
+        rest_note_at = Some(notes.len());
+        notes.push(r.words.clone());
+    }
+    // **The gorge its cutter stands in**, but only for a row that has already shown the planner it
+    // cuts a void: `CamRegion::column` is written only where `cam_plan` has proved the mouth holds no
+    // part material at any height. Widening this to every wide region was tried and reverted inside
+    // one afternoon: it also excused the E13g mouth's *loop* pocket, whose traced boundary bleeds
+    // about 1.5 mm into the part's own wall, and the deeper row then ground that wall — 200 gouge
+    // findings (t_b4be9a31). A wall cut is refused on its flutes, as before.
+    let gorge = if spec.region.as_ref().is_some_and(|r| r.column) {
+        picked.as_ref().and_then(|s| s.area.max_inscribed_point()).map_or(0.0, |(_, radius)| radius)
+    } else {
+        0.0
+    };
+    if let Some(why) = flute_depth_refusal(&id, op.as_str(), job_tool, floor, gorge) {
+        return Err(bad(cmd, why));
+    }
+    // The rims a `deburr` breaks, when this operation is one: the placement keeps them beside the
+    // plan so `cam.verify` can measure the bevel this pass was asked for instead of guessing at it
+    // from the program, and the viewport can draw the edges the operation is about.
+    let mut deburr_edges: Vec<crate::cmd::cam_edges::CutEdge> = Vec::new();
+    let mut contour_tab_keepouts: Vec<cam_core::ops::deburr::TabKeepout> = Vec::new();
+    // **Diagnostic hook**: `SC_CAM_POCKET_DEBUG=1` dumps, for every pocket it plans, the region it
+    // was given, how much of that region the part's own surface stands above the floor on, and
+    // where its cutting moves go below the part. Temporary instrumentation for
+    // `t_801a1904` — remove before the fix ships if it earns no permanent home.
+    let dbg_pocket = std::env::var_os("SC_CAM_POCKET_DEBUG").is_some();
+    let mut dbg_region: Option<Region> = None;
+    // **The region the row's path is planned over**, captured where the keep-outs are clipped out
+    // of it: the coverage audit measures the row against this, not against the credited area (see
+    // `OpPlacement::planned`).
+    #[allow(unused_assignments)]
+    let mut planned_region: Option<Region> = None;
+    // **The region a level clear really cuts**, when the ground standing above its floor was cut
+    // out of it: the placement and the carried stock read this, so the area a row is credited with
+    // is the area its program clears — not the face's whole loop, which would tell the next setup
+    // that the step beside it had been taken off.
+    let mut level_kept: Option<Region> = None;
+    // The area the row is **credited** with, when it is planned on a wider room than the level
+    // itself (see `level_apron`): the level, not the air beside it, because the carried stock must
+    // not think the ground beside the band was taken down.
+    let mut level_credit: Option<Region> = None;
+    let planned = {
+        let (region, outer) = match &picked {
+            Some(s) => (&s.area, &s.outer),
+            None => (face_region, face_outer),
+        };
+        // **The region this operation is really planned from.** A pocket or an adaptive row on a
+        // level plans on the level's own cleared region — the face with its hole mouths filled in
+        // and its islands still out (see `cleared`) — so that is the region the keep-outs have to
+        // come out of. Clipping the face's region and then handing the planner the level's left the
+        // clamp's footprint standing in `region` under a different name: `pocket-boss` built its
+        // rings from the unclipped level and drove the cutter 0.29 mm into the rear clamp's margin
+        // band at its own corner, and `cam_keepout::route` below refused the whole operation for a
+        // keep-out the plan should have gone round.
+        // **A row that names a region of its own cuts that region, not the level it sits on.**
+        //
+        // `cleared` is the level's whole area — the face with its hole mouths filled in and its
+        // islands still out — and that is what a level clear's row means by "this face". It is not
+        // what a row that selected a loop meant: the plan's pocket for a Ø42.2 opening names loop 2
+        // (the opening's own mouth), and handing the planner the whole face instead put its rings
+        // 1.730 mm outside that loop. The refusal below judges a planned path against the row's own
+        // selection, so the panel offered a row `cam.plan.accept` would not take ("leaves the region
+        // it was given", t_c881eb69) — and a row the panel offers must be a row acceptance builds.
+        // So the two readings are made the same one here: a row with a region plans its region, and
+        // only a row with none (a level clear) plans the cleared level.
+        // **A loop ordinal is not a drawn region.** `region: {loops: [2]}` names one of the face's
+        // own boundary loops — the mouth of the bowl a rim surrounds — and the row cuts everything
+        // that loop encloses down to one floor, part material standing in it included. It is exactly
+        // the shape a level clear has, so it gets the level clear's reading (below). A polygon or a
+        // sketch is an area the caller drew and is left alone.
+        let names_own = spec.region.as_ref().is_some_and(|r| !r.polygon.is_empty() || r.sketch.is_some());
+        // A row whose region is a **loop of the face itself** (`region: {loops: […]}`) names the
+        // mouth of a bowl or a blind pocket. Its own boundary is the part's wall standing above the
+        // floor, not a step *inside* the ground the loop encloses, so the level-clear reading below
+        // may not retreat from it: see the clip-site note.
+        let loop_named = spec.region.as_ref().is_some_and(|r| !r.loops.is_empty());
+        let level = matches!(op.as_str(), "pocket" | "adaptive") && !names_own;
+        // **Only a row that names no ground of its own is given the level's.** A row that names
+        // one — a loop of the face, a polygon, a sketch — is planned on that ground and nothing
+        // wider: the check below judges its path against the region it named, so a planner that
+        // was handed the face instead offered a row acceptance refuses. That is what stopped
+        // side B's plan of the operator's job (t_9fb43ca8): `b-plan-51-pocket` names the Ø42.2
+        // opening's own loop (1402.632 mm²), the level reading handed it the whole machined face
+        // with that opening's mouth filled (1395.616 mm²), its rings wandered over 4 000 mm² of
+        // ground the row never declared, and `cam.plan.accept` threw the plan back — "cutter at
+        // (0.831, -18.432) mm, 1.582 mm from the region's boundary". The ground a row names is the
+        // ground it cuts, and a level clear (no region at all) is the row that means the face.
+        let named = picked.is_some();
+        // **The leftover the rows ahead left reaches a loop-named level row too.**
+        //
+        // A level clear that `cam.plan` proposes names the level's own boundary loop
+        // (`region: {loops: [n]}`), so `named` is true and the clip above — `cleared`, the level
+        // minus the ground the operations ahead of this one already opened — was thrown away for
+        // it: the row claimed the clipped area (its placement is `cleared`) and then laid its path
+        // over the whole loop, walking ground the recess before it had already taken.
+        //
+        // The clip now reaches the row's own selection: the named loop is planned over the part of
+        // itself that is still standing. `cleared` is a region, not a mask, so the intersection is
+        // taken with the identity that holds for regions — `A ∩ B = A − (A − B)` — rather than a
+        // new boolean predicate, which would be a second way of describing the same ground.
+        //
+        // **Only when `cleared` really is the leftover** (`from_leftover`): a row the document
+        // already holds is measured against the level's own footprint so that reopening a design
+        // plans the program it was saved with, and trimming such a row to an approximated
+        // intersection is exactly the "region that moves on reopen" this guard exists to prevent.
+        // A polygon or a sketch a caller drew is untouched (`level` is false for it), and a
+        // remainder with nothing in it keeps the whole loop: the caller's own retry
+        // ([`plan_proposed_on_face`]) plans the row again on the unclipped level when a clipped
+        // plan is refused, so a clip can never take a feature away.
+        let kept_in_leftover: Option<Region> = if level && loop_named && from_leftover {
+            cleared_region.and_then(|c| {
+                let gone = region.difference(c).ok()?;
+                // Nothing of the row's own ground has been taken: leave the loop exactly as it is,
+                // so a row that was never overlapped keeps the geometry it always had and no
+                // boolean pass gets to shave it.
+                if gone.area().abs() <= 1e-6 {
+                    return None;
+                }
+                let kept = region.difference(&gone).ok()?;
+                let (kept_area, whole) = (kept.area().abs(), region.area().abs());
+                (kept_area > 1e-6 && kept_area < whole - 1e-9).then_some(kept)
+            })
+        } else {
+            None
+        };
+        let region = if level && !named {
+            cleared_region.unwrap_or(region)
+        } else {
+            kept_in_leftover.as_ref().unwrap_or(region)
+        };
+        // **A level clear leaves the ground that stands above its floor standing.**
+        //
+        // A pocket that clears a level of the part cuts one depth over one loop, and on a relief the
+        // loop does not stop at that level: it passes over a step — a shelf beside a terrace, the
+        // top of a boss it wraps — whose own surface stands above the floor the row was given. Cut
+        // the whole loop at that floor and the cutter goes through the ground the part keeps, which
+        // `cam.verify` reports as a gouge as deep as the step on every move of the pass, and the
+        // program is refused at post time. The ground is cut out of the region here, before anything
+        // is planned from it, from the same surface map the check reads (`standing_above`), and the
+        // row says what it left. A blind pocket below its face, or a region a caller drew, is
+        // untouched: this reading is only about a row cutting to a level's own floor.
+        // Diagnostic switch while this card measures the defect (`SC_CAM_LEVEL_KEEP=off` plans the
+        // row exactly as it was); removed with the rest of the instrumentation.
+        let keep_off = std::env::var("SC_CAM_LEVEL_KEEP").is_ok_and(|v| v == "off");
+        // **Which rows this reading is about.** A row that names no region of its own cuts a
+        // *level's* own ground: a level of another face (`elsewhere`), or the machined face itself
+        // cleared down to a floor below it — the whole bowl a rim surrounds, which `cam.plan`
+        // proposes as one rough row plus its finish. The ground standing above that floor is not
+        // its to cut either way. The old guard asked instead whether the row's floor equalled the
+        // face's own height (`(floor + face_z)`, with `face_z` the *face's* z on a face row), so it
+        // held for a level of another face and failed for the face's own bowl clear: on the cover
+        // lid's rotated side B that row was laid to 6.90 mm straight through a shelf standing at
+        // 0.80 mm, 200 gouge findings and 2.99 M gouge cells (t_537aa27c). A pocket the operator
+        // drew names its region and is still untouched by this reading.
+        if op == "pocket"
+            && !names_own
+            && !keep_off
+            && let Some(p) = part
+        {
+            // **A flat level is read by the same rule as a stepped one.** `standing_above`
+            // answers `None` when nothing inside the loop stands above the floor — the level is
+            // flat, so its own loop is kept whole — and that used to be the end of the reading:
+            // the row was planned on the loop as it was, and a loop narrower than the cutter was
+            // handed to the pocket planner, which refuses (`a 3.175 mm cutter does not fit in this
+            // pocket`) or writes no path at all. The E13g lid's ribbons at −9.15 and −11.35 mm are
+            // bands one to one-and-a-half millimetres wide with lower ground on both sides; they
+            // are flat, every mill in the rack is wider than the band, and `cam.verify` charged
+            // every one of them as material the program never planned to remove. Nothing standing
+            // above the floor does not mean nothing to read: it means keep the loop whole, and, if
+            // the loop cannot hold the disc, take the ground beside it — exactly as a stepped level
+            // does. A level that *can* hold the cutter keeps its own loop byte for byte.
+            // **A pocket's own wall is part of its boundary, not a step inside it.** `standing_above`
+            // measures every cell of the region whose part surface rises above the floor, and the
+            // wall the region is drawn along — whether named as a loop (`region: {loops: […]}`) or
+            // as a flat pocket floor (`face: N`) — rises by definition. Subtracting that rim mask
+            // withdrew loop-named rows from their wall by one reading cell, and on a face-based
+            // circular pocket (such as the board bracket's R=4.7 mm moat) the heightfield's
+            // tessellated 32-gon wall chords protrude into the outermost cell of the exact circle,
+            // chewing 32 pixel bites out of the wall that offset into 0.10 mm radial scallops. The
+            // cells the part keeps above the floor *inside* the region are the step this reading
+            // exists for; the outermost cell of the region is the wall. Clip the standing ground to
+            // the region's own interior (the region less a one-cell band) whenever the region has an
+            // interior, and where nothing of it remains inside — a plain mouth, a flat pocket floor
+            // — leave the boundary exactly as it was planned.
+            let stepped = match standing_above(job.stock.size, region, p, -floor) {
+                Some(stand) => {
+                    let cell = p.cell_mm.max(1e-3);
+                    let core = region.inflate(-cell);
+                    if core.is_empty() {
+                        if loop_named { None } else { Some(stand) }
+                    } else {
+                        let band = region.difference(&core).ok();
+                        let bare = band.and_then(|band| stand.bare.difference(&band).ok());
+                        match bare {
+                            Some(bare) if !bare.is_empty() && bare.area().abs() > 1e-4 => {
+                                Some(StandingAbove { bare, ..stand })
+                            }
+                            // Nothing stands *inside* the region above its floor: the wall was the
+                            // whole of the reading, so the row is planned on its exact boundary.
+                            _ => None,
+                        }
+                    }
+                }
+                None => None,
+            };
+            let kept = match &stepped {
+                Some(stand) => region.difference(&stand.bare).map_err(|e| {
+                    bad(
+                        cmd,
+                        format!("`{id}`: the ground standing above this level's floor could not be cut out of its loop: {e}"),
+                    )
+                })?,
+                None => region.clone(),
+            };
+            let has_step = stepped.is_some();
+            let stand = stepped.unwrap_or_else(StandingAbove::empty);
+            // TEMPORARY (t_6c9d71a7): which reading a level row got, and how much each mask holds.
+            if let Some(p) = part
+                && std::env::var_os("SC_CAM_PROBE").is_some()
+                && op == "pocket"
+            {
+                eprintln!(
+                    "LEVEL `{id}` face {face_index} floor {:.4}: given {:.2} mm2, stands {:.2} mm2 (z {:.3}), kept {:.2}, level_kept {:.2}",
+                    -floor,
+                    region.area().abs(),
+                    stand.area,
+                    stand.z,
+                    kept.area().abs(),
+                    level_kept.as_ref().map_or(f64::NAN, |r| r.area().abs()),
+                );
+                let _ = p;
+            }
+            if kept.area().abs() <= 1e-6 {
+                return Err(bad(cmd, level_all_standing_refusal(&id, face_index, -floor, &stand)));
+            }
+            // **A clip that leaves nowhere for the cutter to stand is not a plan.**
+            //
+            // The subtraction is coarse by construction: the mask is grown one cell so the cutter
+            // keeps clear of the step it leaves, and on a level a few millimetres across that grown
+            // cell is the whole level. What is left then is a sliver no disc of this cutter fits
+            // in, and planning it fails *editing the job at all* — `cam.job` refuses the whole
+            // session over one 12 mm² level on the E13g lid (`plan-3-pocket`: "a 3.175 mm cutter
+            // does not fit in this pocket"), which takes the other sixty-nine operations down with
+            // it (t_c0d77203). So the row that cannot be clipped usefully is planned exactly as it
+            // was, and the note says which reading it lost; `cam.verify` still judges the program
+            // move by move, which is the check that catches a step this row crosses.
+            let reachable = kept.inflate(-(job_tool.tool.diameter / 2.0));
+        if !reachable.is_empty() {
+            // **A flat level that holds the cutter is planned exactly as it always was**: its own
+            // loop, no note and no credit, because nothing about the reading changed for it.
+            if has_step {
+                notes.push(level_standing_note(-floor, &format!("T{} (Ø{:.3} mm)", job_tool.number, job_tool.tool.diameter), &stand));
+                level_credit = Some(kept.clone());
+                level_kept = Some(kept.clone());
+            }
+            // **And the fingers of that same level the disc cannot enter get a lap beside them.**
+            // A level is planned by its *widest* place, so a band narrower than the cutter is never
+            // entered by it: the ring planner stops at the band's mouth and the material over the
+            // whole band stands, although a pass beside it — on ground that already stands at or
+            // below the same floor, where the disc is cutting air — sweeps its top off. That is
+            // room and not a rack limit ([`level_fingers`]); where the level has none the row is
+            // left exactly as it was and the reading is the plan's own `skipped` entry
+            // ([`crate::cmd::cam_plan`]'s `level_finish_row`).
+            //
+            // It is read on **every** row of the level, not only the last one: a rough row's lap is
+            // coarse (its own stepover) and cuts air over ground the rows behind it will deepen, so
+            // it costs a few rings and takes the bands off at the level they belong to; and the
+            // check charges the material against whichever row is nearest it, so the plan must not
+            // depend on a narrower row being chosen later to take what this row already names.
+            let radius = job_tool.tool.diameter / 2.0;
+            // **A row that named its ground is not given a lap beside it.** The room `level_fingers`
+            // reads is the level's own loop grown into the air beside it — ground the row did not
+            // name and the check will not allow it into (`cutter_escape` judges the path against the
+            // row's own region, so a grown ring is a refusal). Growth is the level clear's privilege;
+            // a named row keeps the ground it declared and the plan's `skipped` entry names what it
+            // leaves.
+            if !named
+                && let Some((room, fingers)) = level_fingers(job.stock.size, &kept, p, -floor, radius)
+            {
+                notes.push(level_fingers_note(
+                    -floor,
+                    &format!("T{} (Ø{:.3} mm)", job_tool.number, job_tool.tool.diameter),
+                    fingers,
+                    &room,
+                    &kept,
+                ));
+                level_credit = Some(kept.clone());
+                level_kept = Some(room);
+            }
+        } else {
+            // **Nowhere inside the level for the cutter to stand.** The region this row was given is
+            // narrower than the cutter after the ground above its floor is taken out, so a path
+            // planned from it either does not move or is refused outright. The ground *beside* the
+            // level is where the disc has to stand — over it the cutter is cutting air, because that
+            // ground already stands at or below this floor — so the row is planned on the level
+            // grown by the cutter's reach inside that allowance (`level_apron`). Only a level that
+            // cannot be planned at all takes this path: a level wide enough to hold the cutter keeps
+            // its own loop, byte for byte, which is what the pinned programs measure.
+            // **A named ground is never grown.** The apron is the level's own loop opened into the
+            // air beside it, and a row that declared its region may not be planned outside it (the
+            // check below would refuse the row): a row whose own ground cannot hold the cutter is
+            // planned as it stands, and the note says so.
+            let room = if named {
+                None
+            } else {
+                level_apron(job.stock.size, region, p, -floor, job_tool.tool.diameter / 2.0)
+                    .and_then(|a| if has_step { a.difference(&stand.bare).ok() } else { Some(a) })
+            };
+            match room {
+                Some(a) if !a.inflate(-(job_tool.tool.diameter / 2.0)).is_empty() => {
+                    notes.push(level_apron_note(-floor, &format!("T{} (Ø{:.3} mm)", job_tool.number, job_tool.tool.diameter), &stand, &kept, &a));
+                    if dbg_pocket {
+                        let eroded = a.inflate(-(job_tool.tool.diameter / 2.0));
+                        eprintln!(
+                            "level-clear `{id}` face {face_index} z {:.3}: apron for a level with nowhere to stand — level {:.2} mm2 in {} ring(s), standing {:.2} mm2 up to z {:.2}, room {:.2} mm2 in {} ring(s) (cutter-sized after {:.4} mm2)",
+                            -floor,
+                            kept.area().abs(),
+                            kept.loops().len(),
+                            stand.area,
+                            stand.z,
+                            a.area().abs(),
+                            a.loops().len(),
+                            eroded.area().abs()
+                        );
+                    }
+                    level_credit = Some(kept);
+                    level_kept = Some(a);
+                }
+                _ if has_step => notes.push(format!(
+                    "the ground standing above this level's floor covers all of it ({:.2} mm², up to z = {:.2} mm at ({:.2}, {:.2}) mm): cutting it out leaves a sliver no Ø{:.3} mm cutter fits in, so the row is planned as it stands and `cam.verify` names any step it crosses",
+                    stand.area,
+                    stand.z,
+                    stand.at[0],
+                    stand.at[1],
+                    job_tool.tool.diameter
+                )),
+                // **Flat, and still narrower than every mill that could stand beside it**: there
+                // is no ground at or below this floor within the cutter's reach, so nothing can be
+                // planned here by any re-path of this row. The note says which reading narrowed it
+                // so the plan is not silent about material it leaves.
+                _ => notes.push(format!(
+                    "this level's own loop is {:.2} mm² and narrower than the Ø{:.3} mm cutter, and there is no ground at or below its floor at z = {:.2} mm within the cutter's reach for the disc to stand in: the row is planned on the loop as it stands and `cam.verify` names the band it cannot take",
+                    kept.area().abs(),
+                    job_tool.tool.diameter,
+                    -floor
+                )),
+            }
+        }
+    }
+        let region = level_kept.as_ref().unwrap_or(region);
+        // **The keep-outs, cut out of the area this operation clears.** An area-clearing operation
+        // routes around a no-go volume instead of being refused: the volume's own footprint, grown
+        // by whatever part of the tool can meet it at this depth, is subtracted from the region
+        // before it is planned, so every path the planner builds goes round it and the check has
+        // nothing left to find. `outer` — what a contour profiles — is left alone, because a
+        // profile cannot be routed: a keep-out on it is refused by `cam_keepout::route` below.
+        let env = envelope_of(job_tool, &job.machine);
+        let mut clipped: Option<(cam_core::region::Region, Vec<String>)> = None;
+        if !keepouts.is_empty() && cuts_inside(op.as_str()) {
+            let (cut, took) =
+                cam_keepout::clip(region, &keepouts, &env, floor, job_tool.tool.diameter / 2.0).map_err(|m| bad(cmd, format!("`{id}`: {m}")))?;
+            if !took.is_empty() {
+                if cut.is_empty() || cut.area().abs() <= 1e-6 {
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "the keep-out {} is in the way of `{id}`: it covers the whole area this operation was planned to cut, so there is nothing left of it that the tool can reach without entering the volume. Move the keep-out, or cut this feature somewhere the clamp is not",
+                            took.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(" and ")
+                        ),
+                    ));
+                }
+                clipped = Some((cut, took));
+            }
+        }
+        let region = clipped.as_ref().map_or(region, |(cut, _)| cut);
+        planned_region = Some(region.clone());
+        // TEMPORARY (t_6c9d71a7): the surface the planner reads at the check's failing places, and
+        // whether each row is planned over them at all.
+        if let (Some(t), Some(points)) = (part, std::env::var_os("SC_CAM_PROBE")) {
+            for tok in points.to_string_lossy().split(';') {
+                let mut it = tok.split(':');
+                let (Some(xs), Some(ys)) = (it.next(), it.next()) else { continue };
+                let (Ok(x), Ok(y)) = (xs.trim().parse::<f64>(), ys.trim().parse::<f64>()) else { continue };
+                eprintln!(
+                    "PROBE `{id}` floor {:.4}: ({x:.3}, {y:.3}) surface {:.4} in_region {}",
+                    -floor,
+                    t.at(x, y),
+                    region.contains(P2::new(x, y)),
+                );
+            }
+        }
+        if dbg_pocket && matches!(op.as_str(), "pocket" | "adaptive") {
+            dbg_region = Some(region.clone());
+        }
+        match op.as_str() {
+            "face" => {
+                // **What stands above the face at this index.** A flat job faces off the stock's
+                // allowance: a skim of the top. A rotary job's blank is a *section* — round, square
+                // or a bar — and the material above the face is where that section's top is at this
+                // index, not where the box drawn round the blank ends. A 50 × 20 bar faced at A0 has
+                // the bar's wide face on top: the pass starts there and takes what is really above
+                // the part, instead of stepping down 15 mm of air to reach the frame's datum.
+                //
+                // `face_z` and the blank's top are both in the stock frame (Z = 0 at the highest the
+                // blank ever reaches), so the difference is the material to take, and on round stock
+                // the top is 0 — the same numbers, and the same program, as before.
+                let index = usize::from(spec.setup);
+                let a = job.setup.index_of(index);
+                let from = if job.is_rotary() { job.blank_top_at(a) } else { 0.0 };
+                let standing = from - face_z;
+                // A bar that is not square is the one section whose top is not the box's top: its
+                // skim is the material really there, and it is not padded up to a minimum cut (a
+                // pad would take the difference out of the part).
+                if job.is_rotary_bar() {
+                    if standing <= MIN_CUT_MM {
+                        return Err(bad(
+                            cmd,
+                            format!(
+                                "there is nothing above face {face_index} at A{}: the {} blank stands exactly to it ({:.3} mm of material), so a facing pass would cut air and then the part. Give the job a bigger blank, or drop the `face` operation",
+                                trimmed(a),
+                                job.blank_section().map_or_else(|| "4th-axis".to_string(), |s| s.words()),
+                                standing
+                            ),
+                        ));
+                    }
+                }
+                let pad = DEFAULT_SKIM.min(job.allowance.max(1e-3));
+                let skim = match spec.skim {
+                    Some(s) => s.abs().max(pad),
+                    None if job.is_rotary_bar() => standing,
+                    None if job.is_rotary() => (-face_z).max(DEFAULT_SKIM).abs().max(pad),
+                    None => job.allowance.abs().max(pad),
+                };
+                // The pass starts on the material and ends on the face: `from` is the blank's own
+                // surface at this index (0 on round stock, negative on a bar standing below the
+                // frame's datum), `skim` is what stands between it and the face, and the floor is
+                // the face itself — both in the stock frame, both negative.
+                let floor = from - skim;
+                let mut req = FaceRequest::new(&id, &job_tool.tool, settings, job.blank_bounds_at(a), floor);
+                req.from = from;
+                // A facing pass cuts open air on one side: the wall is only the blank's edge, so it
+                // has no gorge for a shank to bear on.
+                req.reach = Reach { surface: highest_surface(stock, &job.region), clearance: f64::INFINITY, ..Reach::default() };
+                req.policy = policy;
+                // **A face pass routes round a keep-out too.** Facing is a raster over the whole
+                // blank, and a clamp bolted across a corner of it is the commonest way a facing
+                // pass breaks a machine: the tool-centre rectangle loses the volume's footprint,
+                // grown by the widest part of the tool plus the volume's margin, and the planner
+                // cuts each pass only in the spans that are left. A job with no keep-outs keeps
+                // the plain raster, byte for byte.
+                if !keepouts.is_empty() {
+                    let env = envelope_of(job_tool, &job.machine);
+                    let mut allowed = Region::rect(job.blank_bounds_at(a).inflate(job_tool.tool.diameter / 2.0));
+                    let mut in_the_way: Vec<String> = Vec::new();
+                    for k in &keepouts {
+                        let Some(reach) = k.reach_over(&env, -skim, 0.0) else { continue };
+                        // Plus the planning slop, for the same reason as `cam_keepout::clip`: the
+                        // raster is built by offsetting this boundary, and the offset rounds.
+                        let blocked = Region::new(vec![k.footprint(reach + cam_keepout::PLAN_SLOP_MM)]);
+                        allowed = allowed
+                            .difference(&blocked)
+                            .map_err(|e| bad(cmd, format!("the keep-out `{}` could not be cut out of `{id}`'s face: {e}", k.name)))?;
+                        in_the_way.push(k.name.clone());
+                    }
+                    if allowed.area().abs() <= 1e-6 {
+                        return Err(bad(
+                            cmd,
+                            format!(
+                                "the keep-out{} {} stand{} over the whole face `{id}` clears, so there is nothing left of it the tool can reach without entering {}: move the keep-out, or face the blank before bolting it down",
+                                if in_the_way.len() == 1 { "" } else { "s" },
+                                in_the_way.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(" and "),
+                                if in_the_way.len() == 1 { "s" } else { "" },
+                                if in_the_way.len() == 1 { "it" } else { "them" }
+                            ),
+                        ));
+                    }
+                    req.region = Some(allowed);
+                }
+                cam_core::ops::face::plan(&req)
+            }
+            "pocket" => {
+                // **The level's own cleared region, hole mouths filled in**, is `region` here: a
+                // pocket on a level plans on the face with its hole mouths taken and the real
+                // islands still out ([`crate::cmd::cam_plan::level_region`]), and the keep-outs are
+                // subtracted from that same region above, before this arm runs. The reach and the
+                // room are read from the region the rows are cut in, so the cutter that enters a
+                // mouth is planned against the wall it really has.
+                if std::env::var_os("SOLIDCRAFT_KEEPOUT_TRACE").is_some() && !keepouts.is_empty() {
+                    let rb = region.bounds();
+                    let bb = rb.map_or_else(|| "none".to_string(), |b| format!("x {:.4}..{:.4} y {:.4}..{:.4}", b.min.x, b.max.x, b.min.y, b.max.y));
+                    eprintln!(
+                        "TRACE pocket `{id}`: region {bb} area {:.3} loops {} clipped={} cleared={} floor {floor:.3} diameter {:.4}",
+                        region.area().abs(),
+                        region.loops().len(),
+                        clipped.is_some(),
+                        cleared_region.is_some(),
+                        job_tool.tool.diameter
+                    );
+                }
+                let mut req = PocketRequest::new(&id, &job_tool.tool, settings, region, -floor);
+                req.reach =
+                    Reach { surface: highest_surface(stock, region), clearance: pocket_room(region, job_tool.tool.diameter), ..Reach::default() };
+                req.material = job.material.clone();
+                req.arcs = true;
+                req.radial_stock = stock_to_leave;
+                req.policy = policy;
+                // **The entry the operator asked for, not the one the planner would have picked.**
+                // `auto` is the planner's own policy, so an operation that never set a word plans
+                // exactly what it planned before this field existed.
+                req.entry = entry;
+                req.ramp_angle_deg = ramp_angle;
+                cam_core::ops::pocket::plan(&req)
+            }
+            // **A rest pass is a pocket whose region came from the stock, not from the part.** The
+            // clearing arithmetic is the same one — offsets, rings, a raster — and it must be the
+            // same one: a second way of clearing an area is a second way to leave a different
+            // finish. Everything that makes it a *rest* pass is upstream of here: the region is the
+            // leftover the reference cutter could not reach, and the floor is the level it was
+            // cutting to.
+            "rest" => {
+                // **The shape is decided per piece, and a corner is cut along, not plunged.**
+                // `cam_rest` measures each leftover standing above the floor beyond the reference
+                // cutter's reach and plans it at its own scale: one level, the leftover's own
+                // height. A piece wide enough to hold a ring of this cutter is planned as rings
+                // over a site grown until the erosion is non-empty; a piece thinner than the
+                // cutter is planned as a pencil stroke down its own medial line — the wall offset
+                // the operator's own hand follows — because there is no ring to plan inside a
+                // 1.24 mm lens, and the alternative the pocket planner offers is a hair of a ring
+                // and five descents that take the lens by stabbing it.
+                //
+                // The two can stand in one pass, so this arm posts the strokes and the rings
+                // together and never a ring inside a corner.
+                let mut strokes = None;
+                if let Some(r) = rest.as_ref() {
+                    if !r.strokes.is_empty() {
+                        strokes = Some(crate::cmd::cam_rest::stroke_segments(&settings, floor, &r.strokes));
+                    }
+                }
+                // A rest pass with neither a stroke nor a site would be an empty program; the
+                // planner's own region is what such a pass was before this split, and its own
+                // refusal is more use than a panic.
+                let rings_site = rest.as_ref().and_then(|r| r.rings_site.clone()).or_else(|| match (rest.as_ref(), strokes.is_some()) {
+                    (Some(r), false) if r.strokes.is_empty() => Some(r.cut_region.clone()),
+                    (None, false) => Some((*region).clone()),
+                    _ => None,
+                });
+                let rings = rings_site.map(|site| {
+                    let mut req = PocketRequest::new(&id, &job_tool.tool, settings, &site, -floor);
+                    // The cut starts on the material that is really standing there — the swept
+                    // stock's own surface, not the plan's idealised floor — so the first level it
+                    // takes is the corner, and not a pass through air down to it.
+                    let surface = rest.as_ref().map_or_else(|| highest_surface(stock, region), |r| r.surface);
+                    req.reach = Reach { surface, clearance: f64::INFINITY, ..Reach::default() };
+                    req.material = job.material.clone();
+                    req.arcs = true;
+                    req.radial_stock = stock_to_leave;
+                    req.policy = policy;
+                    req.entry = entry;
+                    req.ramp_angle_deg = ramp_angle;
+                    // **A rest ring enters on the floor the reference cutter already opened.** The
+                    // leftover is by construction only what stood *beyond* that cutter's reach, so
+                    // the widest point of the site is over the leftover itself — the one place this
+                    // cutter must not plunge. The site does hold the open floor beside it (it was
+                    // grown to), and `cam_rest::open_floor_beside` finds the middle of it: a
+                    // descent that removes nothing, with the first ring taking the corner from the
+                    // open side.
+                    if let Some(r) = rest.as_ref() {
+                        if let Some(at) = r.rings_entry.or(r.entry) {
+                            req.entry_at = Some(at);
+                            req.entry = cam_core::entry::EntryMode::Plunge;
+                        }
+                    }
+                    cam_core::ops::pocket::plan(&req)
+                });
+                let operation = match (rings, strokes) {
+                    (Some(rings), Some(strokes)) => match (rings, strokes) {
+                        (Ok(mut op), Ok(mut moves)) => {
+                            op.segments.append(&mut moves);
+                            Ok(op)
+                        }
+                        (Err(e), _) | (_, Err(e)) => Err(e),
+                    },
+                    (Some(rings), None) => rings,
+                    (None, Some(strokes)) => strokes.map(|segments| cam_core::model::Operation {
+                        id: id.clone(),
+                        kind: cam_core::model::OpType::Pocket,
+                        tool: job_tool.tool.id.clone(),
+                        settings,
+                        segments,
+                        direction: None,
+                        // A rest pass cuts along the leftover; it does not descend into a hole, so
+                        // it has no entries to explain.
+                        entries: Vec::new(),
+                    }),
+                    // Unreachable: the fallback above gives a site whenever no stroke exists.
+                    (None, None) => Err(cam_core::error::Error::Invariant("a rest pass planned neither a stroke nor a ring".to_string())),
+                };
+                // **What the pass really does**, measured against the stock it was planned from —
+                // the **swept** one, not the sequence's idealised model. A pocket row claims its
+                // whole region cleared, and measuring a rest pass against that reading would say
+                // every move runs over open floor: the exact answer the pass exists to disprove.
+                let mut measured = None;
+                if let (Ok(op), Some(r)) = (&operation, rest.as_ref()) {
+                    let e = crate::cmd::cam_rest::engagement(&r.model, &op.segments, floor, job_tool.tool.diameter / 2.0);
+                    if e.feed_mm > 1e-6 {
+                        notes.push(format!(
+                            "of the {:.1} mm it feeds, {:.1} mm runs with the cutter in the leftover and {:.1} mm with it clear of every point of material; {:.1} mm of rapid runs below the stock's top",
+                            e.feed_mm, e.cut_mm, e.air_mm, e.rapid_at_depth_mm
+                        ));
+                    }
+                    // **The descents, said out loud.** The count is the difference between a corner
+                    // finished by cutting along it and one stabbed twenty times, and the volume is
+                    // the material the stabbing took.
+                    if e.descents > 0 {
+                        notes.push(format!(
+                            "the program descends {} {} below the stock's top ({:.1} mm of entry), removing {:.3} mm³ of material on the way down — the rest of the {:.1} mm² is cut along the leftover",
+                            e.descents,
+                            if e.descents == 1 { "time" } else { "times" },
+                            e.descent_mm,
+                            e.descent_mm3,
+                            rest.as_ref().map_or(0.0, |r| f64::from(r.cut_area))
+                        ));
+                    }
+                    measured = Some(e);
+                }
+                if let (Some(r), Some(e)) = (rest.as_mut(), measured) {
+                    r.engagement = e;
+                    // The row's note quotes the descents' own travel, so it is said again now that
+                    // the program has been measured — in the slot it already held.
+                    r.refresh_words();
+                    if let Some(at) = rest_note_at {
+                        if let Some(slot) = notes.get_mut(at) {
+                            *slot = r.words.clone();
+                        }
+                    }
+                }
+                operation
+            }
+            "adaptive" => {
+                // Same region rule as the pocket above: on a level, the mouths of its holes are the
+                // pocket's work, not its walls — and the keep-outs are already out of it.
+                let mut req = AdaptiveRequest::new(&id, &job_tool.tool, settings, region, -floor);
+                req.reach =
+                    Reach { surface: highest_surface(stock, region), clearance: pocket_room(region, job_tool.tool.diameter), ..Reach::default() };
+                req.material = job.material.clone();
+                req.arcs = true;
+                req.radial_stock = stock_to_leave;
+                req.policy = policy;
+                req.entry = entry;
+                req.ramp_angle_deg = ramp_angle;
+                cam_core::ops::adaptive::plan(&req)
+            }
+            "contour" => {
+                // **The part's own release ring is cut from the outside, always.** The ring is the
+                // part's shadow: inside it is part material at every depth, so a cut riding inside
+                // it would pass through the part. An omitted `side` means `outside` here rather
+                // than following the face's own default, which is a pocket floor's rule.
+                let release_ring = spec.region.as_ref().is_some_and(|r| r.silhouette);
+                let side = match spec.side.as_deref().map(str::trim).map(|s| s.to_ascii_lowercase()).as_deref() {
+                    Some("inside") if release_ring => {
+                        return Err(bad(
+                            cmd,
+                            format!(
+                                "`{id}` cuts `region: {{\"kind\": \"silhouette\"}}` — the part's own release ring — and \
+                                 `side: \"inside\"` would run the cutter through the part it is releasing: the ring is the \
+                                 part's shadow, so the cutter rides outside it. Say `side: \"outside\"`, or leave `side` out"
+                            ),
+                        ));
+                    }
+                    Some("outside") => Side::Outside,
+                    Some("inside") => Side::Inside,
+                    _ if release_ring => Side::Outside,
+                    // A face at the top of the stock is the part's outline: cut outside it. A
+                    // face below the top is a pocket's floor: cut its wall from the inside.
+                    _ if needs_depth => Side::Outside,
+                    _ => Side::Inside,
+                };
+                let mut req = ContourRequest::new(&id, &job_tool.tool, settings, outer, side, -floor);
+                // A profile cuts one side of its loop and leaves the other in air: there is no
+                // gorge whose wall a shank could bear on.
+                req.reach = Reach { surface: highest_surface(stock, outer), clearance: f64::INFINITY, ..Reach::default() };
+                req.material = job.material.clone();
+                req.arcs = true;
+                req.tabs = tabs;
+                req.radial_stock = stock_to_leave;
+                req.policy = policy;
+                // Finding 4: if this contour has zero stock_to_leave and follows an earlier roughing
+                // pass on the same setup, face, and matching boundary (same loop ordinals, and same
+                // side for contours or `Side::Inside` when finishing a pocket/adaptive wall), treat
+                // it as a light finishing wall pass (`radial_engagement = Some(prior_leave)`) so it
+                // keeps its nominal finishing feed instead of being derated to 70%. Never match an
+                // interior pocket when planning an `Outside` parting contour.
+                if stock_to_leave <= 1e-4 {
+                    let cur_loops = spec.region.as_ref().map(|r| r.loops.as_slice()).unwrap_or(&[]);
+                    let prior_leave = job
+                        .operations
+                        .iter()
+                        .rev()
+                        .find_map(|p| {
+                            let pspec = job.setup.operations.iter().find(|s| s.id == p.id)?;
+                            if pspec.setup != spec.setup {
+                                return None;
+                            }
+                            let place = job.placement.get(p.id.as_str())?;
+                            if place.face != face_index
+                                || place.stock_to_leave <= 1e-4
+                                || place.depth < floor - 0.05
+                            {
+                                return None;
+                            }
+                            let p_loops = pspec.region.as_ref().map(|r| r.loops.as_slice()).unwrap_or(&[]);
+                            if p_loops != cur_loops {
+                                return None;
+                            }
+                            match p.kind {
+                                cam_core::model::OpType::Contour => {
+                                    let same_side = pspec.side.as_deref() == spec.side.as_deref();
+                                    same_side.then_some(place.stock_to_leave)
+                                }
+                                cam_core::model::OpType::Pocket | cam_core::model::OpType::Adaptive => {
+                                    (side == Side::Inside).then_some(place.stock_to_leave)
+                                }
+                                _ => None,
+                            }
+                        });
+                    if let Some(ae) = prior_leave {
+                        req.radial_engagement = Some(ae);
+                    }
+                }
+                if let Some(t) = tabs {
+                    contour_tab_keepouts = cam_core::ops::contour::tab_keepouts_for(
+                        outer,
+                        side,
+                        job_tool.tool.diameter,
+                        stock_to_leave,
+                        -floor,
+                        t,
+                    );
+                }
+                // How the cutter gets on and down: its own ramp by default, a plunge where the
+                // operator asked for one, and a lead where the wall should be entered along a
+                // curve instead of at the seam.
+                req.entry = entry;
+                req.ramp_angle_deg = ramp_angle;
+                req.lead_in = lead_in;
+                req.lead_out = lead_out;
+                let planned = cam_core::ops::contour::plan(&req);
+                planned
+            }
+            // **The passes that follow the part's surface.** They are not a mode beside this
+            // planner: they are more arms of the same match, more kinds in the same
+            // document, read from the same part the verifier reads. A 2.5D operation is untouched by
+            // them — nothing below this arm reads a surface, and nothing in it reads a region.
+            //
+            // `part` is the surface query the body already answers: the same `cam_verify::Target`
+            // `cam.verify` judges a program against, so a plan and the check of it are one reading
+            // of one surface rather than two opinions about it. The height map this planner follows
+            // is built from it at the target's own cell, which is why the tolerance the operation
+            // states is the tolerance the check measures at.
+            "waterline" | "parallel" | "pencil" | "rough3d" => {
+                if spec.region.is_some() {
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "a `{op}` pass follows the part's own surface from one end of it to the other, so it takes no `region`: a region narrows a cut in a plane, and there is no plane here — narrow the pass with `depth` (its floor) instead"
+                        ),
+                    ));
+                }
+                let Some(surface) = part else {
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "`{op}` is planned on the part's own surface, and this build could not read one for `{}`: no surface that faces up, or a triangulation too fine to rasterise at the check's cell — `cam.verify` reports the same part as UNKNOWN",
+                            job.body
+                        ),
+                    ));
+                };
+                let profile = cam_core::surface::Profile::of_tool(&job_tool.tool);
+                // **The cell is the operation's own tolerance, and it is judged here.** The map
+                // below is read at the target's cell, and the target was built at the operation's
+                // (`part_under`), so `surface.cell_mm` is the number the operator asked for — or a
+                // coarser one the part's triangulation could actually be rasterised at, which the
+                // report says rather than pretending the finer cell was used.
+                let cell = surface.cell_mm;
+                if let Some(wanted) = spec.cell
+                    && (!wanted.is_finite() || wanted <= 0.0)
+                {
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "`cell` is the size of one sample of the part's surface, in mm, so it is a positive number — not {wanted}; a {:.3} mm cell over this blank is what every pass that states none uses",
+                            cam_field::DEFAULT_CELL_MM
+                        ),
+                    ));
+                }
+                let wanted_cell = spec.cell.unwrap_or(cam_field::DEFAULT_CELL_MM);
+                // **The map's pitch is the request quantised to whole cells across the stock**, so
+                // it is never exactly the number typed: 60 mm over 749 cells is 0.0801 mm for a
+                // 0.080 mm ask, and 40 mm over 557 is 0.0727 mm the other way. Only a map *coarser*
+                // than the ask by more than that rounding is a pass planned at less accuracy than
+                // the operator bought — the doubling `Target::build` makes when the part's
+                // triangulation is too heavy to read at the cell asked for — and that is refused by
+                // name rather than followed quietly. One percent is the rounding and nothing else;
+                // an exact comparison here refused every cell that did not divide the stock.
+                if cell > wanted_cell * 1.01 + 1e-12 {
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "`{op}` asks for a {wanted_cell:.3} mm cell, but the part's own surface can only be read at {cell:.3} mm (×{:.2} coarser): the pass would follow a coarser map than the one it was bought at. Ask for {cell:.3} mm (and the report will state that cell), or simplify the part's triangulation",
+                            cell / wanted_cell
+                        ),
+                    ));
+                }
+                let bounds = cam_core::geom::Bounds::new(
+                    cam_core::geom::P2::new(-job.stock.size[0] / 2.0, -job.stock.size[1] / 2.0),
+                    cam_core::geom::P2::new(job.stock.size[0] / 2.0, job.stock.size[1] / 2.0),
+                );
+                let map = cam_core::surface::HeightMap::from_fn(bounds, cell, |x, y| surface.at(x, y));
+                if std::env::var_os("SC_PROBE_FINISH").is_some() {
+                    eprintln!("PROBE cell {cell} target cell {:?}", surface.cell_mm);
+                    let (nx, ny) = map.size();
+                    let i = nx / 2;
+                    for j in 0..ny {
+                        let p = map.cell_centre(i, j);
+                        let top = map.cell_top(i as isize, j as isize);
+                        if top < -0.02 {
+                            eprintln!("  j={j} y={:.4} map_top={:.4} target_at={:.4}", p.y, top, surface.at(p.x, p.y));
+                        }
+                    }
+                }
+                let Some((top, part_floor)) = map.extent() else {
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "`{op}`: the part stands over none of the stock's footprint at a {cell:.2} mm cell, so there is no surface for it to follow"
+                        ),
+                    ));
+                };
+                // A finish follows the surface upwards from its floor: a floor *below* the part's own
+                // lowest surface is a level of air under the part, which no pass can follow. Both
+                // numbers are Z in the stock frame, so the comparison is between two Z's — `-floor`
+                // is the finish's floor as a Z, and it must not go under the part's own.
+                if op == "pencil" && -floor < part_floor - 1e-9 {
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "`{op}`: the finish's floor is {:.3} mm below the stock top and the part's own surface stops at z = {part_floor:.3} mm, so the pass would follow a surface that is not there: give `depth` at or above {:.3}",
+                            -floor, -part_floor
+                        ),
+                    ));
+                }
+                let mut req = cam_core::ops::finish::FinishRequest::new(&id, &job_tool.tool, settings, &map, -floor);
+                // The finish starts where the part does, not where the blank does: a level in the
+                // air above the part is a level that would plan nothing.
+                req.from = top.min(0.0);
+                req.stock_to_leave = stock_to_leave;
+                // The raster runs along X. A rotated raster is a refinement this build does not
+                // plan yet; it is stated here rather than silently defaulted at the cutter.
+                req.angle_deg = 0.0;
+                // **The pencil's threshold: the least material a corner is worth a line for.** A
+                // document that states none walks every concave cell, which is what every pencil
+                // pass did before the control existed. Judged here as well as in `cam.toolpath.add`
+                // because a saved design can carry a number that never went through that command.
+                if let Some(threshold) = spec.ignore_below {
+                    if !threshold.is_finite() || threshold < 0.0 {
+                        return Err(bad(
+                            cmd,
+                            format!(
+                                "`ignore_below` on a `pencil` pass is the least material a corner is worth a line for, in mm, so it is zero or positive — not {threshold}"
+                            ),
+                        ));
+                    }
+                    req.pencil_min_mm = Some(threshold);
+                }
+                req.policy = policy;
+                req.reach = Reach { surface: top, clearance: f64::INFINITY, ..Reach::default() };
+                // **Level-set roughing is the same map, cut in levels instead of walked.** It is a
+                // separate planner, but not a separate reading of the part: the `map` above is the
+                // one this pass steps down through, so a rough and the finish after it follow the
+                // same surface at the same cell. Nothing here builds a second map.
+                if op == "rough3d" {
+                    let mut req = cam_core::ops::rough3d::Rough3DRequest::new(&id, &job_tool.tool, settings, &map, -floor);
+                    // The wall allowance and the surface allowance are the same number: the section
+                    // is lifted by it and every level's rings stand off by it.
+                    req.stock_to_leave = stock_to_leave;
+                    // **The bite, not the stepover the finishing passes use.** An adaptive clear is
+                    // asked for a constant radial engagement; the job's own stepover is that number
+                    // when the operator stated one, and the planner's fraction of the cutter's
+                    // diameter when not. A full-width stepover is refused by the planner by name.
+                    req.engagement = spec.cut.stepover.unwrap_or_else(|| cam_core::ops::adaptive::default_engagement(&job_tool.tool));
+                    // **The terrace height, when the operation states one.** A level-set pass's
+                    // axial depth *is* the step the finishing pass after it has to eat, so a
+                    // `stepdown` on this row means the height of the staircase — the operator's
+                    // number, not the crate's 2 × diameter rule (which would put 6.35 mm terraces
+                    // under a Ø3.175 cutter that was asked for two). A pass that states none keeps
+                    // `Rough3DRequest`'s own rule: the crate's, decided once in `cam-core`.
+                    req.axial_depth = spec.cut.stepdown;
+                    req.material = job.material.clone();
+                    req.arcs = true;
+                    req.policy = policy;
+                    req.entry = entry;
+                    req.ramp_angle_deg = ramp_angle;
+                    // A roughing pass runs across ground the level above has already opened: open
+                    // air for the shank, not a wall for it to bear on.
+                    req.clearance = f64::INFINITY;
+                    let planned = cam_core::ops::rough3d::plan(&req).map(|(operation, said)| {
+                        let clock = cam_core::estimate::estimate_ops(
+                            std::iter::once(&operation),
+                            cam_core::estimate::DEFAULT_RAPID_MM_MIN,
+                            0.0,
+                            job.machine.planner_limits(),
+                        );
+                        notes.push(format!(
+                            "`{id}` is a level-set roughing pass: {} level(s) stepped down the part's own surface at a {:.3} mm cell from z = {:.3} to z = {:.3} mm, {:.1} mm of cut, and the machine takes {} for it",
+                            said.levels, said.cell, 0.0, said.deepest, said.cut_len, clock.clock()
+                        ));
+                        // What the pass leaves standing: the allowance it was asked to leave, and
+                        // the material its cutter cannot enter at all. A finishing pass with a
+                        // smaller cutter is what takes that, and the operator should hear it now.
+                        notes.push(said.words(&job_tool.tool));
+                        if said.skipped_levels > 0 {
+                            notes.push(format!(
+                                "{} level(s) between z = 0 and z = {:.3} mm were skipped: the part covers the blank there, or what stands is finer than the {:.3} mm map can resolve",
+                                said.skipped_levels, -floor, said.cell
+                            ));
+                        }
+                        if stock_to_leave > 0.0 {
+                            notes.push(format!(
+                                "{stock_to_leave:.3} mm is left standing on the part's surface and walls for the finishing pass that follows"
+                            ));
+                        }
+                        operation
+                    });
+                    planned
+                } else {
+                    let planned = match op.as_str() {
+                        "waterline" => cam_core::ops::finish::plan_waterline(&req),
+                        "parallel" => cam_core::ops::finish::plan_parallel(&req),
+                        _ => cam_core::ops::finish::plan_pencil(&req),
+                    };
+                    let planned = planned.map(|(operation, said)| {
+                    // The clock, modelled: the length the pass cuts at the feed it cuts it at, plus
+                    // the corners the controller's own planner has to climb. A finishing pass is
+                    // slow because it is dense, and the number an operator wants is the one the
+                    // machine will take, not the length divided by the feed.
+                    let clock = cam_core::estimate::estimate_ops(
+                        std::iter::once(&operation),
+                        cam_core::estimate::DEFAULT_RAPID_MM_MIN,
+                        0.0,
+                        job.machine.planner_limits(),
+                    );
+                    // **What the pass is, in the numbers it can be checked by** — never "finished".
+                    // The cell it was planned on, what it walked, how long it takes and the material
+                    // its cutter cannot reach; the check's own missed-material numbers are what say
+                    // whether the three passes together took the stock off.
+                    let walked = match op.as_str() {
+                        "waterline" => format!(
+                            "{} rings over {}/{} levels crossed, {:.1} mm of cut between z = {:.3} and z = {:.3} mm",
+                            said.rings, said.levels_cut, said.levels, said.length_mm, said.from_z, said.to_z
+                        ),
+                        "pencil" => format!(
+                            "{} corner lines, {:.1} mm of cut, the worst corner {:.3} mm deeper than the cutter's own corner",
+                            said.passes, said.length_mm, said.leftover_mm
+                        ),
+                        _ => format!("{} rows, {:.1} mm of cut", said.passes, said.length_mm),
+                    };
+                    notes.push(format!(
+                        "`{id}` is a {op} pass that follows the part's own surface: {walked}, and the machine takes {} for it",
+                        clock.clock()
+                    ));
+                    notes.push(said.words(&profile));
+                    if op == "parallel" {
+                        // **The raster's direction, said plainly.** The control is not offered
+                        // because the planner does not read one: every row runs along X. An
+                        // operator who needs the raster the other way would read a `Direction`
+                        // chip that did nothing, which is worse than a sentence that says so.
+                        notes.push(
+                            "the raster runs along X — every row is a straight pass in X, spaced across Y; a rotated raster is not planned in this build"
+                                .to_string(),
+                        );
+                    }
+                    if op == "waterline" && said.levels > said.levels_cut {
+                        notes.push(format!(
+                            "{} of the {} levels crossed no material between z = {:.3} and z = {:.3} mm and were skipped: the part does not reach them",
+                            said.levels - said.levels_cut,
+                            said.levels,
+                            said.from_z,
+                            said.to_z
+                        ));
+                    }
+                    operation
+                });
+                    planned
+                }
+            }
+            // Drill and bore cut the face's round holes: the job holds the drill the holes need.
+            // **No canned cycle is ever emitted — and that is a decision read from the sources,
+            // not a preference.** `G73`, `G81`, `G82` and `G83` are not part of either Carvera
+            // controller's G-code set:
+            //
+            // * Makera's own supported-code page lists G0–G4, G10, G17–G21, G28, G32, G38, G53,
+            //   G54, G90–G92.4 and no G73/G80–G89 at all (https://wiki.makera.com/supported-codes).
+            // * In `MakeraInc/CarveraFirmware` v1.0.8 `Robot::on_gcode_received` picks a motion
+            //   mode only for G0–G3; any other G number leaves `motion_mode == NONE`, the block is
+            //   never turned into motion, and it is *silently ignored*. Smoothieware's
+            //   `tools/drillingcycles` module — the one that would handle G80–G83 — is compiled
+            //   into a CNC build, but `drillingcycles.enable` defaults to false and neither
+            //   Carvera config dump (stock or Community) sets it; the shipped snippet is
+            //   `ConfigSamples/Snippets/drill_cycles.config: drillingcycles.enable false`.
+            // * `Carvera-Community/Carvera_Community_Firmware` release/2.2.x has the same G switch
+            //   and the same default, and its supported-command list names no canned cycle either
+            //   (https://github.com/Carvera-Community/docs → firmware_supported-commands_gcodes).
+            //
+            // A `G83` line would therefore reach a controller that ignores it: no error, no peck,
+            // no hole — a part that looks drilled in the program and is not. The peck cycle is
+            // explicit `G0`/`G1` moves from `cam_core::ops::drill`, and a test posts a drill job
+            // and asserts the program contains no G73/G8x.
+            "drill" => {
+                // **A spot drill is a drill.** A chamfer-shaped cone (`kind: "chamfer"`) is the
+                // cutter a countersink is cut with: plunged on a hole's axis, its flank *is* the
+                // cone the drawing states, so the whole countersink comes off in one plunge with
+                // no side cutting at all. `drill` is exactly that motion — a plunge at the hole
+                // centres to one stated Z — so a chamfer bit runs it instead of being refused as
+                // "not a drill". A cone of any other shape (a V-bit, an engraving bit) is still
+                // refused: those cut a groove, not a countersink.
+                let spot = job_tool.shape == "chamfer" && job_tool.tool.is_cone() && job_tool.tool.half_angle().is_some();
+                if job_tool.tool.kind != cam_core::ToolType::Drill && !spot {
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "tool: `drill` needs a drill, and T{} is a {}: give the tool `kind: \"drill\"`, or a library drill bit, with `cam.toolpath.add {{tool: {}}}`",
+                            job_tool.number,
+                            job_tool.tool.kind.as_str(),
+                            job_tool.number
+                        ),
+                    ));
+                }
+                if let Some(bed) = &bed {
+                    // The plate's own positions, one drill per hole, at each hole's floor. The peck
+                    // is chosen from the job's stated material, and the row says which rule chose it.
+                    plan_bed_drill(&id, &job_tool.tool, settings, bed, &job.material, spec.peck, &mut notes)
+                } else {
+                    let found = if !spec.holes.is_empty() {
+                        stated_holes(&spec)
+                    } else if picked.is_some() || spec.hole_diameter.is_some() {
+                        narrowed_holes(face_loops, picked.as_ref(), spec.hole_diameter, face_index, &job.body, cmd)?
+                    } else {
+                        round_holes(region, face_index, &job.body, cmd)?
+                    };
+                    // A drill cuts only the hole its own diameter. Matching the bit to each hole
+                    // here, by name, is what keeps a Ø5.0 hole from being quietly drilled Ø3.175.
+                    //
+                    // A **spot drill is matched to the mouth it opens, not to its own OD**: a
+                    // chamfer mill's cutting diameter is its waist, and it is chosen here for its
+                    // angle and for reaching the wall at the depth the row states, so the size
+                    // rule that governs a twist drill does not apply to it.
+                    if !spot {
+                        match_holes_to_drill(job, job_tool, face_index, &found, cmd)?;
+                    }
+                    let centres: Vec<P2> = found.iter().map(|h| h.centre).collect();
+                    holes = found;
+                    // **A countersink wider than the cutter is orbited, not plunged.** A chamfer
+                    // bit's waist is the widest mouth a single plunge can open: plunged on the
+                    // axis its flank is the wall, but only out to its own diameter. On a wider
+                    // mouth one plunge leaves the rim standing and cuts a Ø-tool funnel inside it,
+                    // which `cam.verify` then charges as material left behind. The same flank cuts
+                    // the design's cone from outside if the cutter's axis is walked round the mouth
+                    // at the radius the wall demands at each depth — `ops::orbit` derives the whole
+                    // ladder from the design's own cone, and this arm takes it whenever the row's
+                    // mouth is wider than the bit.
+                    let mut orbited: Option<cam_core::model::Operation> = None;
+                    if spot {
+                        let widest = holes.iter().map(|h| h.diameter).fold(0.0, f64::max);
+                        if widest > job_tool.tool.diameter + 1e-9 {
+                            let mouths: Vec<cam_core::ops::orbit::Mouth> = holes
+                                .iter()
+                                .map(|h| cam_core::ops::orbit::Mouth::new(h.centre, h.diameter))
+                                .collect();
+                            let req = cam_core::ops::orbit::OrbitRequest {
+                                id: id.clone(),
+                                tool: &job_tool.tool,
+                                settings,
+                                mouths: &mouths,
+                                deepest: floor,
+                                policy,
+                                reach: Reach {
+                                    surface: highest_surface_under(stock, holes.iter().map(|h| h.centre)),
+                                    clearance: 0.0,
+                                    bottom: material_floor(part, &holes, job.stock.size[2]),
+                                },
+                            };
+                            let out = cam_core::ops::orbit::plan(&req).map_err(|e| bad(cmd, e.to_string()))?;
+                            notes.push(format!(
+                                "`{id}` is orbited round its mouth with T{}: {}",
+                                job_tool.number,
+                                cam_core::ops::orbit::words(&out.ladder)
+                            ));
+                            orbited = Some(out.operation);
+                        }
+                    }
+                    match orbited {
+                        Some(operation) => Ok(operation),
+                        None => {
+                            let mut req = DrillRequest::new(&id, &job_tool.tool, settings, &centres, -floor);
+                    req.peck = spec.peck;
+                    // **A drill's shank is its own hole's wall.** The bit is the size of the hole,
+                    // so the body above the flutes is against the wall for every millimetre past
+                    // them: clearance 0, and the flute length is the reach.
+                    req.reach = Reach {
+                        surface: highest_surface_under(stock, holes.iter().map(|h| h.centre)),
+                        clearance: 0.0,
+                        bottom: material_floor(part, &holes, job.stock.size[2]),
+                    };
+                            cam_core::ops::drill::plan(&req)
+                        }
+                    }
+                }
+            }
+            "bore" => {
+                let found = if !spec.holes.is_empty() {
+                    stated_holes(&spec)
+                } else if picked.is_some() || spec.hole_diameter.is_some() {
+                    narrowed_holes(face_loops, picked.as_ref(), spec.hole_diameter, face_index, &job.body, cmd)?
+                } else {
+                    round_holes(region, face_index, &job.body, cmd)?
+                };
+                if let Some(small) = found.iter().find(|h| h.diameter <= job_tool.tool.diameter + 1e-9) {
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "tool: T{} is {:.3} mm and the hole at ({:.2}, {:.2}) is {:.3} mm across: a `bore` needs a cutter smaller than the hole \
+                             (a drill of the hole's own size is `drill`)",
+                            job_tool.number, job_tool.tool.diameter, small.centre.x, small.centre.y, small.diameter
+                        ),
+                    ));
+                }
+                holes = found;
+                let mut req = BoreRequest::new(&id, &job_tool.tool, settings, &holes, -floor);
+                // **The operator's own entry preference, honoured.** This arm used to leave the
+                // request at cam-core's defaults, so `entry: "helix"` on a bore was accepted,
+                // stored, printed by the sheet — and never consulted: every bore was planned
+                // `auto`, whatever the document said. A preference that does not reach the
+                // planner is worse than none, because the operator believes it took.
+                //
+                // A cutter whose own row does not state what a ramp or helix rests on is the one
+                // case where a preference is **refused with a reason**: asked for a helix on a bit
+                // with no stated flute count, the planner plunges and says so, naming the missing
+                // field, rather than assuming two teeth and an unknown grind.
+                let entry_limit = job_tool.entry_limit();
+                req.entry = if entry_limit.is_some() && matches!(entry, cam_core::entry::EntryMode::Auto | cam_core::entry::EntryMode::Helix | cam_core::entry::EntryMode::Ramp) {
+                    cam_core::entry::EntryMode::Plunge
+                } else {
+                    entry
+                };
+                req.entry_limit = entry_limit;
+                req.ramp_angle_deg = ramp_angle;
+                // The wall is the hole's own; the shank is the cutter's. In a wide opening there
+                // is room to spare and the flute length is not a reach; in a hole a hair over the
+                // cutter the shank is against the wall the moment it passes the flutes.
+                req.reach = Reach {
+                    surface: highest_surface_under(stock, holes.iter().map(|h| h.centre)),
+                    clearance: shank_room(&holes, &job_tool.tool),
+                    bottom: material_floor(part, &holes, job.stock.size[2]),
+                };
+                req.material = job.material.clone();
+                req.radial_stock = stock_to_leave;
+                req.policy = policy;
+                cam_core::ops::bore::plan(&req)
+            }
+            // **An engraving: the cone follows the line, at one depth.** Geometrically this is the
+            // contour the sketch already draws, cut by a pointed tool instead of a cylinder: the
+            // groove's width and its depth are one number at a given tip angle, and the planner
+            // derives the depth from the width a drawing of lettering states. It refuses a flat
+            // cutter by name — a cylinder of the same waist would cut a trench of that width at
+            // any depth, which is not an engraving.
+            "engrave" => {
+                let mut req = EngraveRequest::new(&id, &job_tool.tool, settings, region);
+                req.width = spec.width;
+                req.depth = spec.depth;
+                req.entry = entry;
+                req.ramp_angle_deg = ramp_angle;
+                req.material = job.material.clone();
+                req.arcs = true;
+                // The groove is the cutter's own: the shank runs down the middle of what it
+                // cuts, so there is no wall beside it for a shank to bear on.
+                req.reach = Reach { surface: highest_surface(stock, region), clearance: 0.0, ..Reach::default() };
+                match cam_core::ops::engrave::plan(&req) {
+                    Ok(r) => {
+                        notes.push(format!(
+                            "a {:.3} mm wide groove {:.3} mm deep: tool {} at a {} point, so the depth is \
+                             (width/2 − tip_radius) / tan(α/2) and the walls are its own slope",
+                            r.width,
+                            r.depth,
+                            job_tool.tool.id,
+                            job_tool.tip_angle.map_or_else(|| "unstated".to_string(), |a| format!("{a:.0}°")),
+                        ));
+                        notes.extend(r.findings);
+                        Ok(r.operation)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            // **A V-carve: the cone widens into the region until its edge meets the boundary.**
+            // The depth at every point is derived from how wide the region is there — `R` is the
+            // largest circle that fits, and `depth = (R − tip_radius) / tan(α/2)` — so the cutter
+            // is deepest on the medial axis and shallowest where the region is narrow. That is
+            // the whole difference between carved lettering and a uniform trench, and it is the
+            // planner's offsets that make it.
+            "vcarve" => {
+                let mut req = VCarveRequest::new(&id, &job_tool.tool, settings, region);
+                req.flat_depth = spec.flat_depth;
+                req.step = spec.cut.stepover;
+                req.entry = entry;
+                req.ramp_angle_deg = ramp_angle;
+                req.material = job.material.clone();
+                req.arcs = true;
+                // A V-carve's shank sits in the groove it is opening, so the room beside it is
+                // what the cone reaches at the floor — never more than its own waist.
+                req.reach = Reach { surface: highest_surface(stock, region), clearance: 0.0, ..Reach::default() };
+                match cam_core::ops::vcarve::plan(&req) {
+                    Ok(r) => {
+                        notes.push(format!(
+                            "depth varies with the region's own width: {:.3} mm at its narrowest pass where the \
+                             cone enters, {:.3} mm at the widest, over {} radial passes — depth = \
+                             (R − tip_radius) / tan(α/2) with R = {:.3} mm, the largest circle that fits in the region \
+                             and {:.3} mm the bit's tip",
+                            r.shallowest,
+                            r.cut_depth,
+                            r.passes,
+                            r.widest,
+                            job_tool.tool.tip_radius()
+                        ));
+                        notes.extend(r.findings);
+                        Ok(r.operation)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            // **A deburr: the rims the cuts ahead of it left standing, broken by the cutter's own
+            // flank.** The geometry is not a region and not a path the caller drew — it is read
+            // off the stock this row is planned against, which is why the rim a pocket left is the
+            // rim this pass breaks and a reorder moves both. What the operation states is the
+            // *break*; the depth follows from the cutter (`Tool::edge_break_depth`), and the plan's
+            // note prints both plus the two legs the bevel measures, so the sentence the operator
+            // reads and the mesh `cam.verify` measures are the same two numbers.
+            "deburr" => {
+                let mut req = cam_core::ops::deburr::DeburrRequest::new(&id, &job_tool.tool, settings, &[], 0.0);
+                let Some(width) = spec.width else {
+                    return Err(bad(
+                        cmd,
+                        "a `deburr` needs the edge break it is asked for: `width` is how much material comes off \
+                         across the corner, in millimetres (0.2 for a light deburr, 0.5 for a visible chamfer), and \
+                         the depth follows from the cutter",
+                    ));
+                };
+                let (rims, chosen) = if let Some(want) = &spec.region {
+                    if want.loops.is_empty() {
+                        return Err(bad(
+                            cmd,
+                            "a `deburr` breaks exact face loops (`region: {loops: […]}`) or cut rims (`edges: […]`), \
+                             not an arbitrary polygon or sketch",
+                        ));
+                    }
+                    if !spec.edges.is_empty() {
+                        return Err(bad(
+                            cmd,
+                            "a `deburr` takes either `region: {loops: […]}` (exact face loops) or `edges: […]` \
+                             (cut rims from `cam.edges`), not both",
+                        ));
+                    }
+                    let mut rims: Vec<Vec<P2>> = Vec::with_capacity(want.loops.len());
+                    let mut chosen: Vec<crate::cmd::cam_edges::CutEdge> = Vec::with_capacity(want.loops.len());
+                    let stock_field = stock.map(StockModel::surface_field);
+                    for &ord in &want.loops {
+                        let Some(idx) = usize::try_from(ord).ok().and_then(|i| i.checked_sub(1)) else {
+                            return Err(bad(cmd, format!("`{id}`: loop ordinal {ord} is out of range")));
+                        };
+                        let Some(pts) = face_loops.loop_at(idx) else {
+                            return Err(bad(
+                                cmd,
+                                format!("`{id}`: face {face_index} has {} loop(s), so there is no loop {ord}", face_loops.len()),
+                            ));
+                        };
+                        if let Some(field) = &stock_field {
+                            if !loop_touches_cut(field, pts, face_z) {
+                                return Err(bad(
+                                    cmd,
+                                    format!(
+                                        "`{id}`: loop {ord} on face {face_index} has no cut wall on the stock yet — \
+                                         both sides of the loop are still uncut at z = {face_z:.2} mm. Cut the feature \
+                                         before `{id}`, or use `edges: […]` from `cam.edges`"
+                                    ),
+                                ));
+                            }
+                        }
+                        let hole = rim_area(pts) < 0.0;
+                        let prior_r = prior_cutter_radius_for_rim(
+                            job,
+                            spec.setup,
+                            face_index,
+                            face_z,
+                            pts,
+                            Some(ord),
+                            hole,
+                        );
+                        rims.push(pts.to_vec());
+                        chosen.push(crate::cmd::cam_edges::CutEdge {
+                            id: format!("loop-{ord}"),
+                            rim: pts.to_vec(),
+                            above: face_z,
+                            below: face_z - job.stock.size[2],
+                            dihedral_deg: 90.0,
+                            material: if hole {
+                                crate::cmd::cam_edges::Material::Outside
+                            } else {
+                                crate::cmd::cam_edges::Material::Inside
+                            },
+                            reachable: true,
+                            length: rim_length(pts),
+                            kind: if hole {
+                                crate::cmd::cam_edges::Rim::Pocket
+                            } else {
+                                crate::cmd::cam_edges::Rim::Through
+                            },
+                            created_by: None,
+                            exact: true,
+                            prior_cutter_radius: prior_r,
+                            tab_keepouts: Vec::new(),
+                        });
+                    }
+                    (rims, chosen)
+                } else {
+                    let Some(stock) = stock else {
+                        return Err(bad(
+                            cmd,
+                            "a `deburr` is planned against the stock the operations ahead of it leave, and this call has \
+                             no stock in hand: add it to the job rather than measuring it in isolation",
+                        ));
+                    };
+                    deburr_rims(job, spec, elsewhere, stock, &job_tool.tool, cmd)?
+                };
+                // Pass explicit hole/outer material-side flags into `DeburrRequest` so `Region::new`
+                // CCW normalisation can never flip a hole/pocket rim outward into solid metal.
+                let mut final_rims: Vec<Vec<P2>> = Vec::with_capacity(rims.len());
+                let mut rim_is_hole: Vec<bool> = Vec::with_capacity(rims.len());
+                let first_prior = chosen.first().and_then(|e| e.prior_cutter_radius);
+                let uniform_prior = chosen.iter().all(|e| match (e.prior_cutter_radius, first_prior) {
+                    (Some(a), Some(b)) => (a - b).abs() <= 1e-6,
+                    (None, None) => true,
+                    _ => false,
+                });
+                for (mut pts, edge) in rims.into_iter().zip(chosen.iter()) {
+                    let is_hole = matches!(edge.material, crate::cmd::cam_edges::Material::Outside);
+                    let area = rim_area(&pts);
+                    let want_ccw = !is_hole;
+                    if (area > 0.0) != want_ccw {
+                        pts.reverse();
+                    }
+                    if uniform_prior {
+                        final_rims.push(pts);
+                        rim_is_hole.push(is_hole);
+                    } else {
+                        let filleted = cam_core::ops::deburr::filleted_rims_for(&pts, is_hole, edge.prior_cutter_radius);
+                        if filleted.is_empty() {
+                            final_rims.push(pts);
+                            rim_is_hole.push(is_hole);
+                        } else {
+                            for lp in filleted {
+                                final_rims.push(lp);
+                                rim_is_hole.push(is_hole);
+                            }
+                        }
+                    }
+                }
+                let rims = final_rims;
+                let tab_keepouts = prior_tab_keepouts(job, spec);
+                let mut chosen = chosen;
+                for e in &mut chosen {
+                    e.tab_keepouts = tab_keepouts.clone();
+                }
+                req.rims = &rims;
+                req.rim_is_hole = Some(&rim_is_hole);
+                req.width = width;
+                req.entry = entry;
+                req.ramp_angle_deg = ramp_angle;
+                req.material = job.material.clone();
+                req.arcs = true;
+                req.prior_cutter_radius = if uniform_prior { first_prior } else { None };
+                req.tab_keepouts = tab_keepouts;
+                req.reach = Reach { surface: chosen.iter().map(|e| e.above).fold(f64::NEG_INFINITY, f64::max), clearance: 0.0, ..Reach::default() };
+                let report = cam_core::ops::deburr::plan(&req).map_err(|e| bad(cmd, e.to_string()))?;
+                notes.push(format!(
+                    "a {:.3} mm edge break on {} rim{}: tool {} is {} so the pass is {:.3} mm deep, the top face \
+                     loses {:.3} mm and the wall {:.3} mm — the tip runs on the edge, so the bevel straddles it",
+                    report.width,
+                    report.rims,
+                    if report.rims == 1 { "" } else { "s" },
+                    job_tool.tool.id,
+                    shape_words(&job_tool.tool),
+                    report.depth,
+                    report.top_leg,
+                    report.wall_leg
+                ));
+                for e in &chosen {
+                    if report.depth > (e.above - e.below) + 1e-6 {
+                        notes.push(format!(
+                            "`{}`'s wall is only {:.3} mm tall and the break needs {:.3} mm: the pass reaches past \
+                             its floor and cuts into the material under it",
+                            e.id,
+                            e.above - e.below,
+                            report.depth
+                        ));
+                    }
+                    if !e.exact {
+                        notes.push(format!(
+                            "`{}`'s rim was read off the stock's own height field, not the drawing: it follows the \
+                             cut to within a cell, and a break this size wants the exact line — name the loop the \
+                             cut was made on if the bevel matters to a tolerance",
+                            e.id
+                        ));
+                    }
+                }
+                notes.extend(report.findings);
+                deburr_edges = chosen;
+                Ok(report.operation)
+            }
+            // **A trace: the line the caller drew.** One more kind in this planner, not a second
+            // planner beside it — the same settings, the same depth levels, the same check, the
+            // same post and the same verify as every operation above. What makes it different is
+            // only that the geometry is given rather than worked out from an area.
+            "trace" => {
+                let side = match spec.side.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    None => TraceSide::On,
+                    Some(word) => TraceSide::parse(word).ok_or_else(|| {
+                        bad(
+                            cmd,
+                            format!(
+                                "`side` is where the cutter runs relative to the line a `trace` is given — `on` it, or \
+                                 offset `left` or `right` of the direction of travel — not `{word}`"
+                            ),
+                        )
+                    })?,
+                };
+                let path = trace_path(&id, &spec.path, cmd)?;
+                let mut req = TraceRequest::new(&id, &job_tool.tool, settings, &path, -floor);
+                req.side = side;
+                req.radial_stock = stock_to_leave;
+                req.material = job.material.clone();
+                req.arcs = true;
+                req.entry = entry;
+                req.lead_in = lead_in;
+                req.lead_out = lead_out;
+                req.overlap = spec.overlap;
+                req.ramp_angle_deg = ramp_angle;
+                // A trace cuts a groove the cutter's own width: there is no room beside the shank
+                // for it to hang in, so the wall is the tool's own diameter away and the flute
+                // length is the reach (the same rule a drill's hole gets).
+                req.reach = Reach { surface: highest_surface(stock, region), clearance: 0.0, ..Reach::default() };
+                cam_core::ops::trace::plan(&req)
+            }
+            other => {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "`{other}` is not an operation this workspace plans: use face, pocket, adaptive, contour, trace, engrave, vcarve, drill, bore — or the three that follow the part's surface, waterline, parallel and pencil"
+                    ),
+                ));
+            }
+        }
+    };
+    match planned {
+        Ok(operation) => {
+            let mut operation = operation;
+            if let (true, Some(region)) = (dbg_pocket, dbg_region.as_ref()) {
+                pocket_debug(
+                    &id,
+                    face_index,
+                    face_z,
+                    floor,
+                    region,
+                    Some(face_region),
+                    &operation,
+                    part,
+                    job_tool.tool.diameter / 2.0,
+                    (P2::new(job.frame.centre.x, job.frame.centre.y), job.frame.top),
+                );
+            }
+            // **Route around the keep-outs, or refuse by name.** A planned cut that would enter a
+            // no-go volume cannot be lifted — the cut is the reason the move exists — so the
+            // operation is refused with the volume's name in the sentence, never posted with a
+            // part of it missing. A rapid that would cross one is retracted over its top, which is
+            // what an operator would do by hand; a lift past the spindle's own clearance is a
+            // refusal too, because there is no way over it on this machine.
+            if !keepouts.is_empty() {
+                let env = envelope_of(job_tool, &job.machine);
+                cam_keepout::route(&mut operation, &keepouts, &env, job.machine.gantry_clearance, 0.0).map_err(|m| bad(cmd, m))?;
+                // Belt and braces: every segment, as it now stands. A lift that could not clear
+                // one volume by passing through another is caught here rather than posted.
+                if let Some((i, k, hit)) = cam_keepout::first_hit(&operation, &keepouts, &env) {
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "`{id}` cannot be routed around the keep-out `{}`: move {i} is still {:.2} mm inside it at ({:.2}, {:.2}, {:.2}) mm, and there is no lift that clears it. Move the keep-out, or cut this operation in a region that leaves it out",
+                            keepouts[k].name, hit.into, hit.at[0], hit.at[1], hit.at[2]
+                        ),
+                    ));
+                }
+            }
+            // **One depth for the whole loop, held to the surface the part keeps under it.** A
+            // contour's boundary can cross a step in the part's own surface — the pinned E13g face
+            // 26 is a slot 3.65 mm deep, open to the edge of the part, cut into the loop that is its
+            // outline — and a single depth that is right on the outside of the part then cuts
+            // through the floor of the slot for the whole traverse (5.35 mm into material the part
+            // keeps, over ~75 mm of cut, on the job this card is about). A tolerance cannot make
+            // that safe: the plan is refused here, naming the depth the floor allows, and
+            // `cam.verify` is left exactly as it was. The keep-out routing above runs first,
+            // because a clamp in the path is a fact about the setup and is answered by its name.
+            if op == "contour"
+                && let Some(part) = part
+                && let Some(under) = contour_crosses_a_step(&operation, job_tool, part, job_tool.tool.diameter / 2.0)
+            {
+                // **A ring ridden outside the part has no part under its axis, and that is the
+                // question a single depth has to answer.** The disc of the cutter does cover the
+                // cells the part's own wall stands in — it is cutting beside them — and judging
+                // those as material under the cut refuses every parting pass there is. `cam.verify`
+                // already distinguishes the two by where the *axis* is (its `edge_here` rule: a
+                // wall is a vertical plane placed to a cell, and a cutter clearing the outside is
+                // judged by its axis). So the same reading is applied here: if no cutting move of
+                // the pass has its axis over part material, the ring is outside the part and there
+                // is no step to stop on. A contour whose axis does cross material — the pinned
+                // E13g slot floor — is refused exactly as before.
+                let axis = contour_axis_in_material(&operation, job_tool, part);
+                if std::env::var_os("SC_CAM_RING_DEBUG").is_some() {
+                    let near: Option<(f64, [f64; 2])> = spec.region.as_ref().and_then(|r| {
+                        r.polygon.iter().fold(None, |best: Option<(f64, [f64; 2])>, p| {
+                            let d = (p[0] - under.at[0]).hypot(p[1] - under.at[1]);
+                            if best.is_none_or(|(bd, _)| d < bd) { Some((d, *p)) } else { best }
+                        })
+                    });
+                    let (dist, vert) = near.unwrap_or((f64::NAN, [f64::NAN, f64::NAN]));
+                    eprintln!(
+                        "ring-debug `{id}`: predicate={} under={under:?} axis={axis:?} near_vertex={vert:?} {dist:.3} mm away; part at axis: {:?} edge_here={} at vertex: {:?} edge_here={}",
+                        names_a_release_ring(spec),
+                        part.at(under.at[0], under.at[1]),
+                        part.edge_here(under.at[0], under.at[1]),
+                        part.at(vert[0], vert[1]),
+                        part.edge_here(vert[0], vert[1]),
+                    );
+                }
+                if !(names_a_release_ring(spec) && axis.is_none()) {
+                    // **Split it before refusing it.** The loop crosses a step, so one depth cannot
+                    // be right on it — but the pieces either side of each crossing each have a
+                    // depth that is (see [`split_crossing_contour`]). Refusing is what this build
+                    // did, and the operator rebuilt the split by hand every time (t_e0c65216). The
+                    // refusal is still here, in its own words, for the loop a split cannot rescue.
+                    let side_word = spec.side.as_deref().map(str::trim).map(str::to_ascii_lowercase);
+                    let outside = match side_word.as_deref() {
+                        Some("outside") => true,
+                        Some("inside") => false,
+                        _ => needs_depth,
+                    };
+                    let contour_outer = match &picked {
+                        Some(s) => &s.outer,
+                        None => face_outer,
+                    };
+                    match split_crossing_contour(job, job_tool, settings, floor, contour_outer, part, outside, entry, ramp_angle, stock, &id) {
+                        Ok(Some((split_operation, note))) => {
+                            operation = split_operation;
+                            notes.push(note);
+                        }
+                        Ok(None) => {
+                            return Err(bad(cmd, contour_depth_refusal(&id, floor, face_z, &under)));
+                        }
+                        Err(why) => {
+                            return Err(bad(
+                                cmd,
+                                format!(
+                                    "{} — and cutting it as the segments either side of each crossing was attempted and failed: {why}",
+                                    contour_depth_refusal(&id, floor, face_z, &under)
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            // The plan is what runs, so the plan is what is checked: an operation that
+            // reaches past the stock or the machine's Z travel never becomes part of the job. The
+            // refusal names the operation as well as the two numbers, because the row that asked
+            // for the cut is the row the operator has to change.
+            job.machine.check_plan(operation.min_z(), job.stock.size[2]).map_err(|v| bad(cmd, format!("`{id}`: {v}")))?;
+            // And it is checked against the region it was planned from. The planners build every
+            // path by offsetting that area inwards by the cutter radius, so this is a promise they
+            // keep by construction; saying it with the plan in hand is what turns "the cutter stays
+            // in the region" from a comment into a refusal. Only a narrowed operation pays for it.
+            if let Some(selection) = &picked
+                && cuts_inside(op.as_str())
+            {
+                let radius = job_tool.tool.diameter / 2.0;
+                // A rest pass is held to the region the **reference** was asked to clear, not to
+                // the grown site its own rings are planned in: the site exists only to give the
+                // planner a disc of room at a corner, and its traced boundary is a cell staircase
+                // whose offset chords sit a few microns inside the exact radius — a refusal over
+                // six microns on a path that never leaves the pocket.
+                let within = rest.as_ref().map_or(&selection.area, |r| &r.limit);
+                // A column of stock in a hole is bounded by the mouth's *traced* ring — a ring of
+                // chords, not a circle — and the offset that keeps the cutter inside it lands on the
+                // chords exactly, six microns shy on the Ø42.20 opening's 940-segment ring. The row
+                // cuts inside a void that no other row touches, so a micron beyond the chord is not
+                // an escape; a categorical one still is (t_b4be9a31).
+                let slack = if spec.region.as_ref().is_some_and(|r| r.column) { 2e-2 } else { 5e-3 };
+                if let Some(escape) = cam_core::select::cutter_escape(&operation, within, radius, slack) {
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "the plan for `{id}` leaves the region it was given: {escape:?}. The region is {:.3} mm² on `{}`'s \
+                             face {}; widen it (`region.loops`) or cut it with a smaller tool",
+                            selection.area.area().abs(),
+                            job.body,
+                            face_index
+                        ),
+                    ));
+                }
+            }
+            // The area this operation clears, for the rows after it: the region it was given, or —
+            // for an operation that clears none — nothing at all. A drill's holes and a trace's line
+            // are placed on their own, and claiming a box round them would claim material the cut
+            // does not take.
+            let area = match (&picked, op.as_str()) {
+                (_, "deburr") => Region::empty(),
+                (Some(s), _) => s.area.clone(),
+                (None, "drill" | "bore" | "trace") => Region::empty(),
+                // The region a row is credited with is the region it cut: on a level that is
+                // `cleared` (its hole mouths taken with the shelf), not the face's subtracted
+                // region — `take_material` reads this area, and the stock model it advances is what
+                // the next row's holes are measured from.
+                (None, "pocket" | "adaptive") => match (&level_credit, &level_kept, cleared_region) {
+                    // The ground the level leaves standing is **not** cleared, so it is not credited:
+                    // the carried stock tells the next setup the step is still there. Nor is the
+                    // apron the row was given to stand its cutter in — that ground belongs to the
+                    // level below and is cut by its own row.
+                    (Some(k), _, _) => k.clone(),
+                    (None, Some(c), _) => c.clone(),
+                    (None, None, _) => face_region.clone(),
+                },
+                (None, _) => face_region.clone(),
+            };
+            // **Why the cutter got in the way it did, one sentence per distinct descent.** A bore
+            // records one entry per hole (`cam_core::entry::EntryRecord`), and identical holes
+            // share a sentence — the count is said once rather than eight times. This is what the
+            // plan row's advisory prints, so "why did this hole plunge?" is answered by the plan
+            // that planned it, not by reading the program.
+            push_entry_notes(&mut notes, &operation);
+            Ok((
+                operation,
+                OpPlacement {
+                    face: face_index,
+                    face_z,
+                    region: placed,
+                    area,
+                    // **The ground this row was given**, which the coverage audit measures its own
+                    // path against — not the credited level, which includes mouths and aprons another
+                    // row owns.
+                    planned: match (&picked, op.as_str()) {
+                        (Some(s), _) => s.area.clone(),
+                        (None, "drill" | "bore" | "trace") => Region::empty(),
+                        _ => planned_region.clone().unwrap_or_else(|| face_region.clone()),
+                    },
+                    depth: floor,
+                    tabs: spec.tabs.as_ref().map(|_| tabs).flatten(),
+                    tab_keepouts: contour_tab_keepouts,
+                    rest: rest.as_ref().map(crate::cmd::cam_rest::RestNumbers::of),
+                    stock_to_leave,
+                    tool: job_tool.number,
+                    holes,
+                    bed_holes: bed.unwrap_or_default(),
+                    notes,
+                    edges: deburr_edges,
+                    nominal_feed: settings.feed,
+                },
+            ))
+        }
+        // **A leftover no mounted cutter can enter is declined by name, width and tool.** The
+        // planner's own refusal for a site it cannot put a ring in says "no viable entry" or names
+        // a region a few microns wide, which reads as a bug rather than as a rib the rack cannot
+        // take. When the rest pass has measured the leftover and it is narrower than the cutter the
+        // row runs, that measurement is the answer, and it is the one the operator can act on.
+        Err(e) => match rest.as_ref().and_then(crate::cmd::cam_rest::Rest::narrow_passage) {
+            Some(narrow) => Err(EngineError::Other(format!("`{id}`: {narrow}"))),
+            None => Err(EngineError::Other(format!("the CAM engine could not plan `{op}`: {e}"))),
+        },
+    }
+}
+
+/// **How an operation's cutter got into the material, said once per distinct descent.**
+///
+/// cam-core records the entry it planned — mode, circle, pitch, angle, turns, and the reason the
+/// other modes were refused (`cam_core::entry::EntryRecord`). An operation that cuts several
+/// identical holes records the same sentence several times, so the count goes in front of it
+/// (`8 holes: helixed …`) rather than eight near-identical lines. Operations that report no entry
+/// (everything but a bore, today) add nothing.
+fn push_entry_notes(notes: &mut Vec<String>, operation: &Operation) {
+    let mut seen: Vec<(String, usize)> = Vec::new();
+    for entry in &operation.entries {
+        match seen.iter_mut().find(|(said, _)| *said == entry.why) {
+            Some((_, n)) => *n += 1,
+            None => seen.push((entry.why.clone(), 1)),
+        }
+    }
+    for (why, n) in seen {
+        notes.push(if n > 1 { format!("{n} holes: {why}") } else { why });
+    }
+}
+
+/// **Diagnostic dump for a planned pocket**, enabled by `SC_CAM_POCKET_DEBUG`.
+///
+/// Answers the three questions a level pocket's gouge raises, in one run: what region the row was
+/// given (its loops, their nesting and their boxes), how much of that region the part's own surface
+/// stands above the floor on, and which of the planned cutting moves go below the part — split by
+/// whether the move is inside the region (the region is wrong) or outside it (the rings escaped).
+fn pocket_debug(
+    id: &str,
+    face: usize,
+    face_z: f64,
+    floor: f64,
+    region: &Region,
+    plain: Option<&Region>,
+    operation: &Operation,
+    part: Option<&cam_verify::Target>,
+    tool_radius: f64,
+    frame: (P2, f64),
+) {
+    let d = std::env::var_os("SC_CAM_POCKET_DEBUG").unwrap_or_default();
+    let floor_z = -floor;
+    eprintln!(
+        "POCKET `{id}` face {face} face_z {face_z:.3} floor {floor_z:.3} tool_r {tool_radius:.3} frame centre ({:.4}, {:.4}) top {:.4}",
+        frame.0.x, frame.0.y, frame.1
+    );
+    let mut out = String::new();
+    if let Some(plain) = plain {
+        out.push_str(&format!(
+            "  face's own region (before the level's mouths were decided): {} loops, area {:.3} mm²\n",
+            plain.loops().len(),
+            plain.area()
+        ));
+        for (i, l) in plain.loops().iter().enumerate() {
+            let mut lo = [f64::INFINITY, f64::INFINITY];
+            let mut hi = [f64::NEG_INFINITY, f64::NEG_INFINITY];
+            for p in l {
+                lo[0] = lo[0].min(p.x);
+                lo[1] = lo[1].min(p.y);
+                hi[0] = hi[0].max(p.x);
+                hi[1] = hi[1].max(p.y);
+            }
+            out.push_str(&format!(
+                "    face loop {}: n={} hole={} area {:.3} box x {:.2}..{:.2} y {:.2}..{:.2}\n",
+                i + 1,
+                l.len(),
+                plain.is_hole(i),
+                cam_core::geom::polygon_signed_area(l),
+                lo[0],
+                hi[0],
+                lo[1],
+                hi[1]
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "  region: {} loops, area {:.3} mm², bounds {:?}\n",
+        region.loops().len(),
+        region.area(),
+        region.bounds().map(|b| [b.min.x, b.min.y, b.max.x, b.max.y])
+    ));
+    for (i, l) in region.loops().iter().enumerate() {
+        let mut lo = [f64::INFINITY, f64::INFINITY];
+        let mut hi = [f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for p in l {
+            lo[0] = lo[0].min(p.x);
+            lo[1] = lo[1].min(p.y);
+            hi[0] = hi[0].max(p.x);
+            hi[1] = hi[1].max(p.y);
+        }
+        out.push_str(&format!(
+            "   loop {}: n={} hole={} area {:.3} box x {:.2}..{:.2} y {:.2}..{:.2}\n",
+            i + 1,
+            l.len(),
+            region.is_hole(i),
+            cam_core::geom::polygon_signed_area(l),
+            lo[0],
+            hi[0],
+            lo[1],
+            hi[1]
+        ));
+    }
+    let allowed = region.inflate(-tool_radius);
+    out.push_str(&format!("  allowed (region eroded by r): {} loops, area {:.3}\n", allowed.loops().len(), allowed.area()));
+    if let Some(part) = part {
+        // How much of the region the part stands above the floor on: a raster over the region's box
+        // at 0.5 mm, counting cells inside the region whose surface is over the floor.
+        if let Some(b) = region.bounds() {
+            let cell = 0.5;
+            let (mut inside, mut above, mut lowest) = (0usize, 0usize, f64::NEG_INFINITY);
+            let mut x = b.min.x;
+            while x <= b.max.x {
+                let mut y = b.min.y;
+                while y <= b.max.y {
+                    let p = P2::new(x, y);
+                    if region.contains(p) {
+                        inside += 1;
+                        let surf = part.at(x, y);
+                        if surf.is_finite() && surf > -floor + 1e-6 {
+                            // The part's surface stands at or above the pocket floor here: the cut
+                            // cannot take this cell without cutting material the part keeps.
+                            above += 1;
+                            lowest = lowest.max(surf);
+                        }
+                    }
+                    y += cell;
+                }
+                x += cell;
+            }
+            out.push_str(&format!(
+                "  part over the floor inside the region: {above}/{inside} cells ({:.3} mm²), highest such surface z {lowest:.3} (floor is z {:.3}, so {:.3} mm over it)\n",
+                above as f64 * cell * cell,
+                -floor,
+                lowest + floor
+            ));
+        }
+        // The cutting moves, against the part's own surface.
+        let mut n = 0usize;
+        let mut below_in = 0usize;
+        let mut below_out = 0usize;
+        let mut worst = (0.0_f64, [f64::NAN; 3]);
+        let mut worst_out = (0.0_f64, [f64::NAN; 3]);
+        for seg in &operation.segments {
+            if !seg.is_cut() {
+                continue;
+            }
+            let to = seg.to();
+            n += 1;
+            let surf = part.at(to[0], to[1]);
+            if !surf.is_finite() {
+                continue;
+            }
+            let into = surf - to[2];
+            if into > 0.025 {
+                if region.contains(P2::new(to[0], to[1])) {
+                    below_in += 1;
+                    if into > worst.0 {
+                        worst = (into, to);
+                    }
+                } else {
+                    below_out += 1;
+                    if into > worst_out.0 {
+                        worst_out = (into, to);
+                    }
+                }
+            }
+        }
+        out.push_str(&format!(
+            "  cutting moves {n}: below the part {below_in} inside the region, {below_out} outside it; worst inside {:.3} mm at {:?}, worst outside {:.3} mm at {:?}\n",
+            worst.0, worst.1, worst_out.0, worst_out.1
+        ));
+    } else {
+        out.push_str("  (no part surface in hand: nothing measured against the part)\n");
+    }
+    if let Some(escape) = cam_core::select::cutter_escape(operation, region, tool_radius, 5e-3) {
+        out.push_str(&format!("  escape against its own region: {escape:?}\n"));
+    } else {
+        out.push_str("  escape against its own region: none (the cutter stays in it)\n");
+    }
+    eprint!("{out}");
+    // The loops themselves, for a plot: `SC_CAM_POCKET_DUMP=/path/file.json` appends one record per
+    // operation this run plans.
+    if let Some(path) = std::env::var_os("SC_CAM_POCKET_DUMP") {
+        let loops: Vec<Vec<[f64; 2]>> = region
+            .loops()
+            .iter()
+            .map(|l| l.iter().map(|p| [p.x, p.y]).collect())
+            .collect();
+        let rec = serde_json::json!({
+            "id": id,
+            "face": face,
+            "face_z": face_z,
+            "floor": floor,
+            "loops": loops,
+            "holes": (0..region.loops().len()).map(|i| region.is_hole(i)).collect::<Vec<_>>(),
+            "tool_radius": tool_radius,
+        });
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            use std::io::Write as _;
+            let _ = writeln!(f, "{rec}");
+        }
+    }
+    if let Some(path) = d.to_str().and_then(|v| if v == "1" { None } else { Some(v.to_string()) }) {
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = f.write_all(out.as_bytes());
+        }
+    }
+}
+
+/// Plan one operation of a *proposed* plan onto a job, on the job's own face.
+///
+/// This is the call `cam.toolpath.add` makes, with the "another face" form unused, so a proposal
+/// and a hand-built operation cannot differ: `cam.plan` measures its operations through it, and
+/// `cam.plan.accept` puts them in the job through it. Same refusals, same plan, same program.
+pub(crate) fn plan_proposed(
+    job: &CamJob,
+    spec: &solidcraft_doc::cam::CamOperation,
+    stock: Option<&StockModel>,
+    part: Option<&cam_verify::Target>,
+    cmd: &'static str,
+) -> Result<(Operation, OpPlacement)> {
+    // No session, so no part to read: a proposal is *measured*, and the same operation is planned
+    // again through `cam.toolpath.add` or `cam.plan.accept` before it is cut, where the surface it
+    // would enter is in hand. `cam.plan` is not left guessing from that: it asks this refusal's own
+    // reader for the depth a contour may take (`cam::plan::contour_step_ceiling`), so the row it
+    // proposes is one the acceptance path takes at that very depth.
+    plan_operation(job, spec, None, None, part, stock, cmd)
+}
+
+/// Plan one operation of a *proposed* plan onto a job, on **the face the operation names**.
+///
+/// A level operation — a pocket on a shelf the machined face does not reach — carries its own
+/// `face`, and planning it against the job's face would cut the wrong surface at the right depth:
+/// the depth is measured from the top of the stock either way, so the numbers would look sane and
+/// the program would be wrong. This resolves the face exactly as `cam.toolpath.add` does, and is
+/// what `cam.plan` measures and `cam.plan.accept` installs.
+/// **The face a proposed operation cuts, resolved the way the acceptance path resolves it.**
+///
+/// A level row names a `face` and no `region`, and both `cam.plan` and `cam.plan.accept` rebuild
+/// its region from that face. They must rebuild it from **the same reading of the face**: the
+/// planner's own `operation_face_with` (used to enumerate a level) and this resolution fill a
+/// through-mouth differently, which left a level row measured over 1884.95 mm² and accepted over
+/// 1963.48 mm² on the twin-sided fixture — a Ø10 mouth's own 78.54 mm² (t_67e2f95c). So this is
+/// one function, called by [`plan_proposed_on_face`] for every row it plans and by
+/// `cam_plan::blank_levels` for the region it measures a level clear on.
+pub(crate) fn face_area_of(
+    s: &Session,
+    job: &CamJob,
+    spec: &solidcraft_doc::cam::CamOperation,
+    cmd: &'static str,
+) -> Result<Option<FaceArea>> {
+    // A **facing** pass is the one operation that names no face: it skims the whole footprint of
+    // the blank, so there is no area to resolve and asking for one is refused by name ("it cannot
+    // be planned on another face"). On side B its skim and its place come from the setup's own view
+    // of the job, which `cam.plan` planned it through.
+    if spec.op.trim().eq_ignore_ascii_case("face") && !job.is_rotary() {
+        Ok(None)
+    } else if spec.setup == 0 && !job.is_rotary() {
+        // Side A of a flat job: the number, where it is the job's own face, is the job's own face —
+        // see [`named_face_area`], which is what makes an operation's view add itself back.
+        named_face_area(s, job, spec.face, cmd)
+    } else {
+        let body = body_for_setup(s, job, spec.setup, cmd)?;
+        Ok(Some(operation_area_on(&body, job, spec.face, cmd)?))
+    }
+}
+
+/// Plan one operation of a *proposed* plan onto a job, on **the face the operation names**.
+///
+/// A level operation — a pocket on a shelf the machined face does not reach — carries its own
+/// `face`, and planning it against the job's face would cut the wrong surface at the right depth:
+/// the depth is measured from the top of the stock either way, so the numbers would look sane and
+/// the program would be wrong. This resolves the face exactly as `cam.toolpath.add` does
+/// ([`face_area_of`]), and is what `cam.plan` measures and `cam.plan.accept` installs.
+pub(crate) fn plan_proposed_on_face(
+    s: &Session,
+    job: &CamJob,
+    spec: &solidcraft_doc::cam::CamOperation,
+    stock: Option<&StockModel>,
+    cmd: &'static str,
+) -> Result<(Operation, OpPlacement)> {
+    // **The face is read off the part as that setup leaves it.** A side-B operation names the face
+    // of the turned-over part; resolving it on the body the world holds would plan the cut against
+    // the surface that is now underneath — the right face index, the wrong surface, and a depth
+    // measured from the wrong side. Side A (and every rotary index) takes the same path the
+    // planner and `cam.toolpath.add` take, so an accepted row cuts where it was proposed.
+    let elsewhere = face_area_of(s, job, spec, cmd)?;
+    // The surface this operation would cut, for the same refusal `cam.toolpath.add` makes: a
+    // proposal that `cam.plan.accept` installs must be one the planner would accept by hand.
+    let part = part_under(s, job, spec.setup, spec.cell, cmd);
+    let cleared = cleared_elsewhere(s, job, spec, elsewhere.as_ref(), stock, cmd);
+    match plan_operation(job, spec, elsewhere.as_ref(), cleared.as_ref(), part.as_ref(), stock, cmd) {
+        Ok(v) => Ok(v),
+        // **A region cut back to the leftover is only taken when it still plans.** Taking out the
+        // ground the rows ahead opened can leave a sliver, or a passage the row's own cutter cannot
+        // enter where the face let it ride in, and a proposal that the planner itself refuses is
+        // worse than one that re-passes some air. The unclipped reading is the row's own feature,
+        // so that is the fallback — and it is the behaviour this build had before the clip existed.
+        Err(first) if cleared.is_some() => {
+            let full = cleared_elsewhere(s, job, spec, elsewhere.as_ref(), None, cmd);
+            if full.is_some() {
+                plan_operation(job, spec, elsewhere.as_ref(), full.as_ref(), part.as_ref(), stock, cmd).map_err(|_| first)
+            } else {
+                Err(first)
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The whole tool, as the stack of sections a keep-out is tested against: the cutter from the tip
+/// to the end of the flutes, the shank above that, the collet and holder above that.
+///
+/// The planner routes with this and `cam.verify` judges with the same stack — `program_of` fills
+/// `ToolDims` from the same tool and `sections` builds it the same way — so a move routed clear is
+/// a move the check calls clear. Both use the machine's own measured nose when its profile carries
+/// one (`spindle.holder`: the collar, the cartridge boss and the head), and the widest collet the
+/// spindle takes as a **lower bound** on the nut when it does not.
+pub(crate) fn envelope_of(t: &JobTool, machine: &MachineProfile) -> Vec<cam_keepout::Section> {
+    let radius = t.tool.diameter / 2.0;
+    // The shank is the shank: a router bit's head hangs below a narrower neck, and widening it to
+    // the cutter here — as this did — routed the bit as a head-diameter peg standing on its own
+    // flutes, keeping it out of slots it fits. `cam.verify` fills its stack from the same tool and
+    // made the same mistake; both read the row now.
+    let shank = t.shank / 2.0;
+    let holder = (machine.spindle.max_shank_dia / 2.0).max(shank);
+    let valid = |v: Option<f64>| v.filter(|f| f.is_finite() && *f > 0.0);
+    // The machine's own nose when its profile carries one: the same collar, cartridge boss and
+    // head block `cam.verify` sweeps, so a region the planner clears is a region the check clears.
+    // A profile with none falls back to the widest collet's cylinder, as the check does.
+    ToolAssembly::of_held(
+        Geometry {
+            number: t.number,
+            cutter: radius,
+            shank,
+            holder,
+            flute: valid(t.flute_length),
+            overall: valid(t.overall_length),
+            tip: cam_assembly::Tip::Flat,
+            tip_angle: None,
+            tip_diameter: None,
+        },
+        machine.spindle.holder.as_ref(),
+    )
+    .sections()
+    .to_vec()
+}
+
+/// Whether an operation clears the inside of the area it is given.
+///
+/// A pocket and an adaptive path do by definition; a contour cuts from the inside only when it was
+/// asked for the inside, and from the outside it runs round the profile in the material *around*
+/// it. Those are the cases where "inside the region" is the wrong test.
+pub(super) fn cuts_inside(op: &str) -> bool {
+    matches!(op, "pocket" | "adaptive" | "rest")
+}
+
+/// The face's round holes: centre and finished diameter, in the stock frame.
+///
+/// A drill and a bore only cut round holes, so a loop that is not a circle is not one they can
+/// cut — and saying so is better than plunging a drill into a slot. Roundness is judged from the
+/// loop's own points: all of them sit within 2 % of the loop's mean radius (or 0.02 mm, whichever
+/// is larger) of one centre. A chained circle from a tessellated hole passes easily; a slot or an
+/// oval does not.
+pub(super) fn round_holes(region: &Region, face: usize, body: &str, cmd: &'static str) -> Result<Vec<Hole>> {
+    let loops: Vec<&[P2]> = region.loops().iter().enumerate().filter(|(i, _)| region.is_hole(*i)).map(|(_, l)| l.as_slice()).collect();
+    round_holes_of(&loops, face, body, cmd)
+}
+
+/// The round holes of a list of loops, refusable by name.
+pub(super) fn round_holes_of(loops: &[&[P2]], face: usize, body: &str, cmd: &'static str) -> Result<Vec<Hole>> {
+    let mut holes = Vec::new();
+    for points in loops {
+        let Some(hole) = circle_of(points) else {
+            let c = centroid(points);
+            return Err(bad(
+                cmd,
+                format!(
+                    "face {face} of `{body}` has a hole at ({:.2}, {:.2}) that is not round ({} points, mean radius {:.2} mm): a drill and a bore cut round \
+                     holes, so cut this one with `pocket` or `contour`",
+                    c.x,
+                    c.y,
+                    points.len(),
+                    mean_radius(points, c)
+                ),
+            ));
+        };
+        holes.push(hole);
+    }
+    if holes.is_empty() {
+        return Err(bad(
+            cmd,
+            format!("face {face} of `{body}` has no hole to cut: `drill` and `bore` machine the round holes of the face they are planned on"),
+        ));
+    }
+    Ok(holes)
+}
+
+/// The holes a `drill` or a `bore` cuts when it is narrowed: the ones the region holds, of the
+/// diameter it names, or both.
+///
+/// A face can carry more than one hole size — the E13g head floor has Ø2.500 and Ø3.400 side by
+/// side — and one bit cannot cut both. Naming the diameter is what splits that face into two
+/// operations, each with the bit it takes; a region narrows it the same way, by *where* the holes
+/// are instead of how big they are. Both end in this one list, so "the Ø3.4 holes" and "the holes
+/// inside loop 2" cannot disagree.
+pub(super) fn narrowed_holes(
+    loops: &cam_core::select::Loops,
+    picked: Option<&cam_core::select::Selection>,
+    diameter: Option<f64>,
+    face: usize,
+    body: &str,
+    cmd: &'static str,
+) -> Result<Vec<Hole>> {
+    let ordinals: Vec<usize> = match picked {
+        Some(s) => s.holes.clone(),
+        None => loops.holes(),
+    };
+    let mut holes: Vec<Hole> = Vec::new();
+    let mut seen: Vec<f64> = Vec::new();
+    for i in ordinals {
+        let Some(points) = loops.loop_at(i) else { continue };
+        let Some(hole) = circle_of(points) else {
+            // Without a diameter filter a hole that is not round is refused by name; with one it
+            // is simply not a hole of that size, and the refusal would be about the wrong hole.
+            if diameter.is_some() {
+                continue;
+            }
+            let c = centroid(points);
+            return Err(bad(
+                cmd,
+                format!(
+                    "face {face} of `{body}` has a hole at ({:.2}, {:.2}) that is not round ({} points, mean radius {:.2} mm): a drill and a bore cut round \
+                     holes, so cut this one with `pocket` or `contour`",
+                    c.x,
+                    c.y,
+                    points.len(),
+                    mean_radius(points, c)
+                ),
+            ));
+        };
+        if !seen.iter().any(|d| (d - hole.diameter).abs() <= DRILL_MATCH_MM) {
+            seen.push(hole.diameter);
+        }
+        if let Some(want) = diameter
+            && (hole.diameter - want).abs() > DRILL_MATCH_MM
+        {
+            continue;
+        }
+        holes.push(hole);
+    }
+    if holes.is_empty() {
+        seen.sort_by(f64::total_cmp);
+        let sizes = if seen.is_empty() { "none".to_string() } else { seen.iter().map(|d| format!("Ø{d:.3}")).collect::<Vec<_>>().join(", ") };
+        let why = match (diameter, picked.is_some()) {
+            (Some(want), _) => format!("no hole of this operation is Ø{want:.3} mm within {DRILL_MATCH_MM} mm (the holes it can see are {sizes})"),
+            (None, true) => format!("the region this operation targets holds no round hole to cut (the face's holes are {sizes})"),
+            (None, false) => format!("it has no hole to cut (the face's holes are {sizes})"),
+        };
+        return Err(bad(cmd, format!("face {face} of `{body}`: {why}")));
+    }
+    Ok(holes)
+}
+
+/// The holes a `drill` or a `bore` cuts when the row **states** them, mm in the job's stock frame.
+///
+/// The face's loop set is not the only place a hole can be drawn: a countersink's Ø2.2 neck is a
+/// cylinder face under the mouth's wall and appears as no loop at all, so a row that owes that
+/// column can only name it. The list is taken as given — [`CamOperation::holes`] is checked where
+/// the row enters the job (finite centres, positive diameters, and one answer to which holes) —
+/// and each hole is otherwise an ordinary hole: a `drill` is matched to its bit and a `bore` to a
+/// cutter that fits, exactly as one read off a loop.
+pub(super) fn stated_holes(spec: &solidcraft_doc::cam::CamOperation) -> Vec<Hole> {
+    spec.holes
+        .iter()
+        .map(|h| Hole { centre: P2::new(h.at[0], h.at[1]), diameter: h.diameter })
+        .collect()
+}
+
+/// The mean point of a loop.
+pub(super) fn centroid(points: &[P2]) -> P2 {
+    let n = points.len().max(1);
+    let (mut sx, mut sy) = (0.0, 0.0);
+    for p in points {
+        sx += p.x;
+        sy += p.y;
+    }
+    P2::new(sx / n as f64, sy / n as f64)
+}
+
+/// The mean distance of a loop's points from a centre, mm.
+pub(super) fn mean_radius(points: &[P2], centre: P2) -> f64 {
+    if points.is_empty() {
+        return 0.0;
+    }
+    points.iter().map(|p| p.dist(centre)).sum::<f64>() / points.len() as f64
+}
+
+/// A loop as a round hole, or `None` when it is not one.
+pub(crate) fn circle_of(points: &[P2]) -> Option<Hole> {
+    if points.len() < 8 {
+        return None;
+    }
+    let centre = centroid(points);
+    let r = mean_radius(points, centre);
+    if !r.is_finite() || r <= 0.0 {
+        return None;
+    }
+    let tol = (r * 0.02).max(0.02);
+    if points.iter().any(|p| (p.dist(centre) - r).abs() > tol) {
+        return None;
+    }
+    Some(Hole { centre, diameter: 2.0 * r })
+}
+
+/// ---------------------------------------------------------------- drilling: bit to hole
+
+/// How far a drill bit may sit from the hole it is asked to drill, mm.
+///
+/// A model hole is drawn at the drawing's size, which is rarely a bit's exact size — 1/8 in is
+/// Ø3.175 and a drawing often rounds it to Ø3.2. A bit within 0.05 mm of the hole cuts it; a wider
+/// gap is either a bit that would leave the hole undersize or one that would not enter it, and
+/// both are refused by name rather than drilled.
+pub(crate) const DRILL_MATCH_MM: f64 = 0.05;
+
+/// Whether a bit is the size of a hole: within [`DRILL_MATCH_MM`]. This is the **one** notion of a
+/// match in the workspace — the refusal here, the diameter filter, the plan's choice of bit and the
+/// drill card's tests all ask this question, so "within 0.05 mm" cannot mean two things.
+pub(crate) fn bit_matches(bit: f64, hole: f64) -> bool {
+    (bit - hole).abs() <= DRILL_MATCH_MM
+}
+
+/// Refuse a `drill` whose bit does not cut the holes it was pointed at.
+///
+/// Every hole is judged, and a mismatch is named with the diameters that would fit: a hole a bit
+/// in this job does cut says which pocket (`T4 is Ø5 and is in this job`), and one no bit cuts says
+/// the nearest there are (`nearest Ø4, Ø6`). Nothing is skipped silently: an operation is either
+/// wholly drilled by its own bit or refused.
+pub(super) fn match_holes_to_drill(job: &CamJob, tool: &JobTool, face: usize, holes: &[Hole], cmd: &'static str) -> Result<()> {
+    let bit = tool.tool.diameter;
+    let mut wrong: Vec<String> = Vec::new();
+    for hole in holes {
+        if bit_matches(bit, hole.diameter) {
+            continue;
+        }
+        // A bit the job already holds for this hole: the fix is a second operation, not a new tool.
+        let held = job.tools.iter().find(|t| t.tool.kind == cam_core::ToolType::Drill && (t.tool.diameter - hole.diameter).abs() <= DRILL_MATCH_MM);
+        wrong.push(match held {
+            Some(t) => format!(
+                "the {} hole at ({:.2}, {:.2}) is not T{}'s {}: T{} is {} and is in this job — plan this one with `tool: {}`",
+                dia_text(hole.diameter),
+                hole.centre.x,
+                hole.centre.y,
+                tool.number,
+                dia_text(bit),
+                t.number,
+                dia_text(t.tool.diameter),
+                t.number
+            ),
+            None => format!(
+                "the {} hole at ({:.2}, {:.2}) has no tool: T{} is {}, and a drill cuts only the hole its own diameter — nearest {}",
+                dia_text(hole.diameter),
+                hole.centre.x,
+                hole.centre.y,
+                tool.number,
+                dia_text(bit),
+                nearest_drills(job, hole.diameter, tool.number, 2)
+            ),
+        });
+    }
+    if wrong.is_empty() {
+        return Ok(());
+    }
+    Err(bad(
+        cmd,
+        format!(
+            "drill: face {face} of `{}` cannot be drilled with T{} ({}): {}. Give the operation a bit of the hole's size, or cut the hole with `bore` and a cutter smaller than it",
+            job.body,
+            tool.number,
+            dia_text(bit),
+            wrong.join("; ")
+        ),
+    ))
+}
+
+/// A diameter the way a drawing and an operator say it: `Ø5`, `Ø3.175` — three decimals at most,
+/// no trailing zeros.
+pub(crate) fn dia_text(d: f64) -> String {
+    let mut s = format!("{d:.3}");
+    while s.ends_with('0') {
+        s.pop();
+    }
+    if s.ends_with('.') {
+        s.pop();
+    }
+    format!("Ø{s}")
+}
+
+/// The drill diameters nearest a hole, from the job's pockets and the library, as
+/// `Ø4 (T3), Ø6 (T2)` — what a refusal offers instead of a bare "no tool".
+pub(crate) fn nearest_drills(job: &CamJob, dia: f64, skip: i64, limit: usize) -> String {
+    let mut found: Vec<(f64, Option<i64>)> = Vec::new();
+    for t in &job.tools {
+        if t.tool.kind == cam_core::ToolType::Drill && t.number != skip {
+            found.push((t.tool.diameter, Some(t.number)));
+        }
+    }
+    if let Ok(lib) = crate::tool_library::library() {
+        for t in lib.tools.iter().filter(|t| t.kind == crate::tool_library::ToolKind::Drill) {
+            if let Some(d) = t.diameter
+                && !found.iter().any(|(have, _)| (have - d).abs() <= 1e-6)
+            {
+                found.push((d, None));
+            }
+        }
+    }
+    found.retain(|(d, _)| d.is_finite() && *d > 0.0);
+    found.sort_by(|a, b| (a.0 - dia).abs().partial_cmp(&(b.0 - dia).abs()).unwrap_or(std::cmp::Ordering::Equal));
+    let list: Vec<String> = found
+        .into_iter()
+        .take(limit)
+        .map(|(d, slot)| match slot {
+            Some(n) => format!("{} (T{n})", dia_text(d)),
+            None => format!("{} (library)", dia_text(d)),
+        })
+        .collect();
+    if list.is_empty() { "none in the library".to_string() } else { list.join(", ") }
+}
+
+/// The plate holes a `drill` operation cuts, resolved against the machine's own bed table.
+///
+/// This is the whole point of the operation: the operator picks the id printed beside a hole on
+/// the table (`P3`), and the position comes from the machine profile's own `bed.holes` — never
+/// from a number retyped into the job, so a plate that is measured again moves the drill with it.
+/// The stock frame is the blank's whose centre sits at `blank.centre` on the plate.
+///
+/// A repeated id is refused rather than drilled twice: two entries for one hole is one hole and a
+/// question about intent, and a drill bit returns to the same spot cutting air.
+pub(super) fn bed_hole_drills(job: &CamJob, spec: &solidcraft_doc::cam::CamOperation, cmd: &'static str) -> Result<Vec<PlacedBedHole>> {
+    let bed = &job.machine.bed.holes;
+    if bed.is_empty() {
+        return Err(bad(
+            cmd,
+            format!(
+                "the {} profile publishes no measured bed holes, so there is nothing on the plate to drill: pick the holes on the part's face instead",
+                job.machine.id
+            ),
+        ));
+    }
+    let Some(default) = spec.depth else {
+        return Err(bad(
+            cmd,
+            "a `drill` of the machine's plate holes needs `depth`: the floor of every hole in mm below the top of the stock. \
+             Give one depth for the selection, and a hole that lands on a step its own `{\"id\": \"P3\", \"depth\": 6}`",
+        ));
+    };
+    let mut resolved: Vec<PlacedBedHole> = Vec::with_capacity(spec.bed_holes.len());
+    for want in &spec.bed_holes {
+        let id = want.id.trim();
+        if id.is_empty() {
+            return Err(bad(cmd, "a `bed_holes` entry names no hole: give the id printed on the plate, e.g. \"P3\""));
+        }
+        if resolved.iter().any(|h| h.id.eq_ignore_ascii_case(id)) {
+            return Err(bad(cmd, format!("`{id}` is in the selection twice: a plate hole is drilled once")));
+        }
+        let hole = bed.iter().find(|h| h.id.eq_ignore_ascii_case(id)).ok_or_else(|| {
+            let ids = bed.iter().map(|h| h.id.as_str()).collect::<Vec<_>>().join(", ");
+            bad(cmd, format!("`{id}` is not a hole of the {} plate: its holes are {ids}", job.machine.id))
+        })?;
+        let depth = want.depth.unwrap_or(default);
+        if !depth.is_finite() || depth <= 0.0 {
+            return Err(bad(
+                cmd,
+                format!("hole {} has a depth of {depth} mm: a floor is a positive number of millimetres below the top of the stock", hole.id),
+            ));
+        }
+        job.machine.check_depth(depth, job.stock.size[2]).map_err(|v| bad(cmd, format!("hole {}: {v}", hole.id)))?;
+        resolved.push(PlacedBedHole {
+            id: hole.id.clone(),
+            // The plate's own frame (front-left corner) into the job's (X and Y on the blank's
+            // centre), which is where every move in this file is.
+            at: [hole.x - job.blank.centre[0], hole.y - job.blank.centre[1]],
+            depth,
+            bore: hole.d,
+        });
+    }
+    Ok(resolved)
+}
+
+/// The peck depth a hole of `depth` wants from `tool` in a job that states `material`, mm, or
+/// `None` when one plunge is enough.
+///
+/// The bite is the material's, held to the cutter's own capacity:
+///
+/// * a stated aluminium takes one drill diameter ([`PECK_ALUMINIUM_DIAMETERS`]) between full
+///   retracts,
+/// * a stated plastic three ([`PECK_PLASTIC_DIAMETERS`]),
+/// * either is capped at [`PECK_FLUTE_FRACTION`] of the flute, because the chip still has to fit in
+///   the flutes that carry it out,
+/// * and a job that states no material — or one this build has no rule for — gets exactly the rule
+///   this planner had before it read the material: half the flute.
+///
+/// The peck is then chosen so the floor is reached in **whole** pecks: an 8 mm hole on a 12 mm
+/// flute is two 4 mm pecks, not a 6 mm one and a 2 mm one. A hole no deeper than one bite is not
+/// pecked at all — one plunge is genuinely enough, and the retract would only cost time.
+pub(super) fn auto_peck(tool: &Tool, depth: f64, material: &str) -> Option<Peck> {
+    let flute = tool.flute_length;
+    let diameter = tool.diameter;
+    if !(flute.is_finite() && flute > 0.0 && depth.is_finite() && depth > 0.0) {
+        return None;
+    }
+    let rule = peck_rule(material);
+    // The flute is the ceiling whatever the material says: a bite that does not fit in the flutes
+    // packs them, which is the failure the rule exists to prevent.
+    let flute_bite = flute * PECK_FLUTE_FRACTION;
+    let diameter = if diameter.is_finite() && diameter > 0.0 { diameter } else { f64::NAN };
+    let bite = match rule {
+        PeckRule::Aluminium => (diameter * PECK_ALUMINIUM_DIAMETERS).min(flute_bite),
+        PeckRule::Plastic => (diameter * PECK_PLASTIC_DIAMETERS).min(flute_bite),
+        // No material stated, or one with no peck rule of its own: the flute is all there is, and
+        // this is exactly the number this planner produced before it read the material at all.
+        PeckRule::NoMaterial | PeckRule::OtherMaterial => flute_bite,
+    };
+    // A diameter the setup does not state leaves a NaN bite, which no depth can exceed: the
+    // honest answer is "no material rule to apply" and the flute's own bite instead.
+    let bite = if bite.is_finite() { bite } else { flute_bite };
+    if depth <= bite + 1e-9 {
+        return None;
+    }
+    let pecks = (depth / bite).ceil().max(1.0);
+    Some(Peck { depth: depth / pecks, pecks, rule, bite })
+}
+
+/// Which rule chose a peck, so the operation's row can say so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PeckRule {
+    /// A stated aluminium alloy: one drill diameter per bite ([`PECK_ALUMINIUM_DIAMETERS`]).
+    Aluminium,
+    /// A stated plastic: three drill diameters per bite ([`PECK_PLASTIC_DIAMETERS`]).
+    Plastic,
+    /// The job states no material at all: the flute-length rule, unchanged.
+    NoMaterial,
+    /// A stated material this build has no peck rule for (brass, hardwood, …): the flute-length
+    /// rule, and the row names the material so the operator knows why.
+    OtherMaterial,
+}
+
+/// The peck a hole wants: how deep one peck goes, how many whole pecks reach the floor, and the
+/// rule that chose them.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Peck {
+    /// Depth of one peck, mm.
+    pub depth: f64,
+    /// How many whole pecks reach the floor (a whole number, carried as a float: a depth this
+    /// build cannot count then needs no clamping, and the row prints it with no decimals).
+    pub pecks: f64,
+    /// The rule that chose it.
+    pub rule: PeckRule,
+    /// The bite that rule allows, mm, after the flute's own ceiling is applied.
+    pub bite: f64,
+}
+
+/// The peck rule a job's stated material selects.
+///
+/// The material is what decides whether a peck clears the hole, so it is read by the same keyword
+/// families `cam_verify::band_for` reads its chip-load bands from: `aluminum_6061`, `ALUMINIUM` and
+/// `7075` are aluminium; `acrylic`, `delrin`, `pom`, `hdpe`, `petg`, `polycarbonate`, `pvc`,
+/// `vinyl`, `abs` and `cpvc` are plastic. Everything else — a material with no rule (brass,
+/// hardwood) and a blank that states none at all — keeps the rule this planner had before it read
+/// the material.
+///
+/// **No material is assumed.** A job that names none is not treated as an aluminium job: the row
+/// says the flute-length rule chose the peck, which is exactly the number this build produced
+/// before a material was read.
+fn peck_rule(material: &str) -> PeckRule {
+    let m = material.trim().to_ascii_lowercase();
+    if m.is_empty() {
+        PeckRule::NoMaterial
+    } else if m.contains("alumin") || m.contains("6061") || m.contains("7075") {
+        PeckRule::Aluminium
+    } else if ["plastic", "acryl", "delrin", "pom", "hdpe", "petg", "polycarbon", "polycarb", "pvc", "vinyl", "abs", "cpvc"]
+        .iter()
+        .any(|k| m.contains(k))
+    {
+        PeckRule::Plastic
+    } else {
+        PeckRule::OtherMaterial
+    }
+}
+
+/// What the operation's row says about the peck that was chosen: the depth, how many whole pecks
+/// reach the floor, the bite, and **which rule chose it** with the number that rule is.
+fn peck_note(tool: &Tool, depth: f64, material: &str, peck: &Peck) -> String {
+    let flute = tool.flute_length;
+    let ceiling = flute * PECK_FLUTE_FRACTION;
+    let (rule, wanted) = match peck.rule {
+        PeckRule::Aluminium => (
+            "the aluminium rule: one drill diameter of bite before a full retract, because aluminium's chips \
+             are long, continuous and pack the flutes instead of breaking"
+                .to_string(),
+            tool.diameter * PECK_ALUMINIUM_DIAMETERS,
+        ),
+        PeckRule::Plastic => (
+            format!(
+                "the plastic rule: {PECK_PLASTIC_DIAMETERS:.0} × Ø{:.3} mm of bite before the drill is drawn right \
+                 out, because a softened plastic chip welds back onto the wall if it is left in the hole",
+                tool.diameter
+            ),
+            tool.diameter * PECK_PLASTIC_DIAMETERS,
+        ),
+        PeckRule::NoMaterial => {
+            ("the flute-length rule, the job stating no material: a hole deeper than half the flute is pecked".to_string(), ceiling)
+        }
+        PeckRule::OtherMaterial => (
+            format!(
+                "the flute-length rule, because the job's material `{}` has no peck rule of its own: a hole deeper \
+                 than half the flute is pecked",
+                material.trim()
+            ),
+            ceiling,
+        ),
+    };
+    let bite = if (wanted - peck.bite).abs() <= 1e-9 {
+        format!("{wanted:.3} mm of bite")
+    } else {
+        format!("{wanted:.3} mm of bite asked and {:.3} mm taken, the half-flute ceiling being {ceiling:.3} mm", peck.bite)
+    };
+    format!("peck {:.3} mm: {:.0} whole pecks to the {:.3} mm floor, {bite} — {rule}", peck.depth, peck.pecks, depth)
+}
+
+/// Plan one `drill` over plate holes: one drill per hole, no canned cycle, at each hole's own floor.
+///
+/// Holes at the same floor are one `DrillRequest` (the planner orders them nearest-first and hops
+/// between them at `safe_z`); a hole with its own depth is a second pass, which is why the segments
+/// are merged into one operation instead of emitting an operation per depth.
+///
+/// The peck each floor gets is the caller's when they named one, and otherwise [`auto_peck`]'s for
+/// **the job's material** — so the same hole is pecked differently in plastic and in aluminium. The
+/// sentence saying which rule chose it is appended to `notes`, which is what the operation's row
+/// and the reply print.
+pub(super) fn plan_bed_drill(
+    id: &str,
+    tool: &Tool,
+    settings: Settings,
+    bed: &[PlacedBedHole],
+    material: &str,
+    peck: Option<f64>,
+    notes: &mut Vec<String>,
+) -> std::result::Result<Operation, cam_core::Error> {
+    let mut groups: Vec<(f64, Vec<P2>)> = Vec::new();
+    for hole in bed {
+        match groups.iter_mut().find(|(depth, _)| (*depth - hole.depth).abs() <= 1e-9) {
+            Some((_, centres)) => centres.push(P2::new(hole.at[0], hole.at[1])),
+            None => groups.push((hole.depth, vec![P2::new(hole.at[0], hole.at[1])])),
+        }
+    }
+    let mut merged: Option<Operation> = None;
+    for (depth, centres) in groups {
+        let mut req = DrillRequest::new(id, tool, settings, &centres, -depth);
+        // Every peck clears the hole completely: the drill comes back to the job's `safe_z`, not
+        // one peck above the last bite. This is the mode the material rules below are written for —
+        // a plastic chip that is only broken off and left in the hole welds back onto the wall, and
+        // an aluminium chip packs the flutes — and it is what `cam_tests` asserts on the planned
+        // program and again on the text read back from the posted file. Spelled out rather than
+        // left to `PeckMode::default()`, so a change of default cannot quietly weaken the cycle.
+        req.peck_mode = cam_core::ops::drill::PeckMode::FullRetract;
+        // The rule is the material's when the caller named no peck: a hole is pecked because of
+        // what it is in, not only because of how long the drill's flutes are.
+        match peck {
+            Some(given) => req.peck = Some(given),
+            None => {
+                if let Some(chosen) = auto_peck(tool, depth, material) {
+                    req.peck = Some(chosen.depth);
+                    notes.push(peck_note(tool, depth, material, &chosen));
+                }
+            }
+        }
+        let planned = cam_core::ops::drill::plan(&req)?;
+        match &mut merged {
+            None => merged = Some(planned),
+            Some(first) => first.segments.extend(planned.segments),
+        }
+    }
+    merged.ok_or_else(|| cam_core::Error::geometry(format!("{id}: a `drill` of the machine's plate names no hole")))
+}
+
+/// The first selected plate hole that does not land on the blank, with the operation that drills
+/// it: `(operation id, hole)`.
+///
+/// A mounting hole is only a hole if the blank covers it. A selected hole outside the blank's
+/// footprint would plunge the drill into the plate — or the air beside the blank — so the check is
+/// made before a program is written, and it names the hole by the id on the table so the operator
+/// can find the one that is wrong.
+pub(super) fn bed_hole_off_stock(job: &CamJob) -> Option<(String, PlacedBedHole)> {
+    let [half_x, half_y] = [job.stock.size[0] / 2.0, job.stock.size[1] / 2.0];
+    for op in &job.operations {
+        let Some(place) = job.placement.get(op.id.as_str()) else { continue };
+        for hole in &place.bed_holes {
+            if hole.at[0].abs() > half_x + 1e-6 || hole.at[1].abs() > half_y + 1e-6 {
+                return Some((op.id.clone(), hole.clone()));
+            }
+        }
+    }
+    None
+}
+
+/// The pieces of a hand-authored path, as the planner's own geometry.
+///
+/// This is the one place a `trace`'s line is read, so the numbers are held here rather than in the
+/// planner: a radius that is not positive, a sweep of nothing, a coordinate that is not a number —
+/// each is refused by piece, in the words of the field that carries it, instead of becoming a
+/// degenerate cut the engine would have to guess about.
+fn trace_path(id: &str, pieces: &[solidcraft_doc::cam::CamPathPiece], cmd: &'static str) -> Result<Vec<Prim>> {
+    use solidcraft_doc::cam::CamPathPiece;
+    let mut out: Vec<Prim> = Vec::with_capacity(pieces.len());
+    for (i, piece) in pieces.iter().enumerate() {
+        let n = i + 1;
+        let prim = match piece {
+            CamPathPiece::Line { from, to } => {
+                for (which, xy) in [("from", from), ("to", to)] {
+                    if !xy[0].is_finite() || !xy[1].is_finite() {
+                        return Err(bad(cmd, format!("{id}: path[{i}].{which} is [{}, {}], which is not a point in the stock frame", xy[0], xy[1])));
+                    }
+                }
+                if (from[0] - to[0]).abs() < 1e-9 && (from[1] - to[1]).abs() < 1e-9 {
+                    return Err(bad(
+                        cmd,
+                        format!("{id}: path[{i}] is a line from [{}; {}] to the same point, so there is nothing to cut", from[0], from[1]),
+                    ));
+                }
+                Prim::line(P2::new(from[0], from[1]), P2::new(to[0], to[1]))
+            }
+            CamPathPiece::Arc { centre, radius, start_deg, sweep_deg } => {
+                if !centre[0].is_finite() || !centre[1].is_finite() {
+                    return Err(bad(cmd, format!("{id}: path[{i}].centre is not a point in the stock frame")));
+                }
+                if !radius.is_finite() || *radius <= 1e-6 {
+                    return Err(bad(cmd, format!("{id}: path[{i}].radius is {radius}, and an arc's radius is a positive number of millimetres")));
+                }
+                if !sweep_deg.is_finite() || sweep_deg.abs() < 1e-9 || sweep_deg.abs() > 360.0 + 1e-9 {
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "{id}: path[{i}].sweep_deg is {sweep_deg}: an arc sweeps more than nothing and no more than a full \
+                             turn (use a negative sweep for clockwise)"
+                        ),
+                    ));
+                }
+                if !start_deg.is_finite() {
+                    return Err(bad(cmd, format!("{id}: path[{i}].start_deg is not an angle")));
+                }
+                Prim::Arc(Arc::new(P2::new(centre[0], centre[1]), *radius, start_deg.to_radians(), sweep_deg.to_radians()))
+            }
+        };
+        // The pieces have to meet: a trace is one path, and a gap between two of its pieces would
+        // be a feed move across material the plan does not describe. The planner refuses it too —
+        // this says which piece, by index, before the job holds it.
+        if let Some(prev) = out.last() {
+            let gap = prev.end().dist(prim.start());
+            if gap > 1e-3 {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "{id}: path[{i}] starts {gap:.3} mm from where path[{}] ends — a trace is one path, so its pieces \
+                         have to meet end to start (index {n} counting from 1). Reorder them, or cut them as two operations",
+                        i - 1
+                    ),
+                ));
+            }
+        }
+        out.push(prim);
+    }
+    Ok(out)
+}
+
+/// The box a hand-authored path occupies, `[min x, min y, max x, max y]` in the stock frame.
+fn trace_bounds(pieces: &[solidcraft_doc::cam::CamPathPiece]) -> [f64; 4] {
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for piece in pieces {
+        // An arc's box is its own extremities: the ends, plus each axis extreme its sweep covers.
+        let mut pts: Vec<[f64; 2]> = vec![piece.start(), piece.end()];
+        if let solidcraft_doc::cam::CamPathPiece::Arc { centre, radius, start_deg, sweep_deg } = piece {
+            for k in 0..=32 {
+                #[allow(clippy::cast_precision_loss)]
+                let f = k as f64 / 32.0;
+                let a = (start_deg + sweep_deg * f).to_radians();
+                pts.push([centre[0] + radius * a.cos(), centre[1] + radius * a.sin()]);
+            }
+        }
+        for p in pts {
+            x0 = x0.min(p[0]);
+            y0 = y0.min(p[1]);
+            x1 = x1.max(p[0]);
+            y1 = y1.max(p[1]);
+        }
+    }
+    if !x0.is_finite() {
+        return [0.0; 4];
+    }
+    [x0, y0, x1, y1]
+}

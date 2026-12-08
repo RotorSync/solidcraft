@@ -1,0 +1,54 @@
+[package]
+name = "solidcraft-cli"
+description = "SolidCraft headless CLI: run command scripts, measure, export, render snapshots, replay oracle recipes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+default-run = "solidcraft-cli"
+
+[lints]
+workspace = true
+
+[lib]
+name = "solidcraft_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "solidcraft-cli"
+path = "src/main.rs"
+
+# The `solidcraft-cli` each package installs beside the app: it starts the app's own executable as
+# the CLI, so a package holds one copy of the engine (packaging/*/package.*). The CLI-only
+# downloads and the Python client get the real CLI, which the package scripts build beside it.
+[[bin]]
+name = "solidcraft-cli-bundle"
+path = "src/bundle_stub.rs"
+
+[features]
+default = ["raytrace-cpu", "profile"]
+bundled-render-library = ["solidcraft-engine/bundled-render-library"]
+raytrace-cpu = ["solidcraft-engine/raytrace-cpu"]
+# The profiler, compiled in so any build can say where its time goes (`--profile`,
+# SOLIDCRAFT_PROFILE=1); it records nothing until asked.
+profile = ["solidcraft-engine/profile"]
+# Solidcore's own profiler, dumped to the file SOLIDCRAFT_KERNEL_PROFILE names.
+solidcore-profile = ["solidcraft-engine/solidcore-profile"]
+
+[dependencies]
+solidcraft-viewport-gpu = { workspace = true }
+solidcraft-viewport = { workspace = true }
+solidcore-record = { workspace = true }
+solidcraft-engine = { workspace = true }
+solidcraft-exchange = { workspace = true }
+solidcraft-gpu = { workspace = true }
+solidcraft-mcp = { workspace = true }
+log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+# Snapshot tests decode the pictures to compare them with a tolerance.
+image = { workspace = true }
+# Tests measure meshes at their own tolerances.
+solidcraft-kernel = { workspace = true }
+wat = "1"

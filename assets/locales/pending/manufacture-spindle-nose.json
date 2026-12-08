@@ -1,0 +1,14 @@
+{
+  "en": {
+    "ui.manufacture_nose_unmeasured": "spindle nose not in this machine profile — the nut drawn is a stand-in"
+  },
+  "de": {
+    "ui.manufacture_nose_unmeasured": "Spindelkopf fehlt im Maschinenprofil — die gezeichnete Mutter ist ein Platzhalter"
+  },
+  "es": {
+    "ui.manufacture_nose_unmeasured": "el cabezal no está en este perfil de máquina — la tuerca dibujada es un sustituto"
+  },
+  "fr": {
+    "ui.manufacture_nose_unmeasured": "nez de broche absent de ce profil machine — l'écrou dessiné est un substitut"
+  }
+}

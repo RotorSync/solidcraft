@@ -1,0 +1,380 @@
+POSTED OVER A FAILED CHECK — `cam.verify` says MISSED_MATERIAL, 3 failures posted over with `force: true`
+  line 18721, missed_material · plan-17-pocket · move 14251 · 3.89 mm left standing above the part · at (-3.83, -33.68, -0.00) · the stock stands up to 3.89 mm above the part's own surface here — at its deepest the part is at z = -3.89 mm and the material is at z = -0.00 mm — and 10% of the 11483.9 mm² region it belongs to is untouched. The nearest pass of `plan-17-pocket` stops 0.79 mm short of it: no operation covers this part of the region — give this region an operation that clears it: extend the region `plan-17-pocket` was given, or add the operation that was meant to take this area down to the part's own surface
+  line 10057, missed_material · plan-3-pocket · move 6393 · 1.10 mm left standing above the part · at (0.08, -37.88, -0.00) · the stock stands up to 1.10 mm above the part's own surface here — at its deepest the part is at z = -1.10 mm and the material is at z = -0.00 mm — and 10% of the 11483.9 mm² region it belongs to is untouched. The nearest pass of `plan-3-pocket` runs 0.07 mm from its edge: this is material left between passes — close the step between passes over this region: a stepover wider than the cutter leaves a ridge between passes — cut `plan-3-pocket` at a stepover no wider than the cutter's own diameter, or add a finishing pass over the floor
+  line 10089, missed_material · plan-3-pocket · move 6417 · 1.10 mm left standing above the part · at (-8.78, -36.83, -0.00) · the stock stands up to 1.10 mm above the part's own surface here — at its deepest the part is at z = -1.10 mm and the material is at z = -0.00 mm — and 10% of the 11483.9 mm² region it belongs to is untouched. The nearest pass of `plan-3-pocket` stops 0.20 mm short of it: no operation covers this part of the region — give this region an operation that clears it: extend the region `plan-3-pocket` was given, or add the operation that was meant to take this area down to the part's own surface
+  advisory (never a reason to hold the file, posted or not): 20 warnings
+  line 18798, missed_material · plan-17-pocket · move 14308 · 3.89 mm left standing above the part · at (8.78, -31.73, -0.00) · the stock stands up to 3.89 mm above the part's own surface here — at its deepest the part is at z = -3.89 mm and the material is at z = -0.00 mm — and 10% of the 11483.9 mm² region it belongs to is untouched. The nearest pass of `plan-17-pocket` runs 0.06 mm from its edge: this is material left between passes. The material is 3.89 mm below the top of the blank and the longest cutter in this job that fits this hole has 3.00 mm of flute, so nothing in this program can bottom it — mount a cutter with more than 3.89 mm of flute that still fits this hole, or take this depth off from the other side in a second setup
+  line 18846, missed_material · plan-17-pocket · move 14344 · 3.89 mm left standing above the part · at (-15.68, -30.23, -0.00) · the stock stands up to 3.89 mm above the part's own surface here — at its deepest the part is at z = -3.89 mm and the material is at z = -0.00 mm — and 10% of the 11483.9 mm² region it belongs to is untouched. The nearest pass of `plan-17-pocket` runs 0.10 mm from its edge: this is material left between passes. The material is 3.89 mm below the top of the blank and the longest cutter in this job that fits this hole has 3.00 mm of flute, so nothing in this program can bottom it — mount a cutter with more than 3.89 mm of flute that still fits this hole, or take this depth off from the other side in a second setup
+  line 9685, missed_material · plan-3-pocket · move 6113 · 1.10 mm left standing above the part · at (19.28, -29.33, -0.00) · the stock stands up to 1.10 mm above the part's own surface here — at its deepest the part is at z = -1.10 mm and the material is at z = -0.00 mm — and 10% of the 11483.9 mm² region it belongs to is untouched. The nearest pass of `plan-3-pocket` stops 0.22 mm short of it: no operation covers this part of the region. This is the fillet a Ø3.17 mm cutter leaves in a corner of the region: its own radius cannot reach it, so no path with this cutter could have taken it — leave it: a Ø3.17 mm cutter cannot square an internal corner, so this material is what its radius leaves — cut this place with a smaller cutter, or give the design a corner radius this one can reach
+  line 9694, missed_material · plan-3-pocket · move 6122 · 1.10 mm left standing above the part · at (23.18, -29.63, -0.00) · the stock stands up to 1.10 mm above the part's own surface here — at its deepest the part is at z = -1.10 mm and the material is at z = -0.00 mm — and 10% of the 11483.9 mm² region it belongs to is untouched. The nearest pass of `plan-3-pocket` runs 0.08 mm from its edge: this is material left between passes. This is the fillet a Ø3.17 mm cutter leaves in a corner of the region: its own radius cannot reach it, so no path with this cutter could have taken it — leave it: a Ø3.17 mm cutter cannot square an internal corner, so this material is what its radius leaves — cut this place with a smaller cutter, or give the design a corner radius this one can reach
+  line 9760, missed_material · plan-3-pocket · move 6172 · 1.10 mm left standing above the part · at (38.33, -26.93, -0.00) · the stock stands up to 1.10 mm above the part's own surface here — at its deepest the part is at z = -1.10 mm and the material is at z = -0.00 mm — and 10% of the 11483.9 mm² region it belongs to is untouched. The nearest pass of `plan-3-pocket` runs 0.12 mm from its edge: this is material left between passes. This is the fillet a Ø3.17 mm cutter leaves in a corner of the region: its own radius cannot reach it, so no path with this cutter could have taken it — leave it: a Ø3.17 mm cutter cannot square an internal corner, so this material is what its radius leaves — cut this place with a smaller cutter, or give the design a corner radius this one can reach
+  line 9905, missed_material · plan-3-pocket · move 6273 · 1.10 mm left standing above the part · at (13.43, -32.48, -0.00) · the stock stands up to 1.10 mm above the part's own surface here — at its deepest the part is at z = -1.10 mm and the material is at z = -0.00 mm — and 10% of the 11483.9 mm² region it belongs to is untouched. The nearest pass of `plan-3-pocket` runs 0.03 mm from its edge: this is material left between passes. This is the fillet a Ø3.17 mm cutter leaves in a corner of the region: its own radius cannot reach it, so no path with this cutter could have taken it — leave it: a Ø3.17 mm cutter cannot square an internal corner, so this material is what its radius leaves — cut this place with a smaller cutter, or give the design a corner radius this one can reach
+  line 10005, missed_material · plan-3-pocket · move 6353 · 1.10 mm left standing above the part · at (18.08, -34.13, -0.00) · the stock stands up to 1.10 mm above the part's own surface here — at its deepest the part is at z = -1.10 mm and the material is at z = -0.00 mm — and 10% of the 11483.9 mm² region it belongs to is untouched. The nearest pass of `plan-3-pocket` runs 0.02 mm from its edge: this is material left between passes. This is the fillet a Ø3.17 mm cutter leaves in a corner of the region: its own radius cannot reach it, so no path with this cutter could have taken it — leave it: a Ø3.17 mm cutter cannot square an internal corner, so this material is what its radius leaves — cut this place with a smaller cutter, or give the design a corner radius this one can reach
+  line 10140, missed_material · plan-3-pocket · move 6460 · 1.10 mm left standing above the part · at (-18.98, -32.63, -0.00) · the stock stands up to 1.10 mm above the part's own surface here — at its deepest the part is at z = -1.10 mm and the material is at z = -0.00 mm — and 10% of the 11483.9 mm² region it belongs to is untouched. The nearest pass of `plan-3-pocket` runs 0.06 mm from its edge: this is material left between passes. This is the fillet a Ø3.17 mm cutter leaves in a corner of the region: its own radius cannot reach it, so no path with this cutter could have taken it — leave it: a Ø3.17 mm cutter cannot square an internal corner, so this material is what its radius leaves — cut this place with a smaller cutter, or give the design a corner radius this one can reach
+  line 11523, missed_material · plan-3-pocket · move 7633 · 1.10 mm left standing above the part · at (6.08, -28.73, -0.00) · the stock stands up to 1.10 mm above the part's own surface here — at its deepest the part is at z = -1.10 mm and the material is at z = -0.00 mm — and 10% of the 11483.9 mm² region it belongs to is untouched. The nearest pass of `plan-3-pocket` stops 0.25 mm short of it: no operation covers this part of the region. This is the fillet a Ø3.17 mm cutter leaves in a corner of the region: its own radius cannot reach it, so no path with this cutter could have taken it — leave it: a Ø3.17 mm cutter cannot square an internal corner, so this material is what its radius leaves — cut this place with a smaller cutter, or give the design a corner radius this one can reach
+  line 69, load · plan-1-pocket · move 0 · harder than the cutter's preset · at (0.00, 0.00, 20.00) · `plan-1-pocket` cuts harder than the cutter is set up for: it steps over 2.00 mm on a 2.00 mm cutter, a full-width slot — cut it at the numbers its material preset publishes, or pick the cutter the numbers belong to
+  line 123, load · plan-2-pocket · move 37 · harder than the cutter's preset · at (18.51, -31.15, 20.00) · `plan-2-pocket` cuts harder than the cutter is set up for: it steps over 2.00 mm on a 2.00 mm cutter, a full-width slot — cut it at the numbers its material preset publishes, or pick the cutter the numbers belong to
+  line 188, load · plan-5-pocket · move 81 · harder than the cutter's preset · at (-24.00, -2.20, 20.00) · `plan-5-pocket` cuts harder than the cutter is set up for: it steps over 2.00 mm on a 2.00 mm cutter, a full-width slot — cut it at the numbers its material preset publishes, or pick the cutter the numbers belong to
+  line 238, load · plan-6-pocket · move 122 · harder than the cutter's preset · at (7.43, 23.35, 20.00) · `plan-6-pocket` cuts harder than the cutter is set up for: it steps over 2.00 mm on a 2.00 mm cutter, a full-width slot — cut it at the numbers its material preset publishes, or pick the cutter the numbers belong to
+  line 296, load · plan-8-pocket · move 171 · harder than the cutter's preset · at (-17.79, 16.13, 20.00) · `plan-8-pocket` cuts harder than the cutter is set up for: it steps over 2.00 mm on a 2.00 mm cutter, a full-width slot — cut it at the numbers its material preset publishes, or pick the cutter the numbers belong to
+  line 342, load · plan-19-pocket · move 216 · harder than the cutter's preset · at (-19.05, -17.00, 20.00) · `plan-19-pocket` cuts harder than the cutter is set up for: it steps over 2.00 mm on a 2.00 mm cutter, a full-width slot — cut it at the numbers its material preset publishes, or pick the cutter the numbers belong to
+  line 3074, load · plan-32-bore · move 2217 · harder than the cutter's preset · at (34.02, 2.50, 20.00) · `plan-32-bore` cuts harder than the cutter is set up for: it steps over 2.00 mm on a 2.00 mm cutter, a full-width slot — cut it at the numbers its material preset publishes, or pick the cutter the numbers belong to
+  line 6832, load · plan-7-pocket · move 3580 · harder than the cutter's preset · at (-51.03, 30.00, 20.00) · `plan-7-pocket` cuts harder than the cutter is set up for: it steps over 2.00 mm on a 2.00 mm cutter, a full-width slot — cut it at the numbers its material preset publishes, or pick the cutter the numbers belong to
+  line 6890, load · plan-10-pocket · move 3629 · harder than the cutter's preset · at (-17.79, 16.13, 20.00) · `plan-10-pocket` cuts harder than the cutter is set up for: it steps over 2.00 mm on a 2.00 mm cutter, a full-width slot — cut it at the numbers its material preset publishes, or pick the cutter the numbers belong to
+  line 7453, load · hand-a-level-3.4 · move 3963 · harder than the cutter's preset · at (-17.69, 62.65, 20.00) · `hand-a-level-3.4` cuts harder than the cutter is set up for: it steps over 2.00 mm on a 2.00 mm cutter, a full-width slot — cut it at the numbers its material preset publishes, or pick the cutter the numbers belong to
+  line 7619, load · hand-a-bore-2.5 · move 4128 · harder than the cutter's preset · at (-19.27, 52.87, 20.00) · `hand-a-bore-2.5` cuts harder than the cutter is set up for: it steps over 2.00 mm on a 2.00 mm cutter, a full-width slot — cut it at the numbers its material preset publishes, or pick the cutter the numbers belong to
+The program on the card carries these lines in its header. Cut it only if you agree with the override.
+============================================================================================================
+SETUP SHEET  ·  SIDE A OF 2  ·  Main lid · face 451
+============================================================================================================
+Machine    Makera Carvera C1 (Community firmware) (carvera_c1)
+Firmware   community
+Material   Softwood
+Coolant    none — every operation runs dry, so the program writes no M7/M801/M331/M851
+Blank      174.62 × 174.62 × 25.90 mm
+Part       158.83 × 158.83 × 24.90 mm at X +0.00  Y +0.00  Z +1.00 in the blank
+Allowance  0.00 mm above the part's top
+On the bed centre X 180.00 Y 120.00 mm on the 360.00 × 240.00 mm plate; the program's X0 Y0 at X 92.69 Y
+           32.69 mm on the plate
+Origin     at the blank's bottom-left corner, Z0 on its top face — zero at X 0.00 Y 0.00 mm from the blank's
+           bottom-left corner, on its top face
+Zero       X 0.00  Y 0.00  Z 0.00 mm in the blank's frame (X and Y from its bottom-left corner, Z from its top face)
+
+ZERO FROM THE ANCHORS  (type these in the controller's zero entry)
+------------------------------------------------------------------------------------------------------------
+ANCHOR                  X OFFSET mm   Y OFFSET mm   BRACKET CORNER ON THE PLATE
+anchor 1 · front-left   +86.188       +21.688       X 6.50  Y 11.00 mm
+anchor 2 · middle       -3.812        -23.962       X 96.50  Y 56.65 mm
+Anchor 1 is the plate's front-left L-bracket: push the blank's bottom-left corner against it, or measure from it, and the two numbers above are what the controller adds.
+Clearance  safe Z 15.00 mm · retract Z 20.00 mm · park 25.00 mm   (all above the blank's top)
+
+KEEP-OUTS  (the tool must not enter these)
+------------------------------------------------------------------------------------------------------------
+  bolt head front-leftØ16.00 mm cylinder          margin 1.00 mm
+           `bolt head front-left` — Ø16.00 mm cylinder, from (11.81, 11.81, -3.00) to (27.81, 27.81, 6.00)
+           mm in the blank's frame (X and Y from its bottom-left corner, Z from its top face), held 1.00 mm
+           clear: the tool must not enter it
+  bolt head front-rightØ16.00 mm cylinder          margin 1.00 mm
+           `bolt head front-right` — Ø16.00 mm cylinder, from (146.81, 11.81, -3.00) to (162.81, 27.81,
+           6.00) mm in the blank's frame (X and Y from its bottom-left corner, Z from its top face), held
+           1.00 mm clear: the tool must not enter it
+  bolt head back-rightØ16.00 mm cylinder          margin 1.00 mm
+           `bolt head back-right` — Ø16.00 mm cylinder, from (146.81, 146.81, -3.00) to (162.81, 162.81,
+           6.00) mm in the blank's frame (X and Y from its bottom-left corner, Z from its top face), held
+           1.00 mm clear: the tool must not enter it
+  bolt head back-leftØ16.00 mm cylinder          margin 1.00 mm
+           `bolt head back-left` — Ø16.00 mm cylinder, from (11.81, 146.81, -3.00) to (27.81, 162.81, 6.00)
+           mm in the blank's frame (X and Y from its bottom-left corner, Z from its top face), held 1.00 mm
+           clear: the tool must not enter it
+
+TOOLS · PRESETS
+Each row is the rack's preset for the material — what the cutter is rated for, not necessarily what this
+program runs. The program commands the per-operation figures in OPERATIONS; where they differ, the row below
+shows the program's figure and the note under it names the preset.
+------------------------------------------------------------------------------------------------------------
+SLOT TYPE     DIA mm   SHANK   COLLET  RPM     FEED    PLUNGE   STEPDOWN STEPOVER TOOL
+T1   flat     3.175    3.175   S2      12000   1200    300      2.000    2.000    Spiral O 3.175*25mm
+           o-flute-bits/spiral-o-3-175-25mm · Softwood preset
+T2   flat     2.000    3.175   S2      10000   500     300      1.000    2.000    Spiral O 2*12mm
+           o-flute-bits/spiral-o-2-12mm · Softwood preset
+T3   drill    2.500    3.175   S2      10000   521     300      1.000    2.000    2.5*12mm Drill
+           drill-bits/2-5-12mm-drill · Softwood preset
+      !    T3 is a drill: the library publishes no cutting feed for a drill, so this job feeds at its plunge
+           rate (300 mm/min) — a drill's only cutting motion is the plunge
+T4   flat     1.500    3.175   S2      10000   500     300      1.000    2.000    Spiral O 1.5*8mm
+           o-flute-bits/spiral-o-1-5-8mm · Softwood preset
+T5   flat     1.000    3.175   S2      10000   300     100      0.500    0.500    Spiral O 1*3mm
+           o-flute-bits/spiral-o-1-3mm · Softwood preset
+
+OPERATIONS  (run order)
+------------------------------------------------------------------------------------------------------------
+#  OP        TOOL  FACE  DEPTH mm  RPM    FEED   PLUNGE  STEPDOWN  STEPOVER  LEAVE   TIME     COOLANT   DIRECTION     ID
+1  pocket    T2    541   0.100     10000  500    300     1.000     2.000     0.000   7s       -         climb         plan-1-pocket
+   `-      why: face 541 is a level of the part 0.10 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 4 mm² (loop 1) with T2 (Ø2 Spiral O 2*12mm).
+2  pocket    T2    544   0.100     10000  500    300     1.000     2.000     0.000   7s       -         climb         plan-2-pocket
+   `-      why: face 544 is a level of the part 0.10 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 5 mm² (loop 1) with T2 (Ø2 Spiral O 2*12mm).
+3  pocket    T2    546   1.760     10000  500    300     1.000     2.000     0.000   15s      -         climb         plan-5-pocket
+   `-      why: face 546 is a level of the part 1.76 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 11 mm² (loop 1) with T2 (Ø2 Spiral O 2*12mm).
+4  pocket    T2    504   1.830     10000  500    300     1.000     2.000     0.000   14s      -         climb         plan-6-pocket
+   `-      why: face 504 is a level of the part 1.83 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 9 mm² (loop 1) with T2 (Ø2 Spiral O 2*12mm).
+5  pocket    T2    573   1.830     10000  500    300     1.000     2.000     0.000   14s      -         mixed         plan-8-pocket
+   `-      direction: mixed (forced at pass 1) · M3
+           pass 1: the pocket is only wide enough for material within one 1.00 mm cutter radius on either
+           side of this ring, so it cuts two walls and only one of them can be climb
+           pass 2: the pocket is only wide enough for material within one 1.00 mm cutter radius on either
+           side of this ring, so it cuts two walls and only one of them can be climb
+   `-      why: face 573 is a level of the part 1.83 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 9 mm² (loop 1) with T2 (Ø2 Spiral O 2*12mm).
+6  pocket    T2    820   4.390     10000  500    300     1.000     2.000     0.000   2m 37s   -         climb         plan-19-pocket
+   `-      why: face 820 is a level of the part 4.39 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 251 mm² (loop 1) with T2 (Ø2 Spiral O 2*12mm).
+7  bore      T2    370   6.400     10000  500    300     1.000     2.000     0.000   2m 17s   -         climb         plan-32-bore
+   `- 6 × Ø3.86 mm
+   `-      why: 6 round openings at (-51.96, -30.00), (51.96, 30.00), (0.00, -60.00), (15.53, 57.96) and 2
+           more — loops 2, 3, 4, 5, 6, 7 — has no bit its own size, so it is helixed out with T2 (Ø2 Spiral
+           O 2*12mm) at 6.40 mm deep (which is 0.00 mm below the surface at z = -6.40 mm the rows ahead
+           leave).
+8  pocket    T2    504   1.830     10000  500    300     1.000     2.000     0.000   15s      -         climb         plan-7-pocket
+   `-      why: face 504 is a level of the part 1.83 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 9 mm² (loop 1) with T4 (Ø1.5 Spiral O 1.5*8mm).
+9  pocket    T2    436   2.500     10000  500    300     1.000     2.000     0.000   31s      -         climb         plan-10-pocket
+   `-      why: face 436 is a level of the part 2.50 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 8 mm² (loop 1) with T5 (Ø1 Spiral O 1*3mm).
+10 pocket    T2    422   3.400     10000  500    300     1.000     2.000     0.000   50s      -         climb         hand-a-level-3.4
+11 bore      T2    451   5.900     10000  500    300     1.000     2.000     0.000   25s      -         climb         hand-a-bore-2.5
+   `- 3 × Ø2.5 mm
+12 pocket    T1    18    1.100     12000  1200   300     2.000     2.000     0.000   1m 33s   -         climb         plan-3-pocket
+   `-      why: face 18 is a level of the part 1.10 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 2094 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+13 pocket    T1    370   1.400     12000  1200   300     2.000     2.000     0.000   2m 01s   -         climb         plan-4-pocket
+   `-      why: face 370 is a level of the part 1.40 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 3881 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+14 pocket    T1    575   2.640     12000  1200   300     2.000     2.000     0.000   13s      -         climb         plan-11-pocket
+   `-      why: face 575 is a level of the part 2.64 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 12 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+15 pocket    T1    584   2.640     12000  1200   300     2.000     2.000     0.000   12s      -         climb         plan-12-pocket
+   `-      why: face 584 is a level of the part 2.64 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 12 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+16 pocket    T1    571   2.980     12000  1200   300     2.000     2.000     0.000   13s      -         climb         plan-13-pocket
+   `-      why: face 571 is a level of the part 2.98 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 18 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+17 pocket    T1    593   3.190     12000  1200   300     2.000     2.000     0.000   22s      -         climb         plan-14-pocket
+   `-      why: face 593 is a level of the part 3.19 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 81 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+18 pocket    T1    422   3.400     12000  1200   300     2.000     2.000     0.000   20s      -         climb         plan-15-pocket
+   `-      why: face 422 is a level of the part 3.40 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 53 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+19 pocket    T1    618   3.610     12000  1200   300     2.000     2.000     0.000   17s      -         climb         plan-16-pocket
+   `-      why: face 618 is a level of the part 3.61 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 31 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+20 pocket    T1    628   3.890     12000  1200   300     2.000     2.000     0.000   33s      -         climb         plan-17-pocket
+   `-      why: face 628 is a level of the part 3.89 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 147 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+21 pocket    T1    820   4.390     12000  1200   300     2.000     2.000     0.000   1m 00s   -         climb         plan-18-pocket
+   `-      why: face 820 is a level of the part 4.39 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 251 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+22 pocket    T1    835   4.570     12000  1200   300     2.000     2.000     0.000   33s      -         climb         plan-20-pocket
+   `-      why: face 835 is a level of the part 4.57 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 72 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+23 pocket    T1    846   4.580     12000  1200   300     2.000     2.000     0.000   1m 04s   -         climb         plan-21-pocket
+   `-      why: face 846 is a level of the part 4.58 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 423 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+24 pocket    T1    630   5.380     12000  1200   300     2.000     2.000     0.000   43s      -         climb         plan-22-pocket
+   `-      why: face 630 is a level of the part 5.38 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 146 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+25 pocket    T1    822   5.710     12000  1200   300     2.000     2.000     0.000   36s      -         climb         plan-23-pocket
+   `-      why: face 822 is a level of the part 5.71 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 102 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+26 pocket    T1    449   6.300     12000  1200   300     2.000     2.000     0.000   5m 45s   -         climb         plan-24-pocket
+   `-      why: face 449 is a level of the part 6.30 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 2001 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+27 pocket    T1    379   6.400     12000  1200   300     2.000     2.000     0.000   27s      -         climb         plan-25-pocket
+   `-      why: face 379 is a level of the part 6.40 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 12 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+28 pocket    T1    383   6.400     12000  1200   300     2.000     2.000     0.000   27s      -         climb         plan-26-pocket
+   `-      why: face 383 is a level of the part 6.40 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 12 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+29 pocket    T1    385   6.400     12000  1200   300     2.000     2.000     0.000   27s      -         climb         plan-27-pocket
+   `-      why: face 385 is a level of the part 6.40 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 12 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+30 pocket    T1    381   6.400     12000  1200   300     2.000     2.000     0.000   27s      -         climb         plan-28-pocket
+   `-      why: face 381 is a level of the part 6.40 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 12 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+31 pocket    T1    387   6.400     12000  1200   300     2.000     2.000     0.000   27s      -         climb         plan-29-pocket
+   `-      why: face 387 is a level of the part 6.40 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 12 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+32 pocket    T1    389   6.400     12000  1200   300     2.000     2.000     0.000   27s      -         climb         plan-30-pocket
+   `-      why: face 389 is a level of the part 6.40 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 12 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+33 pocket    T1    1     7.900     12000  1200   300     2.000     2.000     0.000   2m 21s   -         climb         plan-31-pocket
+   `-      why: face 1 is a level of the part 7.90 mm below the top of the blank, outside the machined
+           face's own boundary: the facing pass and this face's features never reach it, so the blank is
+           cleared down to it across 805 mm² (loop 1) with T1 (Ø3.175 Spiral O 3.175*25mm).
+34 bore      T1    370   9.100     12000  1200   300     2.000     2.000     0.000   1m 02s   -         climb         hand-a-bore-3.4
+   `- 8 × Ø3.4 mm
+35 pocket    T1    18    10.000    12000  1200   300     2.000     2.000     0.000   3m 01s   -         climb         hand-a-central-opening
+36 trace     T1    451   6.200     12000  1200   300     2.000     2.000     0.000   1m 53s   -         -             hand-a-outline-top
+37 trace     T1    451   9.200     12000  1200   300     2.000     2.000     0.000   49s      -         -             hand-a-outline-deep-1
+38 trace     T1    451   9.200     12000  1200   300     2.000     2.000     0.000   48s      -         -             hand-a-outline-deep-2
+39 trace     T1    451   9.200     12000  1200   300     2.000     2.000     0.000   48s      -         -             hand-a-outline-deep-3
+40 trace     T1    451   9.200     12000  1200   300     2.000     2.000     0.000   48s      -         -             hand-a-outline-deep-4
+41 trace     T1    451   9.200     12000  1200   300     2.000     2.000     0.000   48s      -         -             hand-a-outline-deep-5
+42 trace     T1    451   9.200     12000  1200   300     2.000     2.000     0.000   1m 05s   -         -             hand-a-outline-deep-6
+
+RESUME POINTS  (pause · jog Z up · MDI `goto N` · resume)
+------------------------------------------------------------------------------------------------------------
+LINE    OPERATION                 TOOL    WHAT RUNS FROM THERE
+68      plan-1-pocket             T2      goto 68 → plan-1-pocket (T2)
+122     plan-2-pocket             T2      goto 122 → plan-2-pocket (T2)
+187     plan-5-pocket             T2      goto 187 → plan-5-pocket (T2)
+237     plan-6-pocket             T2      goto 237 → plan-6-pocket (T2)
+295     plan-8-pocket             T2      goto 295 → plan-8-pocket (T2)
+341     plan-19-pocket            T2      goto 341 → plan-19-pocket (T2)
+3073    plan-32-bore              T2      goto 3073 → plan-32-bore (T2)
+6831    plan-7-pocket             T2      goto 6831 → plan-7-pocket (T2)
+6889    plan-10-pocket            T2      goto 6889 → plan-10-pocket (T2)
+7452    hand-a-level-3.4          T2      goto 7452 → hand-a-level-3.4 (T2)
+7618    hand-a-bore-2.5           T2      goto 7618 → hand-a-bore-2.5 (T2)
+8950    plan-3-pocket             T1      goto 8950 → plan-3-pocket (T1)
+12528   plan-4-pocket             T1      goto 12528 → plan-4-pocket (T1)
+17937   plan-11-pocket            T1      goto 17937 → plan-11-pocket (T1)
+17965   plan-12-pocket            T1      goto 17965 → plan-12-pocket (T1)
+17989   plan-13-pocket            T1      goto 17989 → plan-13-pocket (T1)
+18013   plan-14-pocket            T1      goto 18013 → plan-14-pocket (T1)
+18243   plan-15-pocket            T1      goto 18243 → plan-15-pocket (T1)
+18315   plan-16-pocket            T1      goto 18315 → plan-16-pocket (T1)
+18413   plan-17-pocket            T1      goto 18413 → plan-17-pocket (T1)
+18899   plan-18-pocket            T1      goto 18899 → plan-18-pocket (T1)
+19795   plan-20-pocket            T1      goto 19795 → plan-20-pocket (T1)
+19980   plan-21-pocket            T1      goto 19980 → plan-21-pocket (T1)
+20162   plan-22-pocket            T1      goto 20162 → plan-22-pocket (T1)
+21421   plan-23-pocket            T1      goto 21421 → plan-23-pocket (T1)
+21771   plan-24-pocket            T1      goto 21771 → plan-24-pocket (T1)
+40461   plan-25-pocket            T1      goto 40461 → plan-25-pocket (T1)
+40599   plan-26-pocket            T1      goto 40599 → plan-26-pocket (T1)
+40721   plan-27-pocket            T1      goto 40721 → plan-27-pocket (T1)
+40855   plan-28-pocket            T1      goto 40855 → plan-28-pocket (T1)
+40961   plan-29-pocket            T1      goto 40961 → plan-29-pocket (T1)
+41071   plan-30-pocket            T1      goto 41071 → plan-30-pocket (T1)
+41201   plan-31-pocket            T1      goto 41201 → plan-31-pocket (T1)
+47071   hand-a-bore-3.4           T1      goto 47071 → hand-a-bore-3.4 (T1)
+50017   hand-a-central-opening    T1      goto 50017 → hand-a-central-opening (T1)
+60299   hand-a-outline-top        T1      goto 60299 → hand-a-outline-top (T1)
+65132   hand-a-outline-deep-1     T1      goto 65132 → hand-a-outline-deep-1 (T1)
+65934   hand-a-outline-deep-2     T1      goto 65934 → hand-a-outline-deep-2 (T1)
+66666   hand-a-outline-deep-3     T1      goto 66666 → hand-a-outline-deep-3 (T1)
+67383   hand-a-outline-deep-4     T1      goto 67383 → hand-a-outline-deep-4 (T1)
+68215   hand-a-outline-deep-5     T1      goto 68215 → hand-a-outline-deep-5 (T1)
+69142   hand-a-outline-deep-6     T1      goto 69142 → hand-a-outline-deep-6 (T1)
+Line numbers count from 1 at the file's first line, as a text editor shows them. After `goto`, check the tool in the spindle against the TOOL column before resuming.
+
+------------------------------------------------------------------------------------------------------------
+DEEPEST Z -23.300 mm below the top of the blank   ·   ESTIMATE 3h 23m
+modelled with 150 mm/s² acceleration, 0.01 mm junction deviation (the firmware's own default configuration,
+carvera-fw-community/src/config2.default) — a model of how the planner runs the program, not a measurement;
+the same moves at length ÷ feed come to 3h 08m
+
+NOTES
+------------------------------------------------------------------------------------------------------------
+- the face has 4 loops: the toolpath clears the area they enclose and leaves the holes alone
+
+PROGRAM CHECK  ·  verdict MISSED_MATERIAL
+------------------------------------------------------------------------------------------------------------
+FAIL line 18717, missed_material · plan-17-pocket · move 14251 · 3.89 mm left standing above the part · at
+(-3.83, -33.68, -0.00) · the stock stands up to 3.89 mm above the part's own surface here — at its deepest
+the part is at z = -3.89 mm and the material is at z = -0.00 mm — and 10% of the 11483.9 mm² region it
+belongs to is untouched. The nearest pass of `plan-17-pocket` stops 0.79 mm short of it: no operation covers
+this part of the region — give this region an operation that clears it: extend the region `plan-17-pocket`
+was given, or add the operation that was meant to take this area down to the part's own surface
+FAIL line 10053, missed_material · plan-3-pocket · move 6393 · 1.10 mm left standing above the part · at
+(0.08, -37.88, -0.00) · the stock stands up to 1.10 mm above the part's own surface here — at its deepest
+the part is at z = -1.10 mm and the material is at z = -0.00 mm — and 10% of the 11483.9 mm² region it
+belongs to is untouched. The nearest pass of `plan-3-pocket` runs 0.07 mm from its edge: this is material
+left between passes — close the step between passes over this region: a stepover wider than the cutter
+leaves a ridge between passes — cut `plan-3-pocket` at a stepover no wider than the cutter's own diameter,
+or add a finishing pass over the floor
+FAIL line 10085, missed_material · plan-3-pocket · move 6417 · 1.10 mm left standing above the part · at
+(-8.78, -36.83, -0.00) · the stock stands up to 1.10 mm above the part's own surface here — at its deepest
+the part is at z = -1.10 mm and the material is at z = -0.00 mm — and 10% of the 11483.9 mm² region it
+belongs to is untouched. The nearest pass of `plan-3-pocket` stops 0.20 mm short of it: no operation covers
+this part of the region — give this region an operation that clears it: extend the region `plan-3-pocket`
+was given, or add the operation that was meant to take this area down to the part's own surface
+WARN line 18794, missed_material · plan-17-pocket · move 14308 · 3.89 mm left standing above the part · at
+(8.78, -31.73, -0.00) · the stock stands up to 3.89 mm above the part's own surface here — at its deepest
+the part is at z = -3.89 mm and the material is at z = -0.00 mm — and 10% of the 11483.9 mm² region it
+belongs to is untouched. The nearest pass of `plan-17-pocket` runs 0.06 mm from its edge: this is material
+left between passes. The material is 3.89 mm below the top of the blank and the longest cutter in this job
+that fits this hole has 3.00 mm of flute, so nothing in this program can bottom it — mount a cutter with
+more than 3.89 mm of flute that still fits this hole, or take this depth off from the other side in a second
+setup
+WARN line 18842, missed_material · plan-17-pocket · move 14344 · 3.89 mm left standing above the part · at
+(-15.68, -30.23, -0.00) · the stock stands up to 3.89 mm above the part's own surface here — at its deepest
+the part is at z = -3.89 mm and the material is at z = -0.00 mm — and 10% of the 11483.9 mm² region it
+belongs to is untouched. The nearest pass of `plan-17-pocket` runs 0.10 mm from its edge: this is material
+left between passes. The material is 3.89 mm below the top of the blank and the longest cutter in this job
+that fits this hole has 3.00 mm of flute, so nothing in this program can bottom it — mount a cutter with
+more than 3.89 mm of flute that still fits this hole, or take this depth off from the other side in a second
+setup
+WARN line 9681, missed_material · plan-3-pocket · move 6113 · 1.10 mm left standing above the part · at
+(19.28, -29.33, -0.00) · the stock stands up to 1.10 mm above the part's own surface here — at its deepest
+the part is at z = -1.10 mm and the material is at z = -0.00 mm — and 10% of the 11483.9 mm² region it
+belongs to is untouched. The nearest pass of `plan-3-pocket` stops 0.22 mm short of it: no operation covers
+this part of the region. This is the fillet a Ø3.17 mm cutter leaves in a corner of the region: its own
+radius cannot reach it, so no path with this cutter could have taken it — leave it: a Ø3.17 mm cutter cannot
+square an internal corner, so this material is what its radius leaves — cut this place with a smaller
+cutter, or give the design a corner radius this one can reach
+WARN line 9690, missed_material · plan-3-pocket · move 6122 · 1.10 mm left standing above the part · at
+(23.18, -29.63, -0.00) · the stock stands up to 1.10 mm above the part's own surface here — at its deepest
+the part is at z = -1.10 mm and the material is at z = -0.00 mm — and 10% of the 11483.9 mm² region it
+belongs to is untouched. The nearest pass of `plan-3-pocket` runs 0.08 mm from its edge: this is material
+left between passes. This is the fillet a Ø3.17 mm cutter leaves in a corner of the region: its own radius
+cannot reach it, so no path with this cutter could have taken it — leave it: a Ø3.17 mm cutter cannot square
+an internal corner, so this material is what its radius leaves — cut this place with a smaller cutter, or
+give the design a corner radius this one can reach
+WARN line 9756, missed_material · plan-3-pocket · move 6172 · 1.10 mm left standing above the part · at
+(38.33, -26.93, -0.00) · the stock stands up to 1.10 mm above the part's own surface here — at its deepest
+the part is at z = -1.10 mm and the material is at z = -0.00 mm — and 10% of the 11483.9 mm² region it
+belongs to is untouched. The nearest pass of `plan-3-pocket` runs 0.12 mm from its edge: this is material
+left between passes. This is the fillet a Ø3.17 mm cutter leaves in a corner of the region: its own radius
+cannot reach it, so no path with this cutter could have taken it — leave it: a Ø3.17 mm cutter cannot square
+an internal corner, so this material is what its radius leaves — cut this place with a smaller cutter, or
+give the design a corner radius this one can reach
+WARN line 9901, missed_material · plan-3-pocket · move 6273 · 1.10 mm left standing above the part · at
+(13.43, -32.48, -0.00) · the stock stands up to 1.10 mm above the part's own surface here — at its deepest
+the part is at z = -1.10 mm and the material is at z = -0.00 mm — and 10% of the 11483.9 mm² region it
+belongs to is untouched. The nearest pass of `plan-3-pocket` runs 0.03 mm from its edge: this is material
+left between passes. This is the fillet a Ø3.17 mm cutter leaves in a corner of the region: its own radius
+cannot reach it, so no path with this cutter could have taken it — leave it: a Ø3.17 mm cutter cannot square
+an internal corner, so this material is what its radius leaves — cut this place with a smaller cutter, or
+give the design a corner radius this one can reach
+WARN line 10001, missed_material · plan-3-pocket · move 6353 · 1.10 mm left standing above the part · at
+(18.08, -34.13, -0.00) · the stock stands up to 1.10 mm above the part's own surface here — at its deepest
+the part is at z = -1.10 mm and the material is at z = -0.00 mm — and 10% of the 11483.9 mm² region it
+belongs to is untouched. The nearest pass of `plan-3-pocket` runs 0.02 mm from its edge: this is material
+left between passes. This is the fillet a Ø3.17 mm cutter leaves in a corner of the region: its own radius
+cannot reach it, so no path with this cutter could have taken it — leave it: a Ø3.17 mm cutter cannot square
+an internal corner, so this material is what its radius leaves — cut this place with a smaller cutter, or
+give the design a corner radius this one can reach
+WARN line 10136, missed_material · plan-3-pocket · move 6460 · 1.10 mm left standing above the part · at
+(-18.98, -32.63, -0.00) · the stock stands up to 1.10 mm above the part's own surface here — at its deepest
+the part is at z = -1.10 mm and the material is at z = -0.00 mm — and 10% of the 11483.9 mm² region it
+belongs to is untouched. The nearest pass of `plan-3-pocket` runs 0.06 mm from its edge: this is material
+left between passes. This is the fillet a Ø3.17 mm cutter leaves in a corner of the region: its own radius
+cannot reach it, so no path with this cutter could have taken it — leave it: a Ø3.17 mm cutter cannot square
+an internal corner, so this material is what its radius leaves — cut this place with a smaller cutter, or
+give the design a corner radius this one can reach
+… and 12 more WARN finding(s), each one listed by `cam.verify`
+3 failure(s) — each one stops a post — and 20 warning(s), which do not

@@ -1,0 +1,11 @@
+{
+  "en": {
+    "ui.manufacture_op_rough3d": "Rough 3D",
+    "ui.manufacture_rough3d_added": "Added the level-set roughing pass",
+    "ui.manufacture_rough3d_heading": "ROUGH 3D — TERRACES DOWN THE PART",
+    "ui.manufacture_rough3d_blurb": "Clears the whole surface in terraces before the finishing pass. Each level is cut at a constant radial engagement, the levels step down by the stepdown below, and the allowance is left standing on the surface and the walls for the finish that follows. It reads the part's own height map at the same cell as a raster, so the rough and the finish follow one surface. Without it a finishing pass spends its time in material a roughing pass should have taken.",
+    "ui.manufacture_rough3d_numbers": "Two of the numbers below are this pass's: the stepdown is the height of each terrace — the stair the finishing pass after it has to eat — and the stepover is the constant radial engagement, which must be under the cutter's diameter or the planner refuses a full-width bite by name. The allowance is what is left on the surface, and it is also where the deepest level stops (floor + allowance), so a row asked for 0.20 leaves exactly 0.20 above its floor.",
+    "ui.manufacture_rough3d_bite": "{stepover} mm is a full-width bite in a Ø{diameter} mm cutter: the planner refuses a stepover at or past the diameter by name. Use less than {diameter} mm.",
+    "ui.manufacture_rough3d_form_note": "Notes carry the level count, the length of cut, the allowance, and any mm² the cutter cannot enter — the material a smaller finishing cutter has to take."
+  }
+}

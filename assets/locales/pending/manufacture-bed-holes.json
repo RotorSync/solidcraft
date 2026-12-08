@@ -1,0 +1,13 @@
+{
+  "en": {
+    "ui.manufacture_op_drill": "Drill",
+    "ui.manufacture_bed_holes": "BED HOLES",
+    "ui.manufacture_bed_pick": "Pick on the table",
+    "ui.manufacture_bed_picking": "Click a hole to add it, shift-click to extend, click it again to remove it",
+    "ui.manufacture_bed_none": "No hole picked yet — click one on the plate",
+    "ui.manufacture_bed_selected": "holes selected",
+    "ui.manufacture_bed_clear": "Clear",
+    "ui.manufacture_bed_hole_depth": "this hole's depth, mm",
+    "ui.manufacture_bed_added": "Bed holes in the job:"
+  }
+}

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Cam gcode export</title>
+  <path d="M14 6L35 6A3 3 0 0 1 38 9L38 54A3 3 0 0 1 35 57L14 57A3 3 0 0 1 11 54L11 9A3 3 0 0 1 14 6Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M17 17L31 17M17 25L34 25M17 33L29 33" fill="none" stroke="#34465b" stroke-width="3" stroke-linecap="round"/>
+  <path d="M17 43L33 43" fill="none" stroke="#328bd3" stroke-width="3" stroke-linecap="round"/>
+  <path d="M40 32L52 20" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M44 19L54 18L53 28Z" fill="#236ead" stroke="#236ead" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

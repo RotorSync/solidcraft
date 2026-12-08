@@ -1,0 +1,13 @@
+{
+  "en": {
+    "ui.manufacture_coolant": "Coolant",
+    "ui.manufacture_coolant_air": "Air",
+    "ui.manufacture_coolant_auto_vacuum": "Auto vacuum",
+    "ui.manufacture_coolant_default_air": "aluminium or plastic: air assist is on by default — pick None to cut dry",
+    "ui.manufacture_coolant_dry": "runs dry — no air, vacuum or extraction on this operation",
+    "ui.manufacture_coolant_external": "External port",
+    "ui.manufacture_coolant_off": "None",
+    "ui.manufacture_coolant_set": "Coolant set to",
+    "ui.manufacture_coolant_vacuum": "Vacuum"
+  }
+}

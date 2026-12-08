@@ -1,0 +1,12 @@
+{
+  "en": {
+  "ui.manufacture_origin_group": "Zero",
+  "ui.manufacture_origin_corner": "Corner",
+  "ui.manufacture_origin_face": "Face",
+  "ui.manufacture_origin_hole": "Hole",
+  "ui.manufacture_origin_selection": "Selection",
+  "ui.manufacture_origin_reset": "Default",
+  "ui.manufacture_origin_armed": "Click the part to set zero",
+  "ui.manufacture_origin_set": "Zero is now"
+  }
+}

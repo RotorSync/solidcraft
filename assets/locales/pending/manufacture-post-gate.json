@@ -1,0 +1,15 @@
+{
+  "en": {
+    "ui.manufacture_post_refused": "The check refused this program",
+    "ui.manufacture_post_refused_one": "{judged} was not posted: `cam.verify` says {verdict} — 1 failing finding, and nothing was written.",
+    "ui.manufacture_post_refused_many": "{judged} was not posted: `cam.verify` says {verdict} — {count} failing findings, and nothing was written.",
+    "ui.manufacture_post_status_refused": "Not posted: `cam.verify` refused it ({verdict}, {count})",
+    "ui.manufacture_post_anyway": "Post anyway",
+    "ui.manufacture_post_anyway_what": "Write the program as it stands, over the findings above: the count and every finding go into the program's header comment and onto the setup sheet.",
+    "ui.manufacture_post_forced_one": "Posted over a failed check: `cam.verify` says {verdict} — 1 finding was overridden.",
+    "ui.manufacture_post_forced_many": "Posted over a failed check: `cam.verify` says {verdict} — {count} findings were overridden.",
+    "ui.manufacture_post_forced_where": "The program's header comment and the setup sheet say the same, so the file carries the fact to the machine.",
+    "ui.manufacture_post_advice": "Worth knowing, and not a reason to hold the post",
+    "ui.manufacture_post_more": "… and {count} more; `cam.verify` lists them all"
+  }
+}

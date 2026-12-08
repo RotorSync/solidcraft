@@ -1,0 +1,12 @@
+{
+  "en": {
+    "ui.manufacture_machinability": "MACHINABILITY — WHAT THE RACK CANNOT DO",
+    "ui.manufacture_machinability_running": "Measuring this part against the rack…",
+    "ui.manufacture_machinability_none": "There is no job yet: the check measures the part against the rack and the blank a job carries.",
+    "ui.manufacture_machinability_place": "{kind} at {x}, {y}, {z} mm",
+    "ui.manufacture_machinability_findings_more": "{n} findings — the list is on the Setup page",
+    "ui.manufacture_machinability_not_checked": "{check} — not checked: {why}",
+    "ui.manufacture_machinability_nothing": "Nothing found — {checks} checks ran.",
+    "ui.manufacture_machinability_repeat": "MACHINABILITY — REPEATED FROM THE SETUP PAGE"
+  }
+}

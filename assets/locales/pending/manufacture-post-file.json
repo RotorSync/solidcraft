@@ -1,0 +1,10 @@
+{
+  "en": {
+    "ui.manufacture_export_needs_operation": "This job has no operation yet: add a toolpath, then post it.",
+    "ui.manufacture_export_needs_destination": "Choose where to write the program: the Program file box is empty.",
+    "ui.manufacture_export_not_computed": "The toolpath is not computed in this window yet. Export computes the program from the job and writes it; compute it here to see it first.",
+    "ui.manufacture_out_path_use": "Use {path}",
+    "ui.manufacture_path_computed": "Toolpath computed: {moves} moves",
+    "ui.manufacture_post_compute": "Compute the toolpath"
+  }
+}

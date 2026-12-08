@@ -1,0 +1,39 @@
+# Vendored from the solidcraft-cam repository (`crates/cam-core`) by the workspace's
+# `vendor/` rule: a copy under our tree, so a clean clone builds. See
+# `vendor/solidcraft-cam/README.md` for provenance and the sync procedure. Only the
+# package block changed: the upstream crate inherits it from its own workspace.
+[package]
+name = "cam-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "2.5D CAM core: geometry, toolpath generation, post-processor interface"
+
+[dependencies]
+clipper2 = "0.6"
+dxf = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1" }
+thiserror = { version = "2" }
+
+[dev-dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Pedantic rules that fight this codebase's style rather than its correctness.
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+similar_names = "allow"
+many_single_char_names = "allow"
+cast_precision_loss = "allow"
+suboptimal_flops = "allow"
+unreadable_literal = "allow"
+doc_markdown = "allow"
+return_self_not_must_use = "allow"

@@ -1,0 +1,14 @@
+# Vendored from the solidcraft-cam repository (`crates/post`) by the workspace's `vendor/`
+# rule. See `vendor/solidcraft-cam/README.md` for provenance and the sync procedure. Only
+# the package block changed.
+[package]
+name = "post"
+description = "Post-processors for solidcraft-cam: toolpath.json -> G-code (Grbl, Makera Carvera)"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1" }

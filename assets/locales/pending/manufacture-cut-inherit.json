@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.manufacture_cut_inherited": "{value} (from {tool})",
+    "ui.manufacture_cut_inherited_job": "{value} (from the job)"
+  },
+  "ar": {
+    "ui.manufacture_cut_inherited": "{value} (من {tool})",
+    "ui.manufacture_cut_inherited_job": "{value} (من المهمة)"
+  },
+  "de": {
+    "ui.manufacture_cut_inherited": "{value} (von {tool})",
+    "ui.manufacture_cut_inherited_job": "{value} (aus dem Auftrag)"
+  },
+  "he": {
+    "ui.manufacture_cut_inherited": "{value} (מ־{tool})",
+    "ui.manufacture_cut_inherited_job": "{value} (מהעבודה)"
+  },
+  "ja": {
+    "ui.manufacture_cut_inherited": "{value}（{tool} より）",
+    "ui.manufacture_cut_inherited_job": "{value}（ジョブから）"
+  },
+  "ko": {
+    "ui.manufacture_cut_inherited": "{value} ({tool} 기준)",
+    "ui.manufacture_cut_inherited_job": "{value} (작업 기준)"
+  },
+  "vi": {
+    "ui.manufacture_cut_inherited": "{value} (từ {tool})",
+    "ui.manufacture_cut_inherited_job": "{value} (từ công việc)"
+  },
+  "zh": {
+    "ui.manufacture_cut_inherited": "{value}（来自 {tool}）",
+    "ui.manufacture_cut_inherited_job": "{value}（来自作业）"
+  }
+}

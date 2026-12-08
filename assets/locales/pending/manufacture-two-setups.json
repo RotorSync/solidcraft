@@ -1,0 +1,23 @@
+{
+  "en": {
+    "ui.manufacture_flip_axis": "Turned about",
+    "ui.manufacture_flip_can_pin": "The plate can hold it",
+    "ui.manufacture_flip_corner": "Blank's new front-left corner",
+    "ui.manufacture_flip_group": "THE FLIP",
+    "ui.manufacture_flip_manual": "MANUAL RE-ZERO — you do this, not the software",
+    "ui.manufacture_flip_manual_text": "After the flip, touch X0 Y0 on the blank's new front-left corner and touch Z0 on the new top face. Nothing here writes or checks that origin: the second program is only right if you set it.",
+    "ui.manufacture_flip_no_pair": "No pair can be pinned for this flip:",
+    "ui.manufacture_flip_pins": "Held on",
+    "ui.manufacture_flip_transform": "Transform",
+    "ui.manufacture_flip_turn": "Turn",
+    "ui.manufacture_flip_unpinned": "no plate holes — clamps and a hand re-zero",
+    "ui.manufacture_post_setup": "Writes",
+    "ui.manufacture_setup_a": "Setup A",
+    "ui.manufacture_setup_b": "Setup B",
+    "ui.manufacture_setup_current": "Showing",
+    "ui.manufacture_setup_group": "SETUP",
+    "ui.manufacture_setup_one": "One setup: this blank is cut from one side only.",
+    "ui.manufacture_setup_one_hint": "A part cut on both sides gets a second setup and a second program.",
+    "ui.manufacture_setup_showing": "Showing setup"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "en": {
+    "ui.properties.density_unset": "density not set",
+    "ui.properties.material_from_job": "{material} (CAM blank)"
+  }
+}

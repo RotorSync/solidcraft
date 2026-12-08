@@ -1,0 +1,445 @@
+# Design containers, version 1
+
+New designs use `.sc`; `.solidcraft` remains a supported legacy extension. Opening detects the ZIP
+local-header signature (`50 4b 03 04`) independently of the name; otherwise it uses
+the existing JSON design reader and migrations. Plain JSON remains a fully supported,
+self-contained input/output format. `io::write_design` keeps its JSON contract;
+`io::write_design_container` is the fallible container writer.
+
+Packages have `container.json` with `{"format":"solidcraft-container/1"}` and
+`document.json` with the versioned parametric document (`solidcraft/N`, the format in `crates/doc/src/format.rs`).
+The independent versions let document migrations evolve without changing blob encodings.
+Existing serialized document fields are retained automatically, without a second copy
+of the document schema or a deep clone of embedded payloads.
+
+Within `document.json`:
+
+- Import features have empty `step` and a `step_blob` reference.
+- Mesh imports retain each mesh's name and optional colour, with empty `positions`
+  and `triangles` plus a `mesh_blob` reference.
+- Canvases retain placement, format and pixel metadata, with empty `data` plus an
+  `image_blob` reference. Raw image bytes replace base64 in the package.
+
+## Document format numbers: what a build reads and writes
+
+`solidcraft/N` in `document.json` (or in a plain-JSON design) is the **one** thing that decides
+whether a build can open a design; the container version above is unrelated. `N` grows by one per
+released change, and each change is one file with its own note and (when older designs must be
+rewritten) its upgrade step:
+
+| Folder | What it holds |
+|---|---|
+| `crates/doc/src/format.rs` (`JSON_STEPS`) | The hand-written upgrades, formats 1 → 22. Closed to additions. |
+| `crates/doc/src/format/v<N>/` | The changes format `N` is made of — one file each. |
+| `crates/doc/src/format/pending/` | Changes no release has numbered yet. A build with any of them writes the next number and lists their names in the file's `format_pending`, so a later build applies only the steps the file is missing. |
+
+**This build** reads formats 1 → 49 and writes 49: `solidcraft/49` plus `format_pending: [...15
+CAM changes…]`. Formats 45–48 are registered by the twelve change files upstream added in 0.28–0.30.1,
+taken verbatim from tag `v0.30.1`, and the 15 unfinished CAM changes of this line add the last number.
+
+What happens to a design of a mismatched version:
+
+| The file is | What this build does |
+|---|---|
+| Older (1 → 48) | Opens it and upgrades it step by step, then writes it as 49 on the next save. |
+| Newer than 49 | Refuses: `this design was saved by a newer SolidCraft (file format N; this version reads formats up to 49): update SolidCraft to open it`. Nothing in the file is interpreted first. |
+| 49, naming a `format_pending` change this build doesn't know | Refused the same way, naming the change. |
+
+Formats 45–48 are registered (so their notes are the record of what they added) but this build
+**cannot build, evaluate or keep their constructs**. Such a design is refused by name, before
+anything else in it is read, rather than opened with the construct dropped and the loss written on
+the next save:
+
+| Format | Construct | Refusal names it as |
+|---|---|---|
+| 45 | `print_faces`; nested browser groups (`parent`, group entries in `browser_order`); point-cloud `complex` properties, `color_by: "property"`, `filters` | `print_faces`, `browser nested groups`, `point cloud properties` |
+| 46 | Align `axes`; equation-curve `variable_unit`; a component link's `file_sha256` | `align axes`, `equation variable_unit`, `link file_sha256` |
+| 47 | Component `history_hidden: true`; cross-component face anchors' `placement`; the `axis_point` construction plane | `component history_hidden`, `face anchor placement`, `plane axis_point` |
+| 48 | Circular-pattern `origin` expressions; a perforation bounded by a sketch (`sketch`, `profiles`, `outline`); a tangent plane's `reference`/`angle` | `circular pattern origin expressions`, `sheet perforation outline`, `tangent plane reference` |
+
+A design holding none of them — every CAM job this line of builds saves, the two-sided e13g lid
+job included — opens normally at 49. [`UNIMPLEMENTED`](../crates/doc/src/format.rs) is the list;
+taking one of those constructs from upstream means deleting its entry in the same change that
+reads, writes and walks it. Tests: `unimplemented_constructs_of_registered_formats_refuse_by_name`,
+`unimplemented_constructs_are_found_at_any_depth`,
+`a_design_of_a_registered_later_format_opens_when_it_holds_nothing_new`.
+
+**What a mismatch looks like when it happens.** The refusal is the first thing the reader says, so it
+is the first thing a script's or a CAM run's log line carries — never a job that loads, plans and
+posts with part of its setup missing:
+
+```
+error: version-probe.json: this design was saved by a newer SolidCraft
+  (file format 9999; this version reads formats up to 49): update SolidCraft to open it
+```
+
+(that line is verbatim from this build against a design stamped `solidcraft/9999`). A reader two
+releases behind its writer says exactly that about the real number; four hours of CAM work once went
+looking for a planner defect because the job file had been saved by a newer build and the older one
+could not open it at all. Check the number before believing a CAM complaint about a pinned job:
+`solidcraft-cli bench-open <job>.sc --parse-only` reads and parses in milliseconds and fails with the
+line above when the file is out of reach.
+
+
+References are `blobs/<lowercase SHA-256>.<step|mesh|png|jpeg>`, hashed over the exact
+uncompressed payload. Identical content with the same encoding is written once.
+Required parts, malformed references, ambiguous embedded payloads, incorrect hashes,
+invalid mesh data and unsupported versions produce errors before session adoption.
+
+## Mesh encoding
+
+Mesh blobs begin with the eight ASCII bytes `SCMESH01`, followed by little-endian
+`u64` coordinate count and `u64` index count. These count scalar values, not vertices
+or triangles. Next come that many IEEE-754 `f64` coordinates, then `u32` indices.
+Both counts must be divisible by three; the byte length must match exactly. Coordinates
+must be finite and at most 1e9 mm in magnitude; indices must address an existing vertex.
+Names and colours remain in JSON. Signed zero and full coordinate precision survive.
+
+The default `fast` policy stores STEP and binary meshes without Deflate for faster
+saving and reading. Small document metadata uses Deflate level one; PNG/JPEG are
+stored directly. An explicit `compact` policy compresses STEP and mesh payloads at
+level one. Readers support both policies. This deliberately favors interactive file
+operations over maximum compression; compressed STEP was slower in the storage benchmark.
+Use `"compression":"compact"` with `file.save` or `file.save_as` to favor file size,
+or `io::write_design_container_with_compression` from Rust.
+
+## Bounds and recovery
+
+The file is capped at the design file limit, 256 MiB by default (on desktop it can be
+raised up to 16 GiB). An embedded STEP source (`.step`), import record (`.records`) or
+mesh (`.mesh`) may expand to the STEP and import file limit, 512 MiB by default, and
+every other part to the design file limit. All declared expanded parts together, and all
+resolved payloads with repeated references counted, are each capped at the two limits
+added, 768 MiB by default. These limits guard opening a file. A save is written in full
+whatever its size. There are at most 10,000 entries. Duplicate/ambiguous entry names,
+path traversal, ZIP64 and multi-disk packages are refused. Entries are read in memory;
+no archive paths are extracted to the filesystem. Exact part lengths and ZIP CRCs are
+checked, along with blob hashes. Hashes detect correspondence and corruption, not trust.
+
+Saving retains the existing temporary-file/flush/rename protocol and `.bak` backup.
+Recovery reads both older JSON and new containers. Browser OPFS, downloads and recovery
+use the same container reader/writer; JSON export and Save As remain available.
+
+## Provisional saved display
+
+Saves with `preview: true` can include `cache/preview.json` and
+`cache/preview.bin` when the evaluated
+world display meshes are already warm. The window's Save and Save As ask for it, so a file
+browser can show the model in 3D (Quick Look on macOS, #19328); other engine saves omit this
+redundant display data unless they ask. `cache/preview.bin` is stored Deflate-compressed. It is
+separate from the native B-rep cache below. Saving never triangulates a cold body for this
+cache. Pending occurrence moves, active sketch edits, feature errors and oversized
+previews omit it. The cache is bounded to 8 MiB, 1,024 bodies and 100,000 triangles;
+its manifest is at most 64 KiB. Body names/colours and contiguous binary mesh slices
+use the same lossless encoding as imported meshes. Extra cache size is optional;
+it is omitted if it would put the container near the file-size cap.
+
+The manifest includes SHA-256 of the exact document metadata (whose blob references
+contain content hashes), the preview payload, `solidcraft-preview/1` and the application
+package version. A version mismatch invalidates the display cache. Development builds
+with the same package version may briefly show an older picture before the authoritative
+rebuild replaces it; previews never supply model state. Earlier draft containers using
+`solvecraft-container/1` remain readable, with their obsolete previews treated as misses.
+Missing, obsolete, oversized or malformed preview data is a cache miss, not a failed
+design open. All archive-wide safety budgets still apply.
+
+Desktop Open can render these meshes on its existing file worker and show a clearly
+labelled saved picture in the opening dialog before timeline reconstruction finishes.
+It uses only the normal command's file snapshot, without a second file read. The picture
+is approximate shading without face paint or picking. A conservative 16-million-pixel
+raster budget rejects excessive overdraw before rendering, including repeated large
+triangles in a small hostile cache. The picture is never adopted as editable
+geometry, used for measurements, or used to seed evaluated model state. The original
+design remains intact until the complete rebuilt session is ready. Cancellation or
+any change of active document/revision discards both preview and completion.
+
+Desktop Open takes the evaluation from the model cache when the file keeps one for
+this document and build (see below); otherwise it evaluates the timeline, as
+design reading in the CLI and browser does. The saved picture is not an
+interactive viewport.
+
+## Seekable reader (phase 2, first increment)
+
+`io::DesignContainerReader<R: Read + Seek>` accepts a container source such as a
+file or a memory cursor. It inspects a bounded ZIP directory suffix and entry
+headers, then `preview()` reads the optional display entries and document metadata.
+`read_document()` consumes the reader and resolves and validates the required
+source blobs through the same archive. No complete archive buffer is required.
+The existing byte-based readers use this implementation too; JSON keeps its existing
+reader. `read_design_file` integrates it with desktop Open using one file handle,
+without buffering the complete container. Browser VFS uses a memory cursor.
+
+Metadata used to validate a provisional cache is retained in an immutable buffer
+and reused for authoritative reconstruction. Concurrent in-place writes therefore
+either retain that document or fail required-part CRC/hash validation. Optional
+preview success never validates source blobs or makes a document editable. An invalid required blob still
+fails the later document read. ZIP directory scans can touch a bounded suffix of a
+stored blob; deferral means not loading or decoding the complete payload, not zero
+physical reads of its byte range. Standalone previews cap `document.json` at 16 MiB.
+When opening a design with a model cache, Open can check the cache against the full
+`document.json` within the authoritative part-size budget. Open reuses those bytes
+for document validation and loading.
+
+## Model cache
+
+Engine Save/Save As write the evaluated model with the design by default
+(`cache: true`; `cache: false` leaves it out): `cache/model.json` and
+`cache/bodies.bin`. Plain JSON, recovery/autosave and browser downloads do not
+carry it. Saving never forces placement, evaluation or tessellation: the model is
+the session's own evaluation, and only when it is the evaluation of the document
+being saved (`Model::is_current`). An active sketch or feature errors leave the
+cache out; the design saves as before. A component moved and not captured yet
+stops the save instead, naming it: capture or revert the move first (#9736). A cache
+over its budgets keeps fewer states (below) and is left out only when not even
+the final state fits.
+
+The model is the whole evaluation: every feature's result (warning, boolean
+diagnostics, whether it was skipped, its fingerprint) and the state after it
+(bodies, solved sketches, construction geometry, sheet metal bodies, threads,
+the blend records later features read, the bodies each body pattern left out,
+whose copies keep their stored names, and how each Frame Member finished its members' ends), and the body check mode it was evaluated
+under (`each_step`, `each_feature` or `off`): a design opened under another mode is
+evaluated again. A body made by constant-radius rounds is recorded with the edges they
+rounded and their radii, and the body they were made on (stored like any other body,
+once, though no state holds it): a later round at a corner where those rounds meet
+blends them again with it, in a design opened from the file as in one evaluated anew
+(a thinned cache keeps those bodies with the bodies made from them). States share what they share: a body that
+later features pass through unchanged, its face names and a solved sketch are each
+recorded once. Face names are kept as worked out (saving works out any not asked
+for yet), so a body taken from the file is named exactly as when it was saved.
+A design whose stored names predate format 14 (marked `?`) saves without a model:
+those names find no face or edge, and the features holding them ask for their
+references to be picked again (a sketch names the projections it lost instead).
+
+Both entries are Deflate-compressed (level one) under either compression policy: the
+encoded bodies shrink about fourfold (an imported assembly) to tenfold (modelled parts),
+for a few tens of milliseconds.
+
+`cache/bodies.bin` holds every distinct body once, in
+[SolidCraft's native B-rep encoding](native-brep.md), as contiguous slices. The
+encoding is exact: a decoded body is the body that was saved, number for number
+(procedural intersection curves, placed revolutions and planes are stored as the
+kernel holds them, never refitted). Identical bodies share one slice (keyed by the
+SHA-256 of their encoding), and a placed copy of a repeated part (an instance from
+a STEP assembly) records the part and its matrix, so it shows that part's display
+again instead of being meshed on its own.
+
+A mesh body (an imported STL or 3MF, or a STEP part shown as a mesh of its faces) has no
+B-rep to encode. Its slice starts `SCMESH01`, then the length of a JSON header (u32) and the
+header (its vertex and triangle counts, colour and paint), then each vertex as three f64
+and each triangle as three u32, little-endian: the triangles exactly as the body holds them.
+Before #9170 one mesh body left the cache out for the whole model. As for a B-rep body, a
+mesh body is kept only when its slice reads back as the same vertices, bit for bit, the
+same triangles, colour and paint; the picture shown while opening draws its triangles.
+
+`cache/model.json` records `solidcraft-model-cache/10`, the producer revision
+`solidcraft-truck-adapter/4`, the application version, the build (source commit,
+CPU architecture and OS), the evaluation source (below, with the CPU architecture
+and OS), the geometry kernel that computed it (`solidcore`; earlier builds could write `smlib`, a cache this build evaluates again), the SHA-256 of the exact `document.json` (whose blob references pin every
+STEP, mesh and image payload) and of `cache/bodies.bin`, the slices, each kernel
+body's slice and display share, and the model's records. A cache is read back only
+when the format, the producer, the evaluation source, the platform, the kernel and both
+digests match: the same source compiled for the same platform computes the same
+numbers on the same kernel; a design opened on the other kernel is evaluated on it. The application version and the commit are recorded, not compared.
+
+The evaluation source (`SOLIDCRAFT_EVALUATION_SOURCE`, `crates/io/build.rs`) is a
+digest of the committed source a model is computed from: the `doc` crate and every
+workspace crate it is built from (a test checks the list against their manifests),
+the vendored kernel in `solidcore/` and the patched dependencies in `vendor/` (not the
+interface's renderer), the locked versions of every other dependency, the workspace `Cargo.toml`
+without the application's version, `.cargo/config.toml`, and the cache's own reader. An update
+that changed none of it (the interface, the commands, other file formats, a new
+version number) opens designs from the caches the build before it wrote (#7168);
+one that changed any of it (a kernel fix, the codec, a dependency) evaluates them
+again, once, and the next save writes a cache of its own. Without `git` (Docker,
+Nix, or a source archive), `build.rs` hashes those same inputs from disk; a build
+whose source cannot be read (`"unknown"`) never reads a cache.
+
+The fixed budgets of earlier caches (4,096 bodies, 100,000 faces, 64 MiB) scale
+with the design now: up to 200,000 body records, 100,000 distinct bodies, a manifest
+of an eighth of the design file limit (32 MiB at the default limit, and never less)
+and a payload within the container's part limit (the design file limit),
+leaving room for the document. Individual bodies keep the codec's own limits. The
+archive-wide budgets in [Bounds and recovery](#bounds-and-recovery) are unchanged.
+Decoding runs under `kernel::guard` and is linear in the payload's bytes.
+
+A model whose cache would push the container past them keeps fewer states
+(`SavedModel::thinned`, #3220): the final state (what the design shows), then the
+other states, the slowest feature's first (the evaluations opening would otherwise
+repeat for longest), each while what it adds still fits: the bodies no state kept
+so far holds (a body is stored once however many states hold it) and the records
+of the state, those bodies, their names and sketches. Sheet bodies, like sketches, are
+written once and named by place in the states (most features leave the sheets as they were); a
+thinned cache keeps all of them. Sheets made from surfaces are written the same way, in a
+list of their own (`surface_sheets`; format 9 wrote them out again in every state). So are the
+tap markings (cosmetic threads): a state lists the
+markings of every feature before it, so writing them with each state grew with the square of the
+features (400 marked cylinders: 34 of a 37 MB manifest); each marking is written once and a state
+names its markings as runs of places, and a thinned cache keeps all of them. So are the states' sketch keys (the evaluation key of each
+sketch before the state): each distinct set is written once, as the keys it sets and drops
+relative to the set written before it, and a state names its set by place; a thinned cache
+keeps all of them too. Resolved face points are also stored once per feature and distinct value,
+with each state naming its entries as sorted runs of table positions. These are the points
+found before a feature ran: a pattern or mirror of a cut needs them when the cut split its
+target face. Thinning keeps and budgets the whole table. A cache without this table is
+discarded, so opening rebuilds the points from the design's history.
+When the rest of the
+manifest (the bodies' table, the slices) then leaves too little room, the choice
+is made again within that much less, and the final state alone is always tried.
+A feature whose state is left out records none. The cache is left out (and the
+save logs it) only when not even the final state fits; a thinned cache logs how
+many features kept their state.
+
+### Opening from the model
+
+Open takes the model as the design's evaluation (`Model::adopt`) when the key
+matches and every feature's fingerprint (its definition, the parameters and
+imported files it reads, the features before it, the timeline marker) is the one
+the opened document gives it now. Nothing is evaluated: the imported STEP text is
+resolved and hashed, never parsed. Every feature is up to date, so an edit
+evaluates from the first feature it changes, as after any evaluation: a feature
+appended or edited at the end evaluates from the saved final state, an edit to
+feature k from the saved state before k. Moving the timeline marker, undo and redo
+reuse the saved results whose fingerprints come back. `SOLIDCRAFT_NO_MODEL_CACHE`
+set evaluates anyway.
+
+A thinned cache is taken the same way, and the features whose state it left out
+are evaluated while opening, each from the state before it (kept or just
+evaluated); the states it kept after them stand. Opening then costs the
+evaluations of those features only, and the model is whole afterwards: nothing
+else in the application sees a missing state. Should one of them fail now, the
+features after it are evaluated too, as a full evaluation would.
+
+Any failure (a key or fingerprint mismatch, a malformed record, a body that does
+not decode) is a miss: the design is evaluated from its timeline as before, and
+only that.
+
+### Showing another build's model while opening
+
+A cache whose format, producer, kernel and document digest match but whose
+evaluation source or platform does not (a design saved by an earlier or later
+version, or by the same version on another operating system) is *stale*
+(`CacheStanding::Stale`). It is never the design's model: Open evaluates the
+timeline exactly as for a miss. A person's own Open (in the desktop and web app;
+not a program's `doc.open`, nor with "Wait for files to open") first shows the
+design as that cache has it, in a tab of its own, read with every bound and
+check a current cache has and taken without evaluating anything
+(`Session::provisional_from`): every feature's saved result when this build
+fingerprints the features the same way, otherwise only the model's final state
+(`Model::showing`, a model that is never evaluated, never current and never
+saved). The status line says it is rebuilding and shows the saved model. That
+design is `provisional`: view only. Only the view's commands, what the document
+says of itself and the commands that open another design run; everything else
+(edits, saves, exports, picks, measurements, plugins) is refused
+(`PROVISIONAL_REFUSAL`), so nothing acts on, saves or exports a body another
+build computed. The moment the evaluation is done the evaluated design takes the
+same tab, keeping the view, also while another tab is shown; a cancelled or
+failed open closes it and says why. A signed file shows nothing, as it adopts no
+cache.
+
+This replaces the earlier rule that a cache never supplies evaluated session
+state. It is safe because the cache is the result of evaluating exactly this
+document with exactly this evaluation source: the hashes tie it to the document (and
+through it to every source blob) and to its own payload, the evaluation key to the
+code that computed it, the fingerprints to every feature's inputs, and the exact encoding
+gives back the bodies number for number. Hashes are not trust: a crafted file can
+carry a cache whose geometry disagrees with its timeline, as a crafted STEP file
+can carry any geometry. Every decoded body passes the same structural and resource
+checks, under `kernel::guard`, and Compute All (`timeline.compute_all`) evaluates
+the whole timeline again.
+
+Before the session is ready the cache still supplies the picture (a bounded mesh
+of the placed bodies) shown while opening. Earlier `cache/key.json` and
+`cache/brep.bin` entries are ignored.
+
+## Review increments and kernel independence
+
+The implementation is split into the following review increments after the
+phase-one container PR (#327):
+
+1. Seekable IO and its read-volume/hostile-input tests (the API above).
+2. A versioned SolidCraft-owned B-rep schema and bounded binary codec, tested without
+   constructing a kernel body. Topology references, oriented edge uses and face
+   loops, geometric domains, analytic/spline curve and surface definitions, units,
+   tolerances and orientation must have explicit semantics. Preserve face-source
+   certificates, persistent names and history using SolidCraft-owned identities.
+   No kernel serialized structs, memory layouts, pointers or opaque kernel blobs
+   form part of the persisted contract. No evaluated STEP round trip is a substitute.
+3. Separate adapters between the neutral schema and supported kernels. Unsupported
+   geometry or provenance is a cache miss. Explicitly fitted intersection splines
+   carry their fitting target and remain provisional display geometry. A neutral
+   file schema alone does not prove interoperability: each adapter needs round-trip,
+   modelling and naming tests; compatibility with a second kernel is unverified
+   until that adapter exists. Kernel/version information belongs in producer and
+   capability metadata, not in the topology encoding. Conservative cache invalidation
+   is allowed across kernels while authoritative document reopening still works.
+4. Integrate deferred source reading and provisional B-rep display into the open
+   worker with immutable-input and document/revision guards. Rebuild authoritatively
+   before editing, picking or measuring. B-rep alone is not a complete evaluated
+   session: sketches, construction, placements and other non-solid state still matter.
+5. Measure cold first display, time until editing, save latency, size and peak memory
+   on a public STEP-based design. Include cache hits/misses, plain JSON and browser
+   fallback, and report baselines and limitations in `docs/perf.md`.
+
+Default saving must remain fast: do not force cold evaluation or meshing merely to
+produce a disposable cache. Do not add redundant display meshes by default; the
+existing preview remains opt-in. GPU tessellation is independent work. Continue
+using format/application constants rather than source-tree hashing build scripts,
+retain JSON Save As/MCP/script compatibility and the documented legacy shims, and
+run standalone wasm validation on each published code revision.
+
+## Portable thumbnail
+
+A save (with `cache`, the default) may add `cache/thumbnail.png` and its small
+`cache/thumbnail.json` key. The picture is a 512 x 384 PNG, bounded to 512 KiB,
+keyed by `solidcraft-thumbnail/2`, exact document SHA-256 and PNG SHA-256. The key
+also records the application version, but a reader does not require it: an update
+must not hide every saved picture. Pictures of the earlier
+`solidcraft-thumbnail/1` are misses and are drawn again.
+
+The picture is the model cut out over transparent pixels: the visible bodies with
+their appearances and edges, or the shown sketches of a design without bodies. The
+camera is always the isometric home view, orthographic, fitted to the model's
+outline with a margin of 6% of the shorter side. It has no backdrop, grid or axes.
+Because every picture is isometric, the app draws one ground grid in the theme's
+3D view colours under all of them (`ui_kit::file_preview`).
+
+A private, ancillary PNG chunk, `scSh`, holds the model's footprint: the model
+dropped onto its lowest level, as a 160 x 128 grey PNG covering picture pixels
+x -64 to 576 and y 0 to 512, at most 32 KiB. The app blurs it into the shadow on
+its grid. It travels inside the picture, so the container has no extra part, and
+other PNG readers skip it. A picture without it casts no shadow.
+
+A save draws the placed model with the renderer the host installed, or with the
+CPU rasterizer in a process with none, so command-line and headless saves have
+pictures too. It does not evaluate features. It does mesh bodies that nothing has
+drawn yet, giving up before the next body once meshing has taken five seconds,
+and it omits the picture of more than 1,024 bodies or 1,000,000 triangles. A
+design of more than 256 occurrences is not placed for its picture alone. An open
+sketch or a feature error does not drop the picture; pending moves and a joint
+drag do, as does `cache: false`. Plain JSON never contains the PNG. The same
+writer is used by desktop and browser saves.
+
+The seekable thumbnail reader checks the small key, retained document metadata,
+PNG size/header and hashes without resolving source blobs. The Home/Recent Files
+and parts library reader tries its local picture cache, then this portable
+picture, then its existing background reconstruction. PNG decoding, of the picture
+and of its footprint, has dimension and allocation limits. Missing, mismatched,
+truncated or malformed pictures are misses and never prevent authoritative
+document opening.
+
+On macOS, SolidCraft.app carries two Quick Look extensions (`apps/solidcraft-quicklook`): Finder
+shows this picture as the design's icon, and Space shows the design's saved display meshes
+(see "Provisional saved display") in a 3D view turned by dragging, panned by Shift-dragging,
+right-dragging or middle-dragging, zoomed by scrolling or pinching, and reset by
+Option-double-clicking or middle double-clicking, or this picture when the design has none. They read the container with
+`crates/design-preview`, which has no kernel and bounds every read as the writers do; they check
+the container format, the PNG header and size and every mesh blob, but not the caches' keys or
+build: a stale picture or mesh there only shows an older look. Core Graphics scales the PNG, and
+Metal draws the meshes only when the view changes; nothing evaluates or tessellates the model.
+A design with neither cache keeps the generic icon and card.
+
+Desktop thumbnail reads seek within the file. The browser VFS supplies a bounded
+in-memory buffer instead; it avoids geometry reconstruction but does not provide
+range-based OPFS reads. IO checks the PNG header and hashes, while the consuming
+UI performs the full bounded PNG decode.

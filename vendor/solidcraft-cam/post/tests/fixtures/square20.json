@@ -1,0 +1,44 @@
+{
+  "schema": "solidcraft-cam/toolpath/1",
+  "units": "mm",
+  "machine": { "post": "carvera", "work_offset": "G54" },
+  "stock": {
+    "size": [40.0, 40.0, 10.0],
+    "origin": "top_center",
+    "material": "aluminium_6061"
+  },
+  "tools": [
+    {
+      "id": "T1",
+      "type": "flat",
+      "diameter": 3.175,
+      "flutes": 2,
+      "flute_length": 12.0,
+      "rpm": 12000
+    }
+  ],
+  "operations": [
+    {
+      "id": "op1",
+      "type": "contour",
+      "tool": "T1",
+      "settings": {
+        "stepover": 2.0,
+        "stepdown": 1.0,
+        "feed": 800.0,
+        "plunge": 200.0,
+        "safe_z": 5.0,
+        "retract_z": 10.0
+      },
+      "segments": [
+        { "kind": "rapid", "to": [-10.0, -10.0, 5.0] },
+        { "kind": "feed", "to": [-10.0, -10.0, -1.0] },
+        { "kind": "feed", "to": [10.0, -10.0, -1.0] },
+        { "kind": "feed", "to": [10.0, 10.0, -1.0] },
+        { "kind": "feed", "to": [-10.0, 10.0, -1.0] },
+        { "kind": "feed", "to": [-10.0, -10.0, -1.0] }
+      ]
+    }
+  ],
+  "meta": { "generator": "test fixture", "generated_at": "2026-10-29", "warnings": [] }
+}

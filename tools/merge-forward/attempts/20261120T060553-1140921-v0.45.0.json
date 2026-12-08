@@ -1,0 +1,54 @@
+{
+  "date": "2026-11-20T06:05:53Z",
+  "run_id": "20261120T060553-1140921",
+  "tracked_tag": "v0.45.0-rc.4",
+  "tracked_commit": "6dc820a8046b860d2e645e044fd4e90f6149f4c2",
+  "branch": "port/v0.44.1",
+  "branch_tip_before": "6f3cca4299364703e6f4da5ce5149834583f52d2",
+  "candidate_tag": "v0.45.0",
+  "candidate_commit": "e8ce12ef78fe76281a04b7242a9ce059ff7d5067",
+  "conflicts": 6,
+  "conflict_files": [
+    "crates/control/src/request.rs",
+    "crates/doc/src/tests.rs",
+    "crates/engine/src/tests.rs",
+    "crates/ui-egui/src/context_menu.rs",
+    "crates/ui-egui/src/menu_tests.rs",
+    "crates/ui-egui/src/scenario.rs"
+  ],
+  "clean": false,
+  "error": null,
+  "log": "/mnt/volume/sc-merge-forward/logs/attempt-20261120T060553-1140921-v0.45.0.log",
+  "verification": {
+    "branch_tip_unchanged": true,
+    "worktree_heads_unchanged": true,
+    "installed_builds_unchanged": true,
+    "appimage_changes": [],
+    "safe": true
+  },
+  "drift": {
+    "base_tag": "v0.45.0-rc.4",
+    "base_commit": "6dc820a8046b860d2e645e044fd4e90f6149f4c2",
+    "newest_tag": "v0.45.0",
+    "newest_commit": "e8ce12ef78fe76281a04b7242a9ce059ff7d5067",
+    "commits_behind": 187,
+    "minor_versions_behind": 0,
+    "days_since_last_success": 0,
+    "newest_tag_date": "2026-11-19T14:52:05-05:00"
+  },
+  "cleaned_stale_runs": [],
+  "generated_conflicts": [],
+  "source_conflicts": [
+    "crates/control/src/request.rs",
+    "crates/doc/src/tests.rs",
+    "crates/engine/src/tests.rs",
+    "crates/ui-egui/src/context_menu.rs",
+    "crates/ui-egui/src/menu_tests.rs",
+    "crates/ui-egui/src/scenario.rs"
+  ],
+  "fingerprint_before": {
+    "branch_tip": "6f3cca4299364703e6f4da5ce5149834583f52d2"
+  },
+  "duration_seconds": 5,
+  "record": "/home/austin/wt-port/tools/merge-forward/attempts/20261120T060553-1140921-v0.45.0.json"
+}

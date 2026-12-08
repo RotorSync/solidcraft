@@ -1,0 +1,144 @@
+{
+  "id": "carvera_c1_stock",
+  "name": "Makera Carvera C1 (stock firmware)",
+  "model": "Makera Carvera C1",
+  "firmware": "stock",
+  "post": "carvera",
+  "source": "solidcraft-refs/carvera/CARVERA_SPEC.md §4a (MakeraInc/CarveraFirmware: ATCHandler.cpp:114-123 tool_number = 6 and :1898-1901 ALARM: Invalid tool; the M6 handler has no S/R/H/C operand, no M493.3-.6, no M890 slot management)",
+  "envelope": {
+    "x": 360.0,
+    "y": 240.0,
+    "z": 140.0,
+    "z_check": 135.0
+  },
+  "travel": {
+    "x": 371.0,
+    "y": 250.0,
+    "z": 135.0
+  },
+  "bed": {
+    "x": 360.0,
+    "y": 240.0
+  },
+  "gantry_clearance": 120.0,
+  "spindle": {
+    "min_rpm": 1000.0,
+    "max_rpm": 15000.0,
+    "power_w": 200.0,
+    "closed_loop": true,
+    "tool_holder": "makera_quick_change",
+    "max_shank_dia": 8.0,
+    "max_temp_c": 70.0,
+    "collets": [
+      { "index": 1, "dia": 3.0, "label": "3 mm" },
+      { "index": 2, "dia": 3.175, "label": "1/8 in" },
+      { "index": 3, "dia": 4.0, "label": "4 mm" },
+      { "index": 4, "dia": 6.0, "label": "6 mm" },
+      { "index": 5, "dia": 6.35, "label": "1/4 in" },
+      { "index": 6, "dia": 8.0, "label": "8 mm" }
+    ],
+    "holder": {
+      "source": "Makera's own machine model, CarveraC1_4 Axis_MachineModel v15.step, body `Spindle`: sliced normal to its 186.24 mm long axis in 0.20 mm slabs, each intersection solid tessellated at 0.05 mm, radius measured from the axis point (94.000, 47.000), section area cross-checked as slab volume / thickness. Cross-checked against CarveraC1_MachineModel DETAILED.step, body `Spindle`, whose cartridge lies on the same axis point. The full measurement is /home/austin/solidcraft-refs/carvera/c1_holder_profile.json (c1_holder_profile.md) — do not re-slice it to read these numbers. The nose does not change with the firmware: `carvera_c1` and `carvera_c1_stock` keep one text for it, so the machine's spindle cannot drift between them.",
+      "sections": [
+        { "from": 0.0, "to": 22.64, "radius": 8.3, "word": "the Ø16.6 mm collet collar" },
+        { "from": 22.64, "to": 46.98, "half": [20.78, 20.89], "word": "the 41.6 × 41.8 mm cartridge boss" },
+        { "from": 46.98, "to": 186.24, "half": [53.0, 83.0], "word": "the 106 × 166 mm spindle head envelope around the 84.8 × 130 mm off-axis head",
+          "drawn": { "half": [42.42, 65.0], "centre": [-10.58, 18.0], "word": "the 84.84 × 130 mm head block" } }
+      ],
+      "exit_bore_dia": 6.0,
+      "unknowns": [
+        "The first millimetre of the collar is a 45° chamfer from OD 14.6 to 16.6; it is held here at the collar's own radius, which is the conservative reading of the taper and keeps one body of revolution for the nose instead of two.",
+        "C1 is documented as accepting a Ø8 mm shank, but BOTH Makera models show only a Ø6.0 mm bore at the nose — the model cannot pass an Ø8 shank. The bore is carried as a fact and is NOT used to bound anything: the shank is inside it, so it is off the collision path. The physical clearance is unconfirmed.",
+        "The head block is 84.84 × 130 mm with the tool axis off its centre: in the unplaced body the axis at (94, 47) leaves 53.0 mm to the −X face and 83.0 mm to the +Y face. Its extents are carried symmetric about the axis because the STEP stores the body unplaced and the assembly transform that would orient it is unverified — a symmetric box cannot be wrong about which way the head leans, and it can only over-report (never under-report) a collision. That box is 106 × 166 mm, so this section's word names the box it sweeps and the 84.8 × 130 mm head inside it: the two sizes are different quantities, and a label that gave the head's own size beside the box's numbers read as a 106 × 166 head.",
+        "Only the body's own geometry was measured. The transform that places it on the machine was not verified, and the collar and cartridge boss are the on-axis bodies that survive it: both are centred on the tool axis, so no placement can move them."
+      ]
+    }
+  },
+  "feeds": {
+    "max_feed_xy": 3000.0,
+    "max_feed_z": null,
+    "max_rapid": 3000.0,
+    "default_feed": null,
+    "default_rapid": null,
+    "acceleration_xyz": 150.0,
+    "junction_deviation_mm": 0.01,
+    "acceleration_a": null,
+    "planner_source": "Makera's own firmware configuration, CarveraFirmware/src/config2.default: `acceleration 150` (mm/s2) and `junction_deviation 0.01` (mm). The machine's SD-card config was never dumped, so a machine whose card re-states either number should re-state it here."
+  },
+  "atc": {
+    "present": true,
+    "slots": 6,
+    "probe_slot": 0,
+    "empty_slot": -1,
+    "max_tool_number": 6,
+    "operands": {
+      "s": false,
+      "r": false,
+      "h": false,
+      "c": false
+    },
+    "collet_change_max_index": 0,
+    "slot_planning": null
+  },
+  "tool_length": {
+    "mode": "probe",
+    "g43": false,
+    "calibrate": null,
+    "rack_always_calibrates": true,
+    "h_halts_with_reference": false
+  },
+  "probe": {
+    "style": "off",
+    "tool_number": 0,
+    "declare": "M493.2 T0",
+    "subcodes": ["0", "1", "2"],
+    "m495_origin": "M495 X<x> Y<y>",
+    "margin": "M495 X<x> Y<y> C<cx> D<dy>",
+    "zprobe_offset": "M495 X<x> Y<y> O<ox> F<oy>",
+    "level_grid": "M495 X<x> Y<y> A<ax> B<by> I<ix> J<jy> H<h>",
+    "clearance_flag": true,
+    "grid": [5, 5],
+    "clearance": 2.0,
+    "offset": [0.0, 0.0],
+    "tip_mm": 3.175
+  },
+  "dialect": {
+    "units": "mm",
+    "wcs": "G54",
+    "dwell": "G4 S<n>",
+    "dwell_sub_second": "G4 P<n.nn>",
+    "program_end": "M2",
+    "arc_mode": "chords",
+    "arc_modes": ["chords", "ij_arcs"],
+    "comment_style": "parentheses",
+    "decimals": 3,
+    "file_extension": "cnc",
+    "home": "G28.2",
+    "clearance_position": "G28",
+    "machine_coords": "G53",
+    "subprogram": "M98 P<n>",
+    "spindle_direction": "M3",
+    "coolant": {
+      "air": "M7/M9",
+      "vacuum": "M801/M802",
+      "auto_vacuum": "M331/M332",
+      "external": "M851/M852",
+      "flood": "unsupported"
+    },
+    "dust": true,
+    "requires_homing": true,
+    "soft_limits": true,
+    "rapid_before_plunge": true,
+    "laser": false,
+    "max_line_words": null
+  },
+  "unknowns": {
+    "feeds.max_feed_z": "no C1 machine-config dump exists; the only dump found is a Carvera Air file and must not be applied to a C1",
+    "feeds.acceleration_a": "never published for the C1 (Air is 360 deg/s2)",
+    "feeds.default_feed": "the Air dump's 1000 mm/min is an Air value; the C1 SD config was never seen",
+    "feeds.default_rapid": "the Air dump's 3000 mm/min is an Air value; the C1 SD config was never seen",
+    "spindle.configured_clamp": "spindle.min_rpm/max_rpm on the machine's SD card are unpublished (code defaults 100/5000)",
+    "atc.max_tool_number": "stock hard-codes 6 and ALARMs above it; 8 needs the CE1-expand factory bit and no 8-pocket Carvera is sold",
+    "dialect.max_line_words": "no line-length or word-count limit is documented"
+  }
+}

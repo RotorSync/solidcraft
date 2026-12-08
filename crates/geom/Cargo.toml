@@ -1,0 +1,20 @@
+[package]
+name = "solidcraft-geom"
+description = "SolidCraft geometry foundation: vectors, planes, frames, meshes and their measures"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+solidcraft-kernel-services = { workspace = true }
+serde = { workspace = true }
+solidcore-record = { workspace = true }
+solidcore-tess = { workspace = true }
+thiserror = { workspace = true }
+unicode-general-category = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

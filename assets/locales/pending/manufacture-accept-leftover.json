@@ -1,0 +1,13 @@
+{
+  "en": {
+    "ui.manufacture_accept_leftover": "Accept this leftover",
+    "ui.manufacture_accept_why": "Why does this material stand? The reason goes into the job, the program's header and the setup sheet.",
+    "ui.manufacture_accept_why_hint": "An acceptance is one place, with a reason: `3.00 mm of flute is the rack's longest that fits; the rest comes from the second setup`.",
+    "ui.manufacture_accept_reason_hint": "Why is it accepted? (required — a bare `ok` is not a reason)",
+    "ui.manufacture_accept_done_one": "Accepted. `cam.verify` still names 1 finding nobody has accepted.",
+    "ui.manufacture_accept_done_many": "Accepted. `cam.verify` still names {count} findings nobody has accepted.",
+    "ui.manufacture_post_accepted_one": "Posted with 1 accepted leftover — `cam.verify` still says {verdict}",
+    "ui.manufacture_post_accepted_many": "Posted with {count} accepted leftovers — `cam.verify` still says {verdict}",
+    "ui.manufacture_post_accepted_where": "Nothing was overridden: each place was accepted in the job, with its reason, and the program's header and the setup sheet carry the list."
+  }
+}

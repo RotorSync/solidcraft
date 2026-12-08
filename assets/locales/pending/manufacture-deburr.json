@@ -1,0 +1,19 @@
+{
+  "en": {
+    "ui.manufacture_deburr_added": "Deburr added:",
+    "ui.manufacture_deburr_blurb": "A deburr breaks the rims the cuts leave — the arris round a pocket, a hole or the outline. Tick the ones that need breaking, or tick none to take every top rim a cutter can reach. State the edge break; the depth follows from the bit's own point angle, so there is no depth field.",
+    "ui.manufacture_deburr_check": "Check the edges",
+    "ui.manufacture_deburr_checked": "Edges checked",
+    "ui.manufacture_deburr_dull": "T{tool} is a {shape} — a flat leaves a square-bottomed slot and no bevel. A deburr needs a flank that slopes back to its point: mount a V-bit or a chamfer mill, or a ball nose.",
+    "ui.manufacture_deburr_edges": "EDGES — WHAT THE CUT LEFT",
+    "ui.manufacture_deburr_edges_failed": "The cut edges could not be read: {why}",
+    "ui.manufacture_deburr_every": "Every top rim",
+    "ui.manufacture_deburr_left": "Still square",
+    "ui.manufacture_deburr_no_edges": "No cut edge yet: a deburr breaks a rim a cut created, so cut the pocket, the hole or the outline first.",
+    "ui.manufacture_deburr_ticked": "Breaking {ids}",
+    "ui.manufacture_deburr_tool": "Bit",
+    "ui.manufacture_deburr_unreachable": "{id} stands under material a cutter cannot pass over — cut the level above it first, or the pass will plan a rim the machine cannot reach.",
+    "ui.manufacture_deburr_width": "Edge break, mm",
+    "ui.manufacture_op_deburr": "Deburr"
+  }
+}

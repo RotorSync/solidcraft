@@ -1,0 +1,14 @@
+{
+  "en": {
+    "ui.manufacture_dry_run": "Dry run",
+    "ui.manufacture_dry_run_blank": "blank lifts by the least that clears the stock",
+    "ui.manufacture_dry_run_help": "Writes the twin beside the program — `…_dryrun.nc`, the same moves with every Z word lifted clear of the stock — and leaves the cutting file exactly as it was.",
+    "ui.manufacture_dry_run_line": "(DRY RUN — nothing is cut, Z shifted +{lift} mm, written beside the program)",
+    "ui.manufacture_dry_run_line_blank": "(DRY RUN — nothing is cut, the least lift that clears the stock, written beside the program)",
+    "ui.manufacture_dry_run_off": "Write the air-cut twin beside the program: every Z lifted, the cutting file untouched",
+    "ui.manufacture_post_preflight_dry_run": "Dry run — {path}; the cutting program {source} is untouched",
+    "ui.manufacture_post_preflight_dry_run_row": "Dry run",
+    "ui.manufacture_post_preflight_dry_run_values": "lift +{lift} mm · deepest of the shifted program {min} mm",
+    "ui.manufacture_post_preflight_lowest": "Lowest Z"
+  }
+}

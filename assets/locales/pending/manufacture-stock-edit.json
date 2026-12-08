@@ -1,0 +1,9 @@
+{
+  "en": {
+    "ui.manufacture_job_set": "the job's setup was updated in place",
+    "ui.manufacture_create_discards": "Create job starts a new job: it drops {count} toolpath(s), the work origin and the rack's own lengths. The fields above set the blank of the job you already have, and keep them.",
+    "ui.manufacture_create_anyway": "Create anyway",
+    "ui.manufacture_create_cancel": "Keep the job",
+    "ui.manufacture_create_kept": "the job was left exactly as it was"
+  }
+}

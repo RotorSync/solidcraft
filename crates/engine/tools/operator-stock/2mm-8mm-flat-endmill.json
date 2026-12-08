@@ -1,0 +1,95 @@
+{
+  "id": "user/2mm-8mm-flat-endmill",
+  "family": "My Tools",
+  "name": "2 mm flat end mill, 8 mm cutting length",
+  "manufacturer": null,
+  "part_number": null,
+  "kind": "flat",
+  "source_type": "operator",
+  "diameter": 2.0,
+  "corner_radius": null,
+  "tip_angle": null,
+  "tip_diameter": null,
+  "flutes": null,
+  "flute_length": 8.0,
+  "shaft": 3.175,
+  "collet": 2,
+  "library_number": null,
+  "overall_length": null,
+  "shoulder_length": null,
+  "thread_pitch": null,
+  "product_link": null,
+  "provenance": "the operator's own stock: a 2 mm flat end mill with 8 mm of cutting length \u2014 his own statement of the bit in his hand, and the two measurements this row was created from. Everything else here is inherited and traceable: the shank, the collet, the corner radius and every material preset are the catalogue's own \u00d82 mm flat row for the same 8 mm cutting length (o-flute-bits/spiral-o-metal-2-8mm), because a cutting speed follows the diameter and the material, not the bit's brand; fractions left by that row's surface-speed arithmetic are rounded to whole rpm and mm/min. NOT recorded, and declared UNKNOWN rather than copied from the look-alike row: the maker and part number (there is no packet), the number of flutes, the helix and any coating \u2014 the catalogue's \u00d82 mm flat is a single-tooth O-flute, a different cutter, and an invented flute count would authorise an entry this bit was never measured for. The feeds are a starting point the operator raises or lowers once the cut is heard.",
+  "unknown": [
+    "manufacturer",
+    "part_number",
+    "flutes",
+    "helix",
+    "coating",
+    "overall_length",
+    "shoulder_length",
+    "product_link"
+  ],
+  "presets": [
+    {
+      "material": "Softwood",
+      "rpm": 12000,
+      "feed": 500,
+      "feed_per_rev": null,
+      "plunge": 200,
+      "stepdown": 1,
+      "stepover": null,
+      "stock_to_leave": null
+    },
+    {
+      "material": "Hardwood",
+      "rpm": 12000,
+      "feed": 1000,
+      "feed_per_rev": null,
+      "plunge": 300,
+      "stepdown": 0.5,
+      "stepover": null,
+      "stock_to_leave": null
+    },
+    {
+      "material": "Plastic",
+      "rpm": 12000,
+      "feed": 1000,
+      "feed_per_rev": null,
+      "plunge": 300,
+      "stepdown": 0.5,
+      "stepover": null,
+      "stock_to_leave": null
+    },
+    {
+      "material": "PVC",
+      "rpm": 15000,
+      "feed": 960,
+      "feed_per_rev": null,
+      "plunge": 280,
+      "stepdown": 1,
+      "stepover": 0.286,
+      "stock_to_leave": 0.25
+    },
+    {
+      "material": "CPVC",
+      "rpm": 12000,
+      "feed": 650,
+      "feed_per_rev": null,
+      "plunge": 190,
+      "stepdown": 1,
+      "stepover": 0.286,
+      "stock_to_leave": 0.25
+    },
+    {
+      "material": "ABS",
+      "rpm": 15000,
+      "feed": 1200,
+      "feed_per_rev": null,
+      "plunge": 300,
+      "stepdown": 1,
+      "stepover": 0.286,
+      "stock_to_leave": 0.25
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "en": {
+    "ui.manufacture_tool_changes": "tool changes",
+    "ui.manufacture_group_cutter": "One block per cutter",
+    "ui.manufacture_order_pinned": "your order",
+    "ui.manufacture_order_pinned_hint": "You moved these rows by hand, so nothing re-sorts them on its own. Pressing again takes the grouped order, which spends fewer tool changes.",
+    "ui.manufacture_order_refused": "order left alone",
+    "ui.manufacture_order_now": "run order"
+  }
+}

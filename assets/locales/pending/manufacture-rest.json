@@ -1,0 +1,18 @@
+{
+  "en": {
+    "ui.manufacture_op_rest": "Rest",
+    "ui.manufacture_region_rest": "rest · {area} mm² derived",
+    "ui.manufacture_rest_added": "Rest added:",
+    "ui.manufacture_rest_areas": "remove {remove} · cut {cut} · square {square} · corner {corner} mm²",
+    "ui.manufacture_rest_blurb": "A rest pass takes the material the cutter before it could not reach: its region is derived from the stock that row left and that cutter's own reach, so there is no boundary to pick and no depth to state. Give the thinnest leftover worth chasing — blank is none, every corner included — where the leftover is read from, and the cutter whose reach defines it. The pass itself runs with the rack's first cutter; re-tool the row after adding it if that is the wrong one.",
+    "ui.manufacture_rest_ignore_below": "Ignore leftovers thinner than, mm",
+    "ui.manufacture_rest_ignored": "ignored under the threshold: {thin} mm² thinner · {narrow} mm² a feather",
+    "ui.manufacture_rest_no_previous": "No operation ahead of it: a rest pass reads what the row before it left standing, so cut one first — or read the leftover from the stock.",
+    "ui.manufacture_rest_reference": "Reference cutter",
+    "ui.manufacture_rest_source": "REST — WHERE THE LEFTOVER COMES FROM",
+    "ui.manufacture_rest_source_previous": "previous operation",
+    "ui.manufacture_rest_source_stock": "in-process stock",
+    "ui.manufacture_rest_tool": "T{slot} {name} · Ø{diameter} mm",
+    "ui.manufacture_rest_used": "leftover from the {source} · ignore below {threshold} mm · reference {reference}"
+  }
+}

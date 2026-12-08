@@ -1,0 +1,49 @@
+{
+  "date": "2026-11-19T12:57:21Z",
+  "run_id": "20261119T125721-226798",
+  "tracked_tag": "v0.44.1",
+  "tracked_commit": "e151d5ea6866fb055e011379153fb1cae0566f22",
+  "branch": "port/v0.44.1",
+  "branch_tip_before": "a021020fff9d2e052698bd2858ea77883972cc3c",
+  "candidate_tag": "v0.45.0-rc.4",
+  "candidate_commit": "6dc820a8046b860d2e645e044fd4e90f6149f4c2",
+  "conflicts": 10,
+  "conflict_files": [
+    "Cargo.lock",
+    "crates/doc/src/document.rs",
+    "crates/doc/src/format.rs",
+    "crates/engine/Cargo.toml",
+    "crates/engine/src/lib.rs",
+    "crates/kernel/src/step_in/tests.rs",
+    "crates/ui-egui/src/context_menu.rs",
+    "crates/ui-egui/src/lib.rs",
+    "crates/ui-egui/src/test_support.rs",
+    "crates/ui-egui/src/workspace.rs"
+  ],
+  "clean": false,
+  "error": null,
+  "log": "/mnt/volume/sc-merge-forward/logs/attempt-20261119T125721-226798-v0.45.0-rc.4.log",
+  "verification": {
+    "branch_tip_unchanged": true,
+    "worktree_heads_unchanged": true,
+    "installed_builds_unchanged": true,
+    "appimage_changes": [],
+    "safe": true
+  },
+  "drift": {
+    "base_tag": "v0.44.1",
+    "base_commit": "e151d5ea6866fb055e011379153fb1cae0566f22",
+    "newest_tag": "v0.45.0-rc.4",
+    "newest_commit": "6dc820a8046b860d2e645e044fd4e90f6149f4c2",
+    "commits_behind": 449,
+    "minor_versions_behind": 1,
+    "days_since_last_success": 0,
+    "newest_tag_date": "2026-11-18T18:40:40-05:00"
+  },
+  "cleaned_stale_runs": [],
+  "fingerprint_before": {
+    "branch_tip": "a021020fff9d2e052698bd2858ea77883972cc3c"
+  },
+  "duration_seconds": 8,
+  "record": "/home/austin/wt-port/tools/merge-forward/attempts/20261119T125721-226798-v0.45.0-rc.4.json"
+}

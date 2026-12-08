@@ -1,0 +1,10 @@
+{
+  "en": {
+    "ui.manufacture_air_cut": "Air cut",
+    "ui.manufacture_air_cut_bad_mm": "the lift has to be a positive number of millimetres, or blank for the job's clearance",
+    "ui.manufacture_air_cut_blank": "blank lifts by the job's own clearance",
+    "ui.manufacture_air_cut_help": "Nothing is cut: every Z word is lifted clear of the stock, so the program can be run on the machine with the spindle clear.",
+    "ui.manufacture_air_cut_lift": "Lift, mm",
+    "ui.manufacture_air_cut_off": "Dry run — every Z word lifted clear of the stock, so nothing is cut"
+  }
+}

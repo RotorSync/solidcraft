@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Cam toolpath add</title>
+  <path d="M32 30L50 40L32 50L14 40Z" fill="#e2e8ef"/>
+  <path d="M14 40L32 50L32 56L14 46Z" fill="#b8c3cf"/>
+  <path d="M50 40L32 50L32 56L50 46Z" fill="#8e9faf"/>
+  <path d="M32 30L50 40L50 46L32 56L14 46L14 40Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 30L32 50M14 40L32 50L50 40" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M13 37L21 22L30 30L43 13" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="48" cy="48" r="8" fill="#328bd3" stroke="#34465b" stroke-width="2.2"/>
+  <path d="M48 43.5L48 52.5M43.5 48L52.5 48" fill="none" stroke="#ffffff" stroke-width="2.8" stroke-linecap="round"/>
+</svg>

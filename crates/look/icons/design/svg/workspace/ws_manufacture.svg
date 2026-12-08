@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Ws manufacture</title>
+  <path d="M32 27L52 39L32 51L12 39Z" fill="#e2e8ef"/>
+  <path d="M12 39L32 51L32 57L12 45Z" fill="#b8c3cf"/>
+  <path d="M52 39L32 51L32 57L52 45Z" fill="#8e9faf"/>
+  <path d="M32 27L52 39L52 45L32 57L12 45L12 39Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 27L32 51M12 39L32 51L52 39" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M25 4L39 4L39 13L38 13L38 22L26 22L26 13L25 13Z" fill="#b8c3cf" stroke="#34465b" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M30 8L30 16M34 8L34 16" fill="none" stroke="#236ead" stroke-width="2.2" stroke-linecap="round"/>
+</svg>

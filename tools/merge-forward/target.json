@@ -1,0 +1,78 @@
+{
+  "schema": 1,
+  "upstream_remote": "origin",
+  "tracked_branch": "port/v0.44.1",
+  "target_tag": "v0.47.0",
+  "target_commit": "56d2ede6f36621ff4e369b7bd5b2c64a6d42d63c",
+  "card_threshold_conflicts": 8,
+  "advances": [
+    {
+      "tag": "v0.44.1",
+      "tag_commit": "e151d5ea6866fb055e011379153fb1cae0566f22",
+      "landed_as": "095fcad71a1a1d960ec07b3f3025c1c4969b13a5",
+      "branch": "port/v0.44.1",
+      "date": "2026-11-19T03:21:47Z",
+      "by": "initial port",
+      "card": ""
+    },
+    {
+      "tag": "v0.45.0-rc.4",
+      "tag_commit": "6dc820a8046b860d2e645e044fd4e90f6149f4c2",
+      "landed_as": "8f5718bc11fe101581d4c5e1a8ad94e094232788",
+      "branch": "port/v0.44.1",
+      "date": "2026-11-19T16:05:47Z",
+      "by": "coding",
+      "card": "t_20655be6",
+      "note": ""
+    },
+    {
+      "tag": "v0.47.0",
+      "tag_commit": "56d2ede6f36621ff4e369b7bd5b2c64a6d42d63c",
+      "landed_as": "3a8d8d57b8a5620728f7acdd923b773554662390",
+      "branch": "port/v0.44.1",
+      "date": "2026-11-23T19:22:41Z",
+      "by": "coding",
+      "card": "t_202cf2ee",
+      "note": "12-file conflict set resolved in worktree /mnt/volume/mf-v047; CAM 636 passed/0 failed, kernel known-red 5 named"
+    }
+  ],
+  "last_success": {
+    "tag": "v0.47.0",
+    "commit": "56d2ede6f36621ff4e369b7bd5b2c64a6d42d63c",
+    "merge_commit": "3a8d8d57b8a5620728f7acdd923b773554662390",
+    "date": "2026-11-23T19:22:41Z",
+    "branches": [
+      "port/v0.44.1"
+    ],
+    "card": "t_202cf2ee",
+    "evidence": "advance_target.py verified the tag is an ancestor of the branch tip"
+  },
+  "last_attempt": {
+    "date": "2026-11-23T10:44:13Z",
+    "candidate_tag": "v0.47.0",
+    "candidate_commit": "56d2ede6f36621ff4e369b7bd5b2c64a6d42d63c",
+    "conflicts": 12,
+    "conflict_count": 12,
+    "generated_conflicts": [],
+    "source_conflicts": [
+      "crates/control/src/request.rs",
+      "crates/doc/src/document.rs",
+      "crates/doc/src/tests.rs",
+      "crates/engine/src/lib.rs",
+      "crates/engine/src/tests.rs",
+      "crates/ui-egui/src/context_menu.rs",
+      "crates/ui-egui/src/gpu.rs",
+      "crates/ui-egui/src/lib.rs",
+      "crates/ui-egui/src/menu_tests.rs",
+      "crates/ui-egui/src/scenario.rs",
+      "crates/ui-egui/src/viewport.rs",
+      "crates/ui-egui/src/workspace.rs"
+    ],
+    "clean": false,
+    "safe": true,
+    "record": "/home/austin/wt-port/tools/merge-forward/attempts/20261123T104413-440120-v0.47.0.json",
+    "duration_seconds": 6
+  },
+  "hotspots": [],
+  "owned_paths": "tools/merge-forward/owned-paths.txt"
+}

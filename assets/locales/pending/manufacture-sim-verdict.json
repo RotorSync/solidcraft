@@ -1,0 +1,17 @@
+{
+  "en": {
+    "cmd.cam.sim.check": "Check Simulated Part",
+    "ui.manufacture_sim_unjudged": "Not judged yet: play the program to its end and the stock will be checked against the part. Material removed is not that check.",
+    "ui.manufacture_sim_complete": "COMPLETE — this program finishes the part",
+    "ui.manufacture_sim_complete_what": "Every place the design wants void has been cut away: no material is left standing where the part should be open, and the plan named no feature it could not cut.",
+    "ui.manufacture_sim_incomplete": "NOT THE PART — {count} place(s) the program never reached",
+    "ui.manufacture_sim_incomplete_what": "The stock on screen is what this program removes, and it is not the part the design asks for. The places below are material still standing where the design wants void; they are drawn in the viewport in the warning colour, and they stay on screen until the program changes.",
+    "ui.manufacture_sim_unknown": "COULD NOT BE JUDGED",
+    "ui.manufacture_sim_places": "Places the program never reached",
+    "ui.manufacture_sim_more": "… and {count} more; `cam.sim.check` lists them all",
+    "ui.manufacture_sim_skipped": "The plan could not cut these {count} features",
+    "ui.manufacture_sim_skipped_none": "No feature is recorded as one this program does not cut.",
+    "ui.manufacture_sim_judged_at": "Judged at a {cell} mm cell over {seconds} s of program, against the part in the design.",
+    "ui.manufacture_sim_check_failed": "The check could not run: {why}"
+  }
+}

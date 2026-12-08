@@ -1,0 +1,33 @@
+{
+  "en": {
+    "ui.manufacture_post_preflight": "Preflight — the program Export writes",
+    "ui.manufacture_post_preflight_check": "Check",
+    "ui.manufacture_post_preflight_clean": "{verdict} — no failing finding",
+    "ui.manufacture_post_preflight_clock": "Time",
+    "ui.manufacture_post_preflight_failing_many": "{verdict} — {count} failing findings",
+    "ui.manufacture_post_preflight_failing_one": "{verdict} — 1 failing finding",
+    "ui.manufacture_post_preflight_identity": "Identity",
+    "ui.manufacture_post_preflight_lines": "Program",
+    "ui.manufacture_post_preflight_no_tool": "the spindle's own tool",
+    "ui.manufacture_post_preflight_program": "{lines} lines · {bytes} bytes",
+    "ui.manufacture_post_preflight_range": "Cuts",
+    "ui.manufacture_post_preflight_reading": "Reading the program Export would write…",
+    "ui.manufacture_post_preflight_retract": "{max} mm — clearance plane, not the cut",
+    "ui.manufacture_post_preflight_retract_to": "Retracts to",
+    "ui.manufacture_post_preflight_tabs": "Tabs",
+    "ui.manufacture_post_preflight_tabs_many": "{count} holding tabs",
+    "ui.manufacture_post_preflight_tabs_none": "none — the part comes free of the blank",
+    "ui.manufacture_post_preflight_tabs_one": "1 holding tab",
+    "ui.manufacture_post_preflight_time": "{clock} · {cut} mm of cutting",
+    "ui.manufacture_post_preflight_tools": "Tools",
+    "ui.manufacture_post_preflight_tools_many": "{slots} — {count} changes in run order",
+    "ui.manufacture_post_preflight_tools_none": "{slots} — no tool change",
+    "ui.manufacture_post_preflight_tools_one": "{slots} — 1 change in run order",
+    "ui.manufacture_post_preflight_unpostable": "Cannot be posted: {reason}",
+    "ui.manufacture_post_preflight_warning_many": "{count} warnings",
+    "ui.manufacture_post_preflight_warning_one": "1 warning",
+    "ui.manufacture_post_preflight_written": "Written {when} — {path}",
+    "ui.manufacture_post_preflight_z": "0.00 to {min} mm — {depth} mm below the stock top",
+    "ui.manufacture_post_preflight_z_above": "nothing below the stock top — lowest Z {min} mm"
+  }
+}

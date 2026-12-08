@@ -1,0 +1,23 @@
+{
+  "en": {
+    "ui.manufacture_plan": "Plan",
+    "ui.manufacture_plan_make": "Plan the operations",
+    "ui.manufacture_plan_blurb": "The planner reads the part and proposes the operations it needs — a facing pass, the holes it can drill, the pockets — each with a cutter from your rack, its depth, its passes and the time it costs, and a sentence saying why it is there. Nothing is cut until you take it.",
+    "ui.manufacture_plan_again": "Plan again",
+    "ui.manufacture_plan_ops": "operations",
+    "ui.manufacture_plan_passes": "passes",
+    "ui.manufacture_plan_operator": "your cutter",
+    "ui.manufacture_plan_present": "in the job",
+    "ui.manufacture_plan_take_one": "Take",
+    "ui.manufacture_plan_take_all": "Take all",
+    "ui.manufacture_plan_skipped": "Not planned, and why",
+    "ui.manufacture_plan_warnings": "Worth knowing",
+    "ui.manufacture_plan_refused": "The plan could not be made",
+    "ui.manufacture_plan_coverage": "{planned} of {total} features planned",
+    "ui.manufacture_plan_nothing_to_cut": "nothing on this face needs cutting",
+    "ui.manufacture_plan_alt_fits": "this cutter fits the feature",
+    "ui.manufacture_plan_not_cut": "not cut",
+    "ui.manufacture_plan_retooled": "re-tooled:",
+    "ui.manufacture_plan_taken": "taken:"
+  }
+}

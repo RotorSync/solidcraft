@@ -1,0 +1,1347 @@
+//! Profile cuts with optional holding tabs.
+//!
+//! The tool centre runs on the boundary offset by the cutter radius, so the finished wall
+//! lands exactly on the drawing. Nothing is left to `G41`: the offset is this module's job
+//! and the emitter only ever sees cutter-centre coordinates.
+//!
+//! Holding tabs are bridges of uncut material left across the profile so the part cannot
+//! move when the cut completes. At every depth below the tab's top the cutter lifts to the
+//! tab top across the tab span, in the same XY place at every level, so the tab is a
+//! vertical wall and not a staircase. The lift is bounded by the tab height, never by
+//! `safe_z` — the point of a tab is that the cutter stays in the cut.
+//!
+//! The bridges are placed on the **part's own boundary**, not on the pass's path: a roughing
+//! pass and the finishing pass that follows it run different parallel offsets of the same wall,
+//! and both have to bridge the same place. See [`tab_spans_on`].
+
+use crate::emit::PathBuilder;
+use crate::direction::{both_sides_span, DirectionPolicy, DirectionReport};
+use crate::entry::{EntryMode, DEFAULT_RAMP_ANGLE_DEG};
+use crate::ops::trace::{lead_in_pieces, lead_out_pieces, Lead, LeadSide};
+use crate::error::{Error, Result};
+use crate::geom::{Prim, P2, P3, Walk, CHORD_TOL};
+use crate::model::{OpType, Operation};
+use crate::ops::{Reach, check, finish_with, z_levels};
+use crate::region::Region;
+use crate::tool::{Settings, Tool};
+
+/// Which side of the boundary is material.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    /// The boundary encloses the part; the cutter runs outside it.
+    Outside,
+    /// The boundary is a hole; the cutter runs inside it.
+    Inside,
+}
+
+impl Side {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Side::Outside => "outside",
+            Side::Inside => "inside",
+        }
+    }
+
+    fn sign(self) -> f64 {
+        match self {
+            Side::Outside => 1.0,
+            Side::Inside => -1.0,
+        }
+    }
+}
+
+/// Material bridges left across a profile.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Tabs {
+    /// How many tabs, evenly spaced around the loop.
+    pub count: usize,
+    /// Tab width along the path, mm.
+    pub width: f64,
+    /// Tab height above the cut floor, mm. Must be less than the cut depth.
+    pub height: f64,
+    /// Path distance of the first tab, in degrees around the loop.
+    pub start_deg: f64,
+}
+
+impl Tabs {
+    pub fn new(count: usize, width: f64, height: f64) -> Self {
+        Tabs {
+            count,
+            width,
+            height,
+            start_deg: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ContourRequest<'a> {
+    pub id: String,
+    pub tool: &'a Tool,
+    pub settings: Settings,
+    /// The boundary loop(s) to profile. For [`Side::Outside`] the inside of this region is
+    /// the part; for [`Side::Inside`] the inside of this region is the hole.
+    pub boundary: &'a Region,
+    pub side: Side,
+    /// Cut floor, negative.
+    pub depth: f64,
+    /// Material left on the wall, mm.
+    pub radial_stock: f64,
+    pub tabs: Option<Tabs>,
+    /// How far past the start point to keep cutting, to blend the entry/exit seam.
+    pub overlap: f64,
+    /// How the cutter gets down at the start of the loop: `auto` and `ramp` descend along the
+    /// profile over the ramp length (what a contour has always done), `plunge` drops straight in at
+    /// the start point, and `helix` is refused — a profile has no area to spiral down in.
+    pub entry: EntryMode,
+    /// The arc or line the cutter enters the profile along. It is cut **at depth**, descending from
+    /// the previous floor to this one across its own length, so the wall is entered along a curve
+    /// instead of being ramped into at the seam.
+    pub lead_in: Option<Lead>,
+    /// The same, leaving the cut where it ends.
+    pub lead_out: Option<Lead>,
+    pub ramp_angle_deg: f64,
+    pub material: String,
+    pub arcs: bool,
+    /// How the spindle turns and which way each pass is asked to cut. Defaults to `M3` and
+    /// climb, which is what an outside profile has always emitted and what a pocket did not.
+    pub policy: DirectionPolicy,
+    /// What the stock already is where this operation cuts: the surface it starts at and the
+    /// room its shank has beside the wall. [`Reach::default`] is the pristine blank.
+    pub reach: Reach,
+    /// Optional radial width of cut (`ae`, mm) when finishing a pre-roughed wall (e.g. removing
+    /// a `0.15 mm` roughing allowance). `None` assumes a full-width contour slot (`ae = tool.diameter`)
+    /// and applies full-width slotting feed derating in metals; a light partial-width finishing
+    /// allowance (`ae / D < 0.90`) keeps nominal feed instead of derating to 70%.
+    pub radial_engagement: Option<f64>,
+}
+
+impl<'a> ContourRequest<'a> {
+    pub fn new(
+        id: impl Into<String>,
+        tool: &'a Tool,
+        settings: Settings,
+        boundary: &'a Region,
+        side: Side,
+        depth: f64,
+    ) -> Self {
+        ContourRequest {
+            id: id.into(),
+            tool,
+            settings,
+            boundary,
+            side,
+            depth,
+            radial_stock: 0.0,
+            tabs: None,
+            overlap: 0.0,
+            entry: EntryMode::Auto,
+            lead_in: None,
+            lead_out: None,
+            ramp_angle_deg: DEFAULT_RAMP_ANGLE_DEG,
+            material: "aluminum_6061".to_string(),
+            arcs: true,
+            policy: DirectionPolicy::default(),
+            reach: Reach::default(),
+            radial_engagement: None,
+        }
+    }
+}
+
+pub fn plan(req: &ContourRequest<'_>) -> Result<Operation> {
+    let tool = req.tool;
+    // A contour through solid stock cuts a full-width kerf (`ae / D = 1.0`): scale feed for
+    // full-width slotting engagement in non-plungeable metals so chip load stays safe.
+    // A light finishing contour taking a known pre-roughed allowance (`ae / D < 0.90`) keeps its
+    // nominal finishing feed rather than being wrongly derated to 70%.
+    let ae_ratio = match req.radial_engagement {
+        Some(ae) if ae.is_finite() && ae > 0.0 => (ae / tool.diameter.max(1e-6)).clamp(0.0, 1.0),
+        _ => 1.0,
+    };
+    let effective_feed = if ae_ratio >= 0.90 {
+        super::engagement_feed_for(&req.settings, ae_ratio, &req.material)
+    } else {
+        req.settings.feed
+    };
+    let settings = Settings {
+        feed: effective_feed,
+        ..req.settings
+    };
+    check(&req.id, tool, &settings, req.depth, req.reach)?;
+    if req.radial_stock < 0.0 {
+        return Err(Error::config(format!(
+            "{}: radial_stock must not be negative",
+            req.id
+        )));
+    }
+    if matches!(req.entry, EntryMode::Helix) {
+        return Err(Error::config(format!(
+            "{}: a contour cuts a profile, and a helical entry needs an area to spiral down in: give `ramp` \
+             (descend along the profile) or `plunge`",
+            req.id
+        )));
+    }
+    if req.boundary.is_empty() {
+        return Err(Error::geometry(format!(
+            "{}: the contour boundary is empty",
+            req.id
+        )));
+    }
+    if let Some(tabs) = req.tabs {
+        validate_tabs(&req.id, tabs, req.depth, req.boundary.total_length())?;
+    }
+
+    let tool_r = tool.radius();
+    let path_region = req
+        .boundary
+        .inflate(req.side.sign() * (tool_r + req.radial_stock));
+    if path_region.is_empty() {
+        return Err(Error::geometry(format!(
+            "{}: a {} mm cutter leaves nothing to cut on the {} of this boundary",
+            req.id,
+            tool.diameter,
+            req.side.as_str()
+        )));
+    }
+
+    let levels = z_levels(req.depth, settings.stepdown)?;
+    let mut b = PathBuilder::new(settings, req.depth).with_arc_fitting(req.arcs);
+    b.retract()?;
+
+    let loops = path_region.loops().to_vec();
+    let starts: Vec<P2> = loops
+        .iter()
+        .map(|l| l.first().copied().unwrap_or(P2::ORIGIN))
+        .collect();
+    let order = crate::order::nearest_neighbour_order(None, &starts);
+
+    // What each pass is, against the cutter's rotation. An outside profile keeps its material
+    // *inside* the loop and inside one keeps it outside, so the two are walked the opposite way
+    // round: that reversal is the difference between climbing both features and climbing one of
+    // them by luck.
+    let mut report = DirectionReport::new(&req.policy);
+    let mut pass_no: u32 = 0;
+
+    for li in order {
+        let Some(loop_pts) = loops.get(li) else {
+            continue;
+        };
+        if loop_pts.len() < 3 {
+            continue;
+        }
+        // A loop of the path region at even nesting depth has the boundary's own area inside
+        // it; at odd depth (a hole in that area) it has it outside. `Side::Outside` profiles a
+        // part, so that area is the material; `Side::Inside` profiles a void, so the material
+        // is on the other side of the same winding.
+        let depth = path_region.depths().get(li).copied().unwrap_or(0);
+        let area_inside = depth % 2 == 0;
+        let material_inside = match req.side {
+            Side::Outside => area_inside,
+            Side::Inside => !area_inside,
+        };
+        let loop_pts = req.policy.orient(loop_pts, material_inside);
+        let ccw = crate::geom::polygon_signed_area(&loop_pts) > 0.0;
+        let sense = req.policy.sense_of(material_inside, ccw);
+        // Waste side (away from finished part material): when travelling CCW the inside of the
+        // loop is to the left; if material is on the left (`material_inside == ccw`), the waste
+        // side is to the right, otherwise to the left.
+        let default_lead_side = if material_inside == ccw {
+            LeadSide::Right
+        } else {
+            LeadSide::Left
+        };
+        pass_no += 1;
+
+        let walk = Walk::new(loop_pts.clone(), true);
+        let total = walk.total_length();
+        if total <= 1e-6 {
+            continue;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let passes = levels.len() as f64;
+        report.pass(sense, total * passes);
+
+        // One pass that has material within the cutter's radius on both sides cuts two walls at
+        // once, and the second one is conventional whichever way the pass runs. Naming the span
+        // and the cutter is the honest answer; silently reporting "climb" would not be.
+        let material = |p: P2| match req.side {
+            Side::Outside => req.boundary.contains(p),
+            Side::Inside => !req.boundary.contains(p),
+        };
+        if let Some((from, to)) = both_sides_span(&loop_pts, &material, tool_r) {
+            report.force(
+                pass_no,
+                from,
+                to,
+                format!(
+                    "material sits within one {:.2} mm cutter radius on both sides of this pass, so it cuts two \
+                     walls and only the one on the {side} of travel can be {}",
+                    tool_r,
+                    req.policy.mode.as_str(),
+                    side = match req.policy.material_side() {
+                        crate::direction::MaterialSide::Left => "left",
+                        crate::direction::MaterialSide::Right => "right",
+                    }
+                ),
+            );
+        }
+
+        let spans = tab_spans_on(req.tabs, boundary_loop_for(req.boundary, &loop_pts), &loop_pts, total);
+        let s0 = start_distance(&spans, total);
+        // A plunge and a lead both descend somewhere other than along the profile, so the loop
+        // itself starts at depth: the entry ramp is what is left when neither was asked for.
+        let plunge = matches!(req.entry, EntryMode::Plunge);
+        let entry_len = if plunge || req.lead_in.is_some() {
+            0.0
+        } else {
+            entry_length(settings.stepdown, total, &spans, s0, req.ramp_angle_deg)
+        };
+        let overlap = req.overlap.clamp(0.0, total * 0.5);
+        // The leads are geometry fixed to the loop's own start: computed once, cut at every level.
+        let Some((loop_start, loop_dir)) = walk.point_at(s0) else {
+            continue;
+        };
+        let approach: Vec<Prim> = req
+            .lead_in
+            .map(|lead| {
+                let side = lead.side.unwrap_or(default_lead_side);
+                lead_in_pieces(loop_start, loop_dir, lead, side)
+            })
+            .unwrap_or_default();
+        let retreat: Vec<Prim> = req
+            .lead_out
+            .map(|lead| {
+                let side = lead.side.unwrap_or(default_lead_side);
+                lead_out_pieces(loop_start, loop_dir, lead, side)
+            })
+            .unwrap_or_default();
+        let arrive = approach.first().map(Prim::start).unwrap_or(loop_start);
+
+        let mut cut_to = 0.0_f64;
+        for (level_idx, z) in levels.iter().enumerate() {
+            let is_final = level_idx + 1 == levels.len();
+            b.reenter(arrive, cut_to)?;
+            if !approach.is_empty() {
+                // **The lead is where the cutter comes down.** It is cut at depth, descending from
+                // the floor of the pass before to this one across its own length, so the wall is
+                // met along the curve rather than plunged into at the seam.
+                emit_descent(&mut b, &approach, cut_to, *z)?;
+            } else if entry_len <= 0.0 {
+                // Explicit `EntryMode::Plunge` without a lead-in: descend from `cut_to` into uncut
+                // stock at the plunge feed rate (never at cutting feed).
+                b.plunge_to(*z)?;
+            }
+            // On the final pass, a ramped entry leaves an uncut wedge over `[s0, s0 + entry_len]`
+            // unless the cutter continues flat at `*z` across the ramp zone after closing the loop.
+            // Intermediate levels have their ramp cleared by the next level's ramp.
+            let level_overlap = if is_final && entry_len > 0.0 {
+                overlap.max(entry_len)
+            } else {
+                overlap
+            };
+            let knots = knots_for(
+                s0,
+                total,
+                level_overlap,
+                if entry_len <= 0.0 { *z } else { cut_to },
+                *z,
+                entry_len,
+                &spans,
+                tab_top(req.tabs, req.depth),
+            );
+            emit_knots(&mut b, &walk, &knots)?;
+            if !retreat.is_empty() {
+                emit_descent(&mut b, &retreat, *z, *z)?;
+            }
+            cut_to = *z;
+        }
+    }
+
+    b.retract()?;
+    b.validate()?;
+    Ok(finish_with(
+        &req.id,
+        OpType::Contour,
+        tool,
+        settings,
+        b.into_segments(),
+        Some(report),
+    ))
+}
+
+fn validate_tabs(id: &str, tabs: Tabs, depth: f64, total_length: f64) -> Result<()> {
+    if tabs.count == 0 {
+        return Err(Error::config(format!("{id}: tabs.count must be at least 1")));
+    }
+    if !tabs.width.is_finite() || tabs.width <= 0.0 {
+        return Err(Error::config(format!(
+            "{id}: tabs.width must be positive, got {}",
+            tabs.width
+        )));
+    }
+    if !tabs.height.is_finite() || tabs.height <= 0.0 {
+        return Err(Error::config(format!(
+            "{id}: tabs.height must be positive, got {}",
+            tabs.height
+        )));
+    }
+    if tabs.height >= -depth {
+        return Err(Error::config(format!(
+            "{id}: tabs.height {} is not less than the cut depth {}; the tab would never \
+             hold anything",
+            tabs.height, depth
+        )));
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let needed = tabs.width * (tabs.count as f64) * 1.5;
+    if total_length > 0.0 && needed > total_length {
+        return Err(Error::config(format!(
+            "{id}: {} tabs of {} mm do not fit around a {:.2} mm profile",
+            tabs.count, tabs.width, total_length
+        )));
+    }
+    Ok(())
+}
+
+/// Z of the top of the tabs. `depth` is negative, so this is above the floor.
+fn tab_top(tabs: Option<Tabs>, depth: f64) -> f64 {
+    match tabs {
+        Some(t) => (depth + t.height).min(0.0),
+        None => depth,
+    }
+}
+
+/// Half-open `[start, end)` spans, in arc length around the loop, one per tab.
+fn tab_spans(tabs: Option<Tabs>, total: f64) -> Vec<(f64, f64)> {
+    let Some(t) = tabs else {
+        return Vec::new();
+    };
+    if total <= 0.0 || t.count == 0 {
+        return Vec::new();
+    }
+    let half = t.width / 2.0;
+    let first = (t.start_deg / 360.0) * total;
+    let mut out: Vec<(f64, f64)> = Vec::with_capacity(t.count);
+    for i in 0..t.count {
+        #[allow(clippy::cast_precision_loss)]
+        let centre = (first + (i as f64) * total / (t.count as f64)).rem_euclid(total);
+        out.push((centre - half, centre + half));
+    }
+    out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
+
+/// Where a profile's tabs fall, in arc length round the **part's own boundary** — the stretches
+/// of wall a release cut leaves standing.
+///
+/// This is the same arithmetic [`tab_spans`] does for a pass that has only its own path, applied
+/// to the boundary itself: the centres are `start_deg` and then one every `total / count` mm round
+/// the wall, each `width` wide. Passes of every radius bridge the same stretch of wall
+/// ([`tab_spans_by_foot`] puts each pass vertex on this same ruler), so a reader that holds the
+/// boundary — a stock model crediting the material a release cut leaves, a plan asking whether the
+/// part is still held — measures the tabs exactly where the program will leave them.
+pub fn boundary_tab_spans(tabs: Tabs, boundary: &[P2]) -> Vec<(f64, f64)> {
+    let total = loop_length(boundary);
+    if total <= 1e-9 || tabs.count == 0 || boundary.len() < 3 {
+        return Vec::new();
+    }
+    tab_spans(Some(tabs), total)
+}
+
+/// Exact physical holding-tab bridges left by a tabbed contour pass on `boundary`.
+///
+/// Computed directly from [`boundary_tab_spans`] and the contour's geometry (never by scanning
+/// emitted Z-levels, which breaks if an upper Z-level equals `top_z`, and never double-padded by
+/// the prior cutter radius along the rim). Each returned [`crate::ops::deburr::TabKeepout`]
+/// describes the actual physical metal bridge along the part boundary `[c - W/2, c + W/2]`
+/// spanning `tool_diameter + radial_stock` across the cut kerf.
+pub fn tab_keepouts_for(
+    boundary: &Region,
+    side: Side,
+    tool_diameter: f64,
+    radial_stock: f64,
+    depth: f64,
+    tabs: Tabs,
+) -> Vec<crate::ops::deburr::TabKeepout> {
+    if tabs.count == 0
+        || !tabs.width.is_finite()
+        || tabs.width <= 0.0
+        || !tabs.height.is_finite()
+        || tabs.height <= 0.0
+        || !depth.is_finite()
+    {
+        return Vec::new();
+    }
+    let top_z = tab_top(Some(tabs), depth);
+    let kerf_width = (tool_diameter.max(0.0) + radial_stock.max(0.0)).max(0.0);
+    let mut out = Vec::new();
+    for bloop in boundary.loops() {
+        if bloop.len() < 3 {
+            continue;
+        }
+        let spans = boundary_tab_spans(tabs, bloop);
+        if spans.is_empty() {
+            continue;
+        }
+        let walk = Walk::new(bloop.clone(), true);
+        let total = walk.total_length();
+        if total <= 1e-6 {
+            continue;
+        }
+        for (a, b) in spans {
+            let start = a.rem_euclid(total);
+            let span_len = (b - a).min(total);
+            if span_len <= 1e-6 {
+                continue;
+            }
+            let Some(pts) = walk.sub(start, start + span_len) else {
+                continue;
+            };
+            for w in pts.windows(2) {
+                let p0 = w[0];
+                let p1 = w[1];
+                let seg = p1 - p0;
+                let len = seg.norm();
+                if len <= 1e-4 {
+                    continue;
+                }
+                let n1 = P2::new(-seg.y / len, seg.x / len);
+                let n2 = P2::new(seg.y / len, -seg.x / len);
+                let mid = p0.lerp(p1, 0.5);
+                let probe = P2::new(mid.x + n1.x * 0.02, mid.y + n1.y * 0.02);
+                let n1_in_kerf = match side {
+                    Side::Outside => !boundary.contains(probe),
+                    Side::Inside => boundary.contains(probe),
+                };
+                let kerf_normal = if n1_in_kerf { n1 } else { n2 };
+                out.push(crate::ops::deburr::TabKeepout::bridge(
+                    p0,
+                    p1,
+                    kerf_normal,
+                    kerf_width,
+                    top_z,
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// The tab spans of **this pass**, carried from the part's own boundary.
+///
+/// A tab is a property of the finished part, so every operation that crosses that wall has to
+/// bridge the same place. Measuring the tabs as a fraction of each pass's own path does not do
+/// that: a pass leaving `radial_stock` runs a parallel offset of the wall, its perimeter is
+/// longer by the offset's own addition, and the same fraction is therefore a different point
+/// along the wall. The finish's bridges then land millimetres from the rough's — and step down
+/// the shoulder/ramp the rough left, which the preflight rightly calls "a holding tab cut below
+/// its top" even though both passes declared identical tabs.
+///
+/// The correspondence used here is the geometric one: **each point of the pass is matched to
+/// the boundary point it was offset from**, and a stretch of the pass bridges exactly when its
+/// boundary foot lies inside a tab. Matching by arc length (a tab's centre and ends measured
+/// round the boundary, then dropped onto the path) is close but not exact — the parallel
+/// curves have different lengths, so the error accumulates round the lap and is worst at a tab
+/// that covers a corner, where the two passes' corner arcs are different radii. Walking the
+/// pass once and reading its foot on the boundary puts every pass on the part's own ruler, so
+/// any two passes bridge the same wall.
+///
+/// Falls back to the loop's own fraction when there is no boundary to read, or when the
+/// correspondence is not usable (a boundary that doubles back on itself) — the plan is then
+/// still valid, never refused.
+fn tab_spans_on(tabs: Option<Tabs>, boundary: Option<&[P2]>, path: &[P2], total: f64) -> Vec<(f64, f64)> {
+    let Some(t) = tabs else {
+        return Vec::new();
+    };
+    let (Some(boundary), true) = (boundary, total > 0.0 && t.count > 0) else {
+        return tab_spans(tabs, total);
+    };
+    let blen = loop_length(boundary);
+    if blen <= 1e-9 {
+        return tab_spans(tabs, total);
+    }
+    match tab_spans_by_foot(t, boundary, blen, path, total) {
+        Some(spans) if !spans.is_empty() => spans,
+        _ => tab_spans(tabs, total),
+    }
+}
+
+/// One sample of the pass-to-boundary correspondence: how far round the pass, and the arc
+/// length of the boundary point the pass is standing off from at that place.
+struct Foot {
+    /// Distance travelled round the pass, mm from its first vertex.
+    s: f64,
+    /// Boundary arc length under the pass, unrolled so it walks one way round the boundary.
+    f: f64,
+}
+
+/// The pass's arc-length intervals whose boundary foot falls inside a tab.
+///
+/// `None` when the pass cannot be matched to the boundary at all; the caller then keeps the
+/// fraction-of-the-path fallback.
+fn tab_spans_by_foot(t: Tabs, boundary: &[P2], blen: f64, path: &[P2], total: f64) -> Option<Vec<(f64, f64)>> {
+    let n = path.len();
+    if n < 3 || total <= 1e-9 {
+        return None;
+    }
+    // Walk the closed pass **three times**: the lap itself plus one either side, so a tab that
+    // straddles the seam the pass starts on is found from real samples rather than from an
+    // extrapolation that would put a corner arc in the wrong place.
+    let mut feet: Vec<Foot> = Vec::with_capacity(3 * n);
+    let mut s = -total;
+    let mut prev: Option<f64> = None;
+    for turn in 0..3 {
+        for i in 0..n {
+            if let Some(j) = i.checked_sub(1) {
+                s += path[j].dist(path[i]);
+            } else if turn > 0 {
+                s += path[n - 1].dist(path[0]);
+            }
+            let raw = project_onto_loop(boundary, path[i])?;
+            let Some(pr) = prev else {
+                prev = Some(raw);
+                feet.push(Foot { s, f: raw });
+                continue;
+            };
+            let f = pr + wrap_delta(raw - pr, blen);
+            prev = Some(f);
+            feet.push(Foot { s, f });
+        }
+    }
+    if feet.len() < 4 {
+        return None;
+    }
+    // The correspondence over **this** lap: read at the seam (s = 0) and at the end of the lap,
+    // interpolated between the samples either side.
+    let mut f_end = None;
+    let mut prev: Option<&Foot> = None;
+    for foot in &feet {
+        if let Some(p) = prev {
+            if f_end.is_none() && (p.s - total) * (foot.s - total) <= 0.0 && (foot.s - p.s).abs() > 1e-12 {
+                let t = (total - p.s) / (foot.s - p.s);
+                f_end = Some(p.f + (foot.f - p.f) * t);
+            }
+        }
+        prev = Some(foot);
+    }
+    let lap = f_end?;
+    let first_f = feet
+        .iter()
+        .enumerate()
+        .find(|(_, foot)| foot.s >= 0.0)
+        .map(|(k, foot)| match k.checked_sub(1).and_then(|j| feet.get(j)) {
+            Some(p) if (foot.s - p.s).abs() > 1e-12 => {
+                let t = (0.0 - p.s) / (foot.s - p.s);
+                p.f + (foot.f - p.f) * t
+            }
+            _ => foot.f,
+        })?;
+
+    // Which way round the boundary the pass runs. A pass walked against the boundary's own
+    // vertex order reports a decreasing foot; mirror it so "inside a tab" stays a simple
+    // interval test.
+    let drift = lap - first_f;
+    if drift.abs() < blen * 0.5 {
+        // Less than half a lap of correspondence over a full lap of path: this is not the
+        // boundary loop the pass was offset from.
+        return None;
+    }
+    let mirrored = drift < 0.0;
+
+    let half = t.width / 2.0;
+    let first_deg = (t.start_deg / 360.0) * blen;
+    let mid = (first_f + lap) / 2.0;
+
+    let mut out: Vec<(f64, f64)> = Vec::with_capacity(t.count);
+    for i in 0..t.count {
+        #[allow(clippy::cast_precision_loss)]
+        let centre_bl = first_deg + (i as f64) * blen / (t.count as f64);
+        // Take the copy of this tab that lies on the lap the pass walks.
+        let ring = ((mid - centre_bl) / blen).round();
+        let centre = centre_bl + ring * blen;
+        // The foot interval this tab covers, in the direction the foot is walked.
+        let (from, to) = if mirrored {
+            (-(centre + half), -(centre - half))
+        } else {
+            (centre - half, centre + half)
+        };
+        out.extend(split_across(&feet, mirrored, from, to));
+    }
+    out.retain(|(a, b)| b - a > 1e-6);
+    if out.is_empty() {
+        return None;
+    }
+    // Bring each span forward into the pass's own lap: a tab that straddles the seam the pass
+    // starts on then runs past the end of the lap instead of starting before its beginning.
+    let mut norm: Vec<(f64, f64)> = out
+        .into_iter()
+        .map(|(a, b)| {
+            let start = a.rem_euclid(total);
+            (start, start + (b - a))
+        })
+        .collect();
+    norm.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    Some(norm)
+}
+
+/// The foot arc length of one sample, in the direction the pass walks it.
+fn foot_at(foot: &Foot, mirrored: bool) -> f64 {
+    if mirrored {
+        -foot.f
+    } else {
+        foot.f
+    }
+}
+
+/// Where the pass crosses a foot interval `[from, to]`, in pass arc length. A tab that wraps
+/// the pass's own seam is answered as two intervals, one at each end of the lap.
+fn split_across(feet: &[Foot], mirrored: bool, from: f64, to: f64) -> Vec<(f64, f64)> {
+    let mut out: Vec<(f64, f64)> = Vec::with_capacity(2);
+    if let (Some(a), Some(b)) = (
+        pass_at_foot(feet, mirrored, from),
+        pass_at_foot(feet, mirrored, to),
+    ) {
+        if b >= a {
+            out.push((a, b));
+        } else {
+            out.push((a, feet.last().map_or(a, |f| f.s)));
+            out.push((0.0, b));
+        }
+    }
+    out
+}
+
+/// The pass arc length at which its foot reaches `value`, by linear interpolation between the
+/// samples. `None` when the lap never reaches it.
+fn pass_at_foot(feet: &[Foot], mirrored: bool, value: f64) -> Option<f64> {
+    let mut prev: Option<&Foot> = None;
+    for foot in feet {
+        if let Some(p) = prev {
+            let (fa, fb) = (foot_at(p, mirrored), foot_at(foot, mirrored));
+            if (fb - fa).abs() > 1e-12 && (value - fa) * (value - fb) <= 0.0 {
+                let t = (value - fa) / (fb - fa);
+                return Some(p.s + (foot.s - p.s) * t);
+            }
+        }
+        prev = Some(foot);
+    }
+    None
+}
+
+/// The shortest signed way round a loop of length `blen` from `d`: `d` folded into
+/// `(-blen/2, blen/2]`.
+fn wrap_delta(d: f64, blen: f64) -> f64 {
+    if blen <= 0.0 {
+        return d;
+    }
+    let mut d = d.rem_euclid(blen);
+    if d > blen / 2.0 {
+        d -= blen;
+    }
+    d
+}
+
+/// The boundary loop a pass's path loop was offset from: the one whose centre lies nearest.
+fn boundary_loop_for<'a>(boundary: &'a Region, path: &[P2]) -> Option<&'a [P2]> {
+    let c = centre_of(path)?;
+    boundary
+        .loops()
+        .iter()
+        .filter(|l| l.len() >= 3)
+        .min_by(|a, b| {
+            let da = centre_of(a).map_or(f64::INFINITY, |q| c.dist(q));
+            let db = centre_of(b).map_or(f64::INFINITY, |q| c.dist(q));
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(Vec::as_slice)
+}
+
+fn centre_of(points: &[P2]) -> Option<P2> {
+    if points.is_empty() {
+        return None;
+    }
+    let (mut sx, mut sy) = (0.0, 0.0);
+    for p in points {
+        sx += p.x;
+        sy += p.y;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let n = points.len() as f64;
+    Some(P2::new(sx / n, sy / n))
+}
+
+/// Length of a closed polyline.
+fn loop_length(points: &[P2]) -> f64 {
+    let mut total = 0.0;
+    for i in 0..points.len() {
+        total += points[i].dist(points[(i + 1) % points.len()]);
+    }
+    total
+}
+
+/// Arc length along a closed polyline of the point nearest `p`.
+fn project_onto_loop(path: &[P2], p: P2) -> Option<f64> {
+    if path.len() < 2 {
+        return None;
+    }
+    let mut best: Option<(f64, f64)> = None;
+    let mut at = 0.0;
+    for i in 0..path.len() {
+        let a = path[i];
+        let b = path[(i + 1) % path.len()];
+        let ab = b - a;
+        let len2 = ab.dot(ab);
+        let len = len2.sqrt();
+        let t = if len2 <= f64::EPSILON {
+            0.0
+        } else {
+            ((p - a).dot(ab) / len2).clamp(0.0, 1.0)
+        };
+        let d = p.dist(a + ab * t);
+        if best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, at + len * t));
+        }
+        at += len;
+    }
+    best.map(|(_, s)| s)
+}
+
+/// Where to start the pass: the middle of the widest gap between tabs, so the lead-in
+/// ramp never runs into a tab.
+fn start_distance(spans: &[(f64, f64)], total: f64) -> f64 {
+    if spans.is_empty() {
+        return 0.0;
+    }
+    let mut best = (0.0_f64, 0.0_f64); // (gap, midpoint)
+    for i in 0..spans.len() {
+        let (_, end_i) = spans.get(i).copied().unwrap_or((0.0, 0.0));
+        let (start_next, _) = spans
+            .get((i + 1) % spans.len())
+            .copied()
+            .unwrap_or((0.0, 0.0));
+        let gap = if i + 1 == spans.len() {
+            start_next + total - end_i
+        } else {
+            start_next - end_i
+        };
+        if gap > best.0 {
+            best = (gap, end_i + gap / 2.0);
+        }
+    }
+    best.1.rem_euclid(total)
+}
+
+/// Length of the lead-in ramp: a stepdown at the ramp angle, clipped so it cannot run
+/// into the next tab and so a tiny loop still gets a usable ramp.
+fn entry_length(stepdown: f64, total: f64, spans: &[(f64, f64)], s0: f64, ramp_angle_deg: f64) -> f64 {
+    let angle = if ramp_angle_deg.is_finite() && ramp_angle_deg > 0.0 && ramp_angle_deg < 90.0 {
+        ramp_angle_deg.to_radians()
+    } else {
+        DEFAULT_RAMP_ANGLE_DEG.to_radians()
+    };
+    let wanted = stepdown / angle.tan();
+    let gap = if spans.is_empty() {
+        total
+    } else {
+        let tab_ramp = ((spans.first().map(|(a, b)| b - a).unwrap_or(0.0)) / 2.0).max(0.5);
+        spans
+            .iter()
+            .map(|(a, _)| ((a - s0).rem_euclid(total) - tab_ramp).max(0.01))
+            .fold(total, f64::min)
+    };
+    wanted.min(total * 0.25).min((gap * 0.9).max(0.01)).max(0.01)
+}
+
+/// Cut pieces exactly, with Z interpolated linearly from `z_from` to `z_to` across their length.
+///
+/// A lead is where the cutter comes down: the descent is spread over the lead's own arc (or line)
+/// instead of being a plunge at the point where it meets the wall. Called with `z_from == z_to` it
+/// is a plain cut at depth, which is what a lead-out is.
+fn emit_descent(b: &mut PathBuilder, pieces: &[Prim], z_from: f64, z_to: f64) -> Result<()> {
+    let total: f64 = pieces.iter().map(Prim::length).sum();
+    let mut at = 0.0;
+    for p in pieces {
+        let len = p.length();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
+        let steps = ((len / 0.4).ceil() as usize).max(2);
+        for k in 0..=steps {
+            #[allow(clippy::cast_precision_loss)]
+            let f = k as f64 / steps as f64;
+            let s = p.point_at(f);
+            let g = if total <= 1e-12 { 1.0 } else { ((at + len * f) / total).clamp(0.0, 1.0) };
+            b.feed(P3::at(s, z_from + (z_to - z_from) * g))?;
+        }
+        at += len;
+    }
+    Ok(())
+}
+
+/// Piecewise-linear z as a function of path distance, including entry ramp and tab lifts.
+fn knots_for(
+    s0: f64,
+    total: f64,
+    overlap: f64,
+    z_from: f64,
+    z_to: f64,
+    entry_len: f64,
+    spans: &[(f64, f64)],
+    tab_z: f64,
+) -> Vec<(f64, f64)> {
+    let end = s0 + total + overlap;
+    let mut knots: Vec<(f64, f64)> = vec![(s0, z_from), (s0 + entry_len, z_to)];
+    if z_to < tab_z - 1e-9 {
+        let ramp = ((spans.first().map(|(a, b)| b - a).unwrap_or(0.0)) / 2.0).max(0.5);
+        for (a, b) in spans {
+            // Unroll the span so it lies after the start of this pass.
+            let mut start = *a;
+            while start < s0 {
+                start += total;
+            }
+            let stop = start + (b - a);
+            let up = (start - ramp).max(s0 + entry_len + 1e-6);
+            if up >= end - 1e-6 || start >= end - 1e-6 {
+                continue;
+            }
+            knots.push((up, z_to));
+            knots.push((start.max(up), tab_z));
+            knots.push((stop.min(end), tab_z));
+            knots.push(((stop + ramp).min(end), z_to));
+        }
+    }
+    knots.push((end, z_to));
+    // Monotonic distances, and drop duplicates that would emit zero-length moves.
+    knots.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut out: Vec<(f64, f64)> = Vec::with_capacity(knots.len());
+    for k in knots {
+        if let Some(last) = out.last_mut() {
+            if (last.0 - k.0).abs() < 1e-9 {
+                last.1 = k.1;
+                continue;
+            }
+        }
+        out.push(k);
+    }
+    out
+}
+
+fn emit_knots(b: &mut PathBuilder, walk: &Walk, knots: &[(f64, f64)]) -> Result<()> {
+    for w in knots.windows(2) {
+        let (Some(&(d0, z0)), Some(&(d1, z1))) = (w.first(), w.get(1)) else {
+            continue;
+        };
+        let span = d1 - d0;
+        if span <= 1e-9 {
+            continue;
+        }
+        let Some(pts) = walk.sub(d0, d1) else {
+            continue;
+        };
+        let mut acc = 0.0_f64;
+        let mut prev: Option<P2> = None;
+        for p in &pts {
+            if let Some(q) = prev {
+                acc += q.dist(*p);
+            }
+            let t = (acc / span).clamp(0.0, 1.0);
+            b.feed(P3::at(*p, z0 + (z1 - z0) * t))?;
+            prev = Some(*p);
+        }
+    }
+    Ok(())
+}
+
+/// Discretisation tolerance used when a boundary has to become a polygon.
+pub const BOUNDARY_CHORD_TOL: f64 = CHORD_TOL;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::Bounds;
+    use crate::model::Segment;
+    use crate::tool::{Tool, ToolType};
+
+    fn square(side: f64) -> Region {
+        Region::rect(Bounds::new(
+            P2::new(-side / 2.0, -side / 2.0),
+            P2::new(side / 2.0, side / 2.0),
+        ))
+    }
+
+    fn six_mm_flat() -> Tool {
+        Tool::new("T1", ToolType::Flat, 6.0)
+    }
+
+    #[test]
+    fn an_outside_profile_runs_one_tool_radius_clear_of_the_part() {
+        let part = square(40.0);
+        let tool = six_mm_flat();
+        let settings = Settings::default();
+        let req = ContourRequest::new("c1", &tool, settings, &part, Side::Outside, -3.0);
+        let op = plan(&req).expect("plan");
+        assert_eq!(op.kind, OpType::Contour);
+        let mut max_x: f64 = 0.0;
+        for seg in &op.segments {
+            if !seg.is_cut() {
+                continue;
+            }
+            let p = P2::new(seg.to()[0], seg.to()[1]);
+            // The cutter centre stays at least a radius away from the finished wall.
+            assert!(
+                part.clearance(p) >= 3.0 - crate::region::OFFSET_SIMPLIFY_MM - 1e-9,
+                "tool centre {p:?} is inside the part's cutter radius zone"
+            );
+            max_x = max_x.max(p.x.abs());
+        }
+        // Flat sides end up at 20 + 3 = 23; the corners are rounded by the radius.
+        assert!(
+            (max_x - 23.0).abs() < crate::region::OFFSET_SIMPLIFY_MM,
+            "max |x| = {max_x}"
+        );
+    }
+
+    #[test]
+    fn an_inside_profile_of_a_hole_runs_inside_it() {
+        let hole = square(20.0);
+        let tool = six_mm_flat();
+        let req = ContourRequest::new("c1", &tool, Settings::default(), &hole, Side::Inside, -3.0);
+        let op = plan(&req).expect("plan");
+        let mut max_x = 0.0_f64;
+        for seg in &op.segments {
+            if seg.is_cut() {
+                max_x = max_x.max(seg.to()[0].abs());
+            }
+        }
+        // 10 - 3 = 7.
+        assert!(
+            (max_x - 7.0).abs() < crate::region::OFFSET_SIMPLIFY_MM,
+            "max |x| = {max_x}"
+        );
+    }
+
+    #[test]
+    fn radial_stock_moves_the_path_off_the_wall() {
+        let part = square(40.0);
+        let tool = six_mm_flat();
+        let mut req = ContourRequest::new("c1", &tool, Settings::default(), &part, Side::Outside, -3.0);
+        req.radial_stock = 0.5;
+        let op = plan(&req).expect("plan");
+        let max_x = op
+            .segments
+            .iter()
+            .filter(|s| s.is_cut())
+            .map(|s| s.to()[0].abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            (max_x - 23.5).abs() < crate::region::OFFSET_SIMPLIFY_MM,
+            "max |x| = {max_x}"
+        );
+    }
+
+    fn tab_runs(op: &Operation, z: f64) -> Vec<f64> {
+        // Total XY length of each contiguous run of cuts at `z`.
+        let mut runs: Vec<f64> = Vec::new();
+        let mut current = 0.0_f64;
+        let mut prev: Option<P2> = None;
+        for seg in &op.segments {
+            if !seg.is_cut() || (seg.to()[2] - z).abs() > 1e-6 {
+                if current > 1e-9 {
+                    runs.push(current);
+                }
+                current = 0.0;
+                prev = None;
+                continue;
+            }
+            let p = P2::new(seg.to()[0], seg.to()[1]);
+            if let Some(q) = prev {
+                current += q.dist(p);
+            }
+            prev = Some(p);
+        }
+        if current > 1e-9 {
+            runs.push(current);
+        }
+        runs
+    }
+
+    /// Total XY length of every cut at `z`.
+    fn path_length(op: &Operation, z: f64) -> f64 {
+        let mut total = 0.0;
+        let mut prev: Option<P2> = None;
+        for seg in &op.segments {
+            let at_z = seg.is_cut() && (seg.to()[2] - z).abs() < 1e-6;
+            let p = P2::new(seg.to()[0], seg.to()[1]);
+            if at_z {
+                if let Some(q) = prev {
+                    total += q.dist(p);
+                }
+                prev = Some(p);
+            } else {
+                prev = None;
+            }
+        }
+        total
+    }
+
+    /// The point `at` millimetres along a closed polyline, as the pass walks it.
+    fn point_at(points: &[P2], at: f64) -> P2 {
+        let total = loop_length(points);
+        let mut left = at.rem_euclid(total);
+        for i in 0..points.len() {
+            let (a, b) = (points[i], points[(i + 1) % points.len()]);
+            let len = a.dist(b);
+            if len <= 1e-12 {
+                continue;
+            }
+            if left <= len {
+                return a + (b - a) * (left / len);
+            }
+            left -= len;
+        }
+        points[0]
+    }
+
+    /// **Two passes over one wall bridge the same stretch of the part.**
+    ///
+    /// A rough leaving 0.3103 mm on the wall runs a parallel offset whose perimeter is longer by
+    /// the allowance, so a bridge placed by arc length round each pass lands millimetres from the
+    /// other one's. Read as feet on the part's own boundary, the two passes must name the same
+    /// places — that is what lets the preflight accept a rough and its finish over one set of tabs.
+    #[test]
+    fn a_rough_and_its_finish_bridge_the_same_stretch_of_wall() {
+        let part = square(40.0);
+        let tool = six_mm_flat();
+        let boundary: Vec<P2> = part.loops()[0].clone();
+        let blen = loop_length(&boundary);
+        let mut tabs = Tabs::new(4, 6.0, 1.0);
+        tabs.start_deg = 30.0; // clear of the corners, where the two passes' arcs differ anyway
+
+        let spans_of = |leave: f64| {
+            let path: Vec<P2> = part.inflate(tool.radius() + leave).loops()[0].clone();
+            let total = loop_length(&path);
+            let spans = tab_spans_on(Some(tabs), Some(&boundary), &path, total);
+            let feet: Vec<(f64, f64)> = spans
+                .iter()
+                .filter_map(|&(a, b)| {
+                    Some((
+                        project_onto_loop(&boundary, point_at(&path, a))?,
+                        project_onto_loop(&boundary, point_at(&path, b))?,
+                    ))
+                })
+                .collect();
+            (spans, feet)
+        };
+        let (rough, rough_feet) = spans_of(0.3103);
+        let (finish, finish_feet) = spans_of(0.0);
+        assert_eq!(rough.len(), 4, "the rough's bridges: {rough:?}");
+        assert_eq!(finish.len(), 4, "the finish's bridges: {finish:?}");
+        assert_eq!(rough_feet.len(), 4);
+        assert_eq!(finish_feet.len(), 4);
+        for (i, ((a0, b0), (a1, b1))) in rough_feet.iter().zip(finish_feet.iter()).enumerate() {
+            for (x, y) in [(*a0, *a1), (*b0, *b1)] {
+                let off = wrap_delta(x - y, blen).abs();
+                assert!(off < 0.05, "tab {i}: the two passes' bridge ends stand {off:.3} mm apart on the wall");
+            }
+        }
+    }
+
+    #[test]
+    fn tabs_leave_bridges_at_every_level_below_the_tab_top() {
+        // 40 x 40 part, 6 mm cutter, floor at -3, four 6 mm x 1 mm tabs. With a 1 mm
+        // stepdown the levels are -1, -2 and -3 and the tab top is -2, so the passes at -1
+        // and -2 cut the whole profile and only the floor pass lifts over the bridges.
+        //
+        // The tabs start 45° along the boundary so none of them covers a corner: a tab over a
+        // corner bridges the corner's own arc as well (see the test below), and this one is about
+        // a tab on a straight wall.
+        let part = square(40.0);
+        let tool = six_mm_flat();
+        let mut req = ContourRequest::new("c1", &tool, Settings::default(), &part, Side::Outside, -3.0);
+        let mut tabs = Tabs::new(4, 6.0, 1.0);
+        tabs.start_deg = 45.0;
+        req.tabs = Some(tabs);
+        let op = plan(&req).expect("plan");
+
+        // Exactly four bridges, each one tab wide, sitting at the tab top.
+        let bridges: Vec<f64> = tab_runs(&op, -2.0)
+            .into_iter()
+            .filter(|r| (5.0..7.0).contains(r))
+            .collect();
+        assert_eq!(bridges.len(), 4, "bridges at the tab top: {bridges:?}");
+
+        // The tab-top pass is the pass above it plus four 6 mm bridges, and the floor pass
+        // is the pass above it minus each tab and the half-tab run-up and run-down.
+        let above = path_length(&op, -1.0);
+        let at_top = path_length(&op, -2.0);
+        assert!(above > 100.0, "the -1 pass cut only {above} mm");
+        assert!(
+            (at_top - above - 24.0).abs() < 1.0,
+            "tab-top pass {at_top} mm vs {above} + 24"
+        );
+        // The floor pass cleans up its entry ramp wedge after closing the loop, so it cuts the
+        // full perimeter (`4 * 40 + 2*pi*3 = 178.85 mm`) minus the four 6 mm tabs and their
+        // 3 mm run-up/run-down ramps (unlike intermediate pass -1, which leaves its ramp for -2).
+        let ramp = 3.0;
+        let floor = path_length(&op, -3.0);
+        let full_perim = 4.0 * 40.0 + std::f64::consts::TAU * tool.radius();
+        let expected_floor = full_perim - 4.0 * (6.0 + 2.0 * ramp);
+        assert!(
+            (floor - expected_floor).abs() < 2.0,
+            "floor cut {floor} mm, expected {expected_floor}"
+        );
+
+        // The floor is reached and never passed.
+        assert!((op.min_z() + 3.0).abs() < 1e-9, "min z {}", op.min_z());
+    }
+
+    /// **A tab centred on a corner is a width of the wall, not a length of the path.**
+    ///
+    /// The pass walks round the corner on a quarter arc of its own radius while the wall's own
+    /// arc length under it does not advance at all, so a bridge measured as arc length round the
+    /// path would spare almost nothing of the wall: a 6 mm bridge centred on a corner would leave
+    /// a 0.65 mm nib. Measured on the part's own boundary, the tab keeps its stated 6 mm of wall
+    /// and the cutter stays at the tab top round the corner, so the bridge is that 6 mm **plus**
+    /// the corner's arc.
+    #[test]
+    fn a_tab_over_a_corner_keeps_its_width_of_wall_and_rides_the_corner_arc() {
+        let part = square(40.0);
+        let tool = six_mm_flat();
+        let mut req = ContourRequest::new("c1", &tool, Settings::default(), &part, Side::Outside, -3.0);
+        req.tabs = Some(Tabs::new(4, 6.0, 1.0)); // four tabs, the first centred on a corner
+        let op = plan(&req).expect("plan");
+
+        let arc = std::f64::consts::FRAC_PI_2 * tool.radius();
+        let expected = 6.0 + arc;
+        let bridges: Vec<f64> = tab_runs(&op, -2.0)
+            .into_iter()
+            .filter(|r| (5.0..=(6.0 + arc + 0.4)).contains(r))
+            .collect();
+        assert_eq!(bridges.len(), 4, "bridges at the tab top: {bridges:?}");
+        for b in &bridges {
+            assert!(
+                (b - expected).abs() < 0.4,
+                "bridge {b} mm: a 6 mm tab over a corner is 6 + {arc:.2} mm of path, not {expected:.2}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_tab_means_a_clean_floor() {
+        let part = square(40.0);
+        let tool = six_mm_flat();
+        let req = ContourRequest::new("c1", &tool, Settings::default(), &part, Side::Outside, -2.0);
+        let op = plan(&req).expect("plan");
+        assert!((op.min_z() + 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rapids_are_never_below_safe_z() {
+        let part = square(40.0);
+        let tool = six_mm_flat();
+        let settings = Settings::default();
+        let mut req = ContourRequest::new("c1", &tool, settings, &part, Side::Outside, -3.0);
+        req.tabs = Some(Tabs::new(3, 5.0, 1.0));
+        let op = plan(&req).expect("plan");
+        for (i, seg) in op.segments.iter().enumerate() {
+            if let Segment::Rapid { to } = seg {
+                assert!(to[2] >= settings.safe_z - 1e-9, "segment {i}: z={}", to[2]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_tab_taller_than_the_cut_is_refused() {
+        let part = square(40.0);
+        let tool = six_mm_flat();
+        let mut req = ContourRequest::new("c1", &tool, Settings::default(), &part, Side::Outside, -1.0);
+        req.tabs = Some(Tabs::new(4, 6.0, 1.0));
+        assert!(matches!(plan(&req), Err(Error::Config(_))));
+
+        req.tabs = Some(Tabs::new(40, 6.0, 0.5));
+        assert!(matches!(plan(&req), Err(Error::Config(_))));
+    }
+
+    #[test]
+    fn the_path_starts_away_from_a_tab() {
+        let spans = vec![(0.0, 20.0), (60.0, 70.0)];
+        let s0 = start_distance(&spans, 100.0);
+        // Widest gap is 20 -> 60, so the pass starts in its middle.
+        assert!((s0 - 40.0).abs() < 1e-9, "start {s0}");
+        assert!(start_distance(&[], 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cutter_bigger_than_the_hole_is_an_error() {
+        // 5 mm across, so a 6 mm cutter has nowhere to go inside it.
+        let hole = square(5.0);
+        let tool = six_mm_flat();
+        let req = ContourRequest::new("c1", &tool, Settings::default(), &hole, Side::Inside, -3.0);
+        assert!(matches!(plan(&req), Err(Error::Geometry(_))));
+    }
+
+    /// A closed loop comes back to the point it started from, so the next level begins under the
+    /// cutter: the boundary must not lift. Counted on the emitted path at four depths the card's
+    /// repro asks for (3, 6, 12 and 24 mm at a 3 mm stepdown — one, two, four and eight passes),
+    /// and a program that lifted once per level would show up as a count that grows with the pass
+    /// count instead of the constant three below.
+    #[test]
+    fn a_closed_loop_is_not_lifted_between_levels() {
+        let part = square(40.0);
+        let mut tool = six_mm_flat();
+        // Eight passes of 3 mm is 24 mm deep, so the cutter needs the flute for it.
+        tool.flute_length = 40.0;
+        let mut settings = Settings::default();
+        settings.stepdown = 3.0; // so a "level" here is a pass, as it is on the machine
+        let mut above = Vec::new();
+        let mut lifts = Vec::new();
+        for levels in [1_u32, 2, 4, 8] {
+            let depth = -3.0 * f64::from(levels);
+            let req = ContourRequest::new("c1", &tool, settings, &part, Side::Outside, depth);
+            let op = plan(&req).expect("plan");
+            let c = crate::emit::test_support::clearance(&op.segments, settings.safe_z);
+            assert!(
+                c.air.is_empty(),
+                "{levels} passes: the path lifts at {:?} and comes straight back down there",
+                c.air
+            );
+            // One lift out of the cut, on any number of passes: the retract at the end of the last
+            // lap. Every boundary between the laps is a descent from the floor above into the floor
+            // below at one X/Y, and nothing else.
+            assert_eq!(
+                c.lift, 1,
+                "{levels} passes: exactly the closing retract lifts out of the cut, got {:?}",
+                c.lift
+            );
+            lifts.push(c.lift);
+            above.push(c.up);
+        }
+        // Up to the retract plane, across to the start, and the final retract. Nothing else is above
+        // the stock top, however many passes it takes.
+        assert_eq!(
+            above,
+            vec![3, 3, 3, 3],
+            "the clearance moves scale with the pass count: {above:?}"
+        );
+        assert_eq!(lifts, vec![1, 1, 1, 1], "one lift, not one per pass: {lifts:?}");
+    }
+
+    /// The same loop entered along a lead: the lead starts away from where the lap ends, so each
+    /// boundary is a real traverse and must still lift.
+    #[test]
+    fn a_lead_in_turns_the_level_boundary_into_a_traverse_that_still_lifts() {
+        let part = square(40.0);
+        let tool = six_mm_flat();
+        let mut settings = Settings::default();
+        settings.stepdown = 3.0;                 // 12 mm deep is four passes, not twelve
+        let mut plain = ContourRequest::new("c1", &tool, settings, &part, Side::Outside, -12.0);
+        plain.lead_in = Some(Lead {
+            kind: crate::ops::trace::LeadKind::Line,
+            size: 3.0,
+            side: None,
+        });
+        let op = plan(&plain).expect("plan");
+        let c = crate::emit::test_support::clearance(&op.segments, settings.safe_z);
+        // Four levels, so three boundaries between them, and the retract at the end.
+        assert_eq!(c.lift, 4, "the lead's own start is not where the lap ends");
+        assert!(c.air.is_empty(), "lifts at {:?} undo themselves", c.air);
+    }
+}

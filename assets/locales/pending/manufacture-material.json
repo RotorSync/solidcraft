@@ -1,0 +1,8 @@
+{
+  "en": {
+    "ui.manufacture_material": "Blank material",
+    "ui.manufacture_material_row": "Material",
+    "ui.manufacture_material_unset": "engine default (aluminium)",
+    "ui.manufacture_material_reading": "the blank's material — reading the tool library"
+  }
+}
