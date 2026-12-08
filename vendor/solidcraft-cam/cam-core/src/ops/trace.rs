@@ -41,7 +41,7 @@ use crate::entry::{EntryMode, DEFAULT_RAMP_ANGLE_DEG};
 use crate::error::{Error, Result};
 use crate::geom::{Arc, P2, P3, Prim};
 use crate::model::{OpType, Operation};
-use crate::ops::{allows_plunge, check, finish, z_levels, Reach};
+use crate::ops::{allows_plunge, check, finish, z_levels_from, Reach};
 use crate::tool::{Settings, Tool};
 
 /// Where the cutter's centre runs relative to the path it was given.
@@ -276,7 +276,15 @@ pub fn plan(req: &TraceRequest<'_>) -> Result<Operation> {
             )));
         }
     }
-    let levels = z_levels(req.depth, settings.stepdown)?;
+    let start_z = if req.reach.surface.is_finite()
+        && req.reach.surface < -1e-6
+        && req.reach.surface > req.depth + 1e-6
+    {
+        req.reach.surface
+    } else {
+        0.0
+    };
+    let levels = z_levels_from(start_z, req.depth, settings.stepdown)?;
     let ramp_entry = match req.entry {
         EntryMode::Plunge => false,
         EntryMode::Ramp => true,
@@ -310,9 +318,13 @@ pub fn plan(req: &TraceRequest<'_>) -> Result<Operation> {
         let centre_rev: Vec<Prim> = centre.iter().rev().map(Prim::reverse).collect();
         let tan_a = req.ramp_angle_deg.to_radians().tan().max(1e-6);
         let max_dz_half = (total_centre * tan_a).max(1e-3);
-        b.hop_to(start)?;
-        b.feed_to(P3::at(start, 0.0), settings.plunge)?;
-        let mut cur_z = 0.0_f64;
+        if start_z < -1e-6 {
+            b.reenter(start, start_z)?;
+        } else {
+            b.hop_to(start)?;
+            b.feed_to(P3::at(start, 0.0), settings.plunge)?;
+        }
+        let mut cur_z = start_z;
         let mut at_end = false;
         for &z in &levels {
             let dz = (cur_z - z).max(0.0);
@@ -347,15 +359,19 @@ pub fn plan(req: &TraceRequest<'_>) -> Result<Operation> {
                 // The first level: fly to the start of the path and come down to the stock top,
                 // where the material the cut is measured from begins.
                 None => {
-                    b.hop_to(start)?;
-                    b.feed_to(P3::at(start, 0.0), settings.plunge)?;
+                    if start_z < -1e-6 {
+                        b.reenter(start, start_z)?;
+                    } else {
+                        b.hop_to(start)?;
+                        b.feed_to(P3::at(start, 0.0), settings.plunge)?;
+                    }
                 }
                 // A later level: the column at the start of the path is already cut down to the
                 // previous floor, so the cutter can go back down it.
                 Some(p) => b.reenter(start, p)?,
             }
             if ramp_entry {
-                descend_along(&mut b, &centre, prev.unwrap_or(0.0), *z, ramp_len)?;
+                descend_along(&mut b, &centre, prev.unwrap_or(start_z), *z, ramp_len)?;
             } else {
                 b.plunge_to(*z)?;
                 cut_exact_whole(&mut b, &centre, 0.0, *z)?;

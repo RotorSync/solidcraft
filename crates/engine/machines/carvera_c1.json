@@ -20,10 +20,10 @@
     "x": 360.0,
     "y": 240.0,
     "anchors": {
-      "source": "Makera's two L-bracket anchors, in plate coordinates. Machine-frame positions are the Community firmware 2.2.0c defaults (Carvera-Community-Firmware src/modules/tools/atc/ATCHandler.cpp:1766-1769): coordinate.anchor1_x/y = -359 / -234 mm MCS, coordinate.anchor2_offset_x/y = 90 / 45.65 mm from anchor 1. The C1's MCS volume is X -371..0, Y -250..0 (Robot.cpp:378-380) and its plate is 360 x 240 mm, so the plate's front-left corner sits at machine (-365.5, -245) and anchor 1 at plate (6.5, 11.0), anchor 2 at (96.5, 56.65). Corroborated by the plate's own anchor hole rows below: the left leg's bolt row (x 7.5) falls 1.0 mm inside the corner on BOTH brackets, and each bracket's front bolt row sits 3.5-4.2 mm in front of its corner - the geometry of an L-bracket whose inside corner is the datum. A machine whose plate is not centred in travel, or whose anchors were re-calibrated with M469.1/M469.2, re-states x/y here.",
+      "source": "Makera's two L-bracket anchors, in plate coordinates. Verified against Carvera-Community CarveraC1_BedSimplified.dxf, C1 Bolt Holes.png, and actual Carvera C1 hardware (Anchor width = 15.0 mm, Anchor2 offset = 90.0, 45.0 mm): Anchor 1's inside corner sits at plate (15.0, 15.0) — matching the 15 mm wide L-bracket legs whose bolt rows sit at x = 7.5 and y = 7.5 (P1/P2/P3) — and Anchor 2's inside corner sits at plate (105.0, 60.0) — matching Q1/Q2/Q3 at y = 52.5. This puts bed dowel holes C2 = (25.0, 37.5), Q3 = (171.0, 37.5), and C9 = (308.5, 37.5) from Anchor 1. A machine whose anchors were re-calibrated with M469.1/M469.2 re-states x/y here.",
       "points": [
-        { "id": 1, "corner": "front-left", "x": 6.5, "y": 11.0 },
-        { "id": 2, "corner": "middle", "x": 96.5, "y": 56.65 }
+        { "id": 1, "corner": "front-left", "x": 15.0, "y": 15.0 },
+        { "id": 2, "corner": "middle", "x": 105.0, "y": 60.0 }
       ]
     },
     "holes": [

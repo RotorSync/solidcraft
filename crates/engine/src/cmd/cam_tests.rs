@@ -625,7 +625,7 @@ fn the_header_and_the_sheet_print_both_anchor_offsets_in_millimetres() {
     let centre = job["job"]["stock"]["blank_xy"].as_array().unwrap();
     let zero = job["job"]["origin"]["zero"].as_array().unwrap();
     let on_plate = [centre[0].as_f64().unwrap() + zero[0].as_f64().unwrap(), centre[1].as_f64().unwrap() + zero[1].as_f64().unwrap()];
-    let anchors = [("1", 6.5, 11.0), ("2", 96.5, 56.65)];
+    let anchors = [("1", 15.0, 15.0), ("2", 105.0, 60.0)];
     let expected: Vec<(f64, f64)> = anchors.iter().map(|(_, ax, ay)| (on_plate[0] - ax, on_plate[1] - ay)).collect();
 
     let sheet = run(&mut s, "cam.setup.sheet", json!({}));
@@ -12763,4 +12763,120 @@ fn a_level_with_many_rings_is_planned_inside_its_budget() {
     // `SC_CAM_LEVEL_BRUTE=1` is the old per-cell reading. The budget above is what a plan is held
     // to with the shipped reading; the switch exists so the old reading's cost can still be measured
     // on the same part without reverting the tree.
+}
+
+
+/// **Carvera C1 bed anchor coordinates match measured hardware and dowel hole offsets.**
+#[test]
+fn carvera_c1_anchors_match_hardware_dowel_coordinates() {
+    let raw: Value = serde_json::from_str(include_str!("../../machines/carvera_c1.json")).expect("valid carvera_c1.json");
+    let pts = raw["bed"]["anchors"]["points"].as_array().expect("anchor points");
+    assert_eq!(pts.len(), 2);
+    let a1 = (pts[0]["x"].as_f64().unwrap(), pts[0]["y"].as_f64().unwrap());
+    let a2 = (pts[1]["x"].as_f64().unwrap(), pts[1]["y"].as_f64().unwrap());
+    assert!(near(a1.0, 15.0, 1e-6) && near(a1.1, 15.0, 1e-6), "Anchor 1 = {a1:?}");
+    assert!(near(a2.0, 105.0, 1e-6) && near(a2.1, 60.0, 1e-6), "Anchor 2 = {a2:?}");
+
+    let holes = raw["bed"]["holes"].as_array().expect("bed holes");
+    let find_hole = |id: &str| {
+        let h = holes.iter().find(|h| h["id"].as_str() == Some(id)).unwrap_or_else(|| panic!("hole {id} missing"));
+        (h["x"].as_f64().unwrap() - a1.0, h["y"].as_f64().unwrap() - a1.1)
+    };
+    let c2 = find_hole("C2");
+    let q3 = find_hole("Q3");
+    let c9 = find_hole("C9");
+    assert!(near(c2.0, 25.0, 1e-6) && near(c2.1, 37.5, 1e-6), "C2 from Anchor 1 = {c2:?}");
+    assert!(near(q3.0, 171.0, 1e-6) && near(q3.1, 37.5, 1e-6), "Q3 from Anchor 1 = {q3:?}");
+    assert!(near(c9.0, 308.5, 1e-6) && near(c9.1, 37.5, 1e-6), "C9 from Anchor 1 = {c9:?}");
+}
+
+/// **Pocket-within-pocket open overhang extends past the step into the deeper pocket, never into
+/// raised walls or open air outside the part.**
+#[test]
+fn level_open_overhang_extends_across_pocket_step_only_into_deeper_part() {
+    use cam_core::geom::P2;
+    let mut tris: Vec<[[f64; 3]; 3]> = Vec::new();
+    let mut quad = |x0: f64, x1: f64, y0: f64, y1: f64, z: f64| {
+        tris.push([[x0, y0, z], [x1, y0, z], [x1, y1, z]]);
+        tris.push([[x0, y0, z], [x1, y1, z], [x0, y1, z]]);
+    };
+    // Raised wall on the left (x in -12..-6, z = 0.0), shallower terrace (x in -6..0, z = -2.0),
+    // deeper pocket floor on the right (x in 0..10, z = -6.0), open air outside x > 10 / |y| > 8.
+    quad(-12.0, -6.0, -8.0, 8.0, 0.0);
+    quad(-6.0, 0.0, -8.0, 8.0, -2.0);
+    quad(0.0, 10.0, -8.0, 8.0, -6.0);
+    let (target, note) = crate::cmd::cam_verify::Target::build(&tris, [30.0, 30.0, 10.0], 0.25).expect("map");
+    assert!(note.is_none(), "{note:?}");
+    let terrace = cam_core::region::Region::new(vec![vec![
+        P2::new(-6.0, -8.0),
+        P2::new(0.0, -8.0),
+        P2::new(0.0, 8.0),
+        P2::new(-6.0, 8.0),
+    ]]);
+    let reach = 1.5875;
+    let over = super::plan::level_open_overhang([30.0, 30.0, 10.0], &terrace, &target, -2.0, reach)
+        .expect("pocket-within-pocket terrace gets open overhang into deeper pocket");
+    assert!(over.contains(P2::new(1.2, 0.0)), "overhang extends past x = 0 step into deeper pocket");
+    assert!(!over.contains(P2::new(-6.5, 0.0)), "overhang never enters raised wall on the left");
+    assert!(!over.contains(P2::new(0.5, 9.0)), "overhang never enters open air outside the part silhouette");
+}
+
+/// **A circular `trace` groove on an already-cleared flange around a taller central hub measures
+/// engaged flute depth along the groove path, not from the raw blank top or the hub inside its bbox.**
+#[test]
+fn trace_groove_on_cleared_flange_around_tall_hub_passes_short_flute_check() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100.0, "width": 100.0, "height": 24.0, "corner": [-50.0, -50.0, 0.0], "body_name": "Part"}));
+    let top = top_faces(&s, 1)[0].0;
+    run(
+        &mut s,
+        "cam.job.create",
+        json!({
+            "face": {"body": "Part", "index": top},
+            "stock": [110, 110, 25],
+            "material": "cpvc",
+            "tools": [
+                {"number": 1, "diameter": 3.175, "shank": 3.175, "flutes": 1, "flute_length": 25.0, "overall_length": 50.0, "rpm": 15000.0},
+                {"number": 3, "diameter": 1.0, "shank": 3.175, "flutes": 2, "flute_length": 10.0, "overall_length": 38.0, "rpm": 15000.0}
+            ]
+        }),
+    );
+
+    let circle = |r: f64| {
+        json!([
+            {"kind": "arc", "centre": [0.0, 0.0], "radius": r, "start_deg": 0.0, "sweep_deg": 180.0},
+            {"kind": "arc", "centre": [0.0, 0.0], "radius": r, "start_deg": 180.0, "sweep_deg": 180.0}
+        ])
+    };
+    let oring_path = circle(40.0);
+
+    // 1. On the uncleared blank (stock at Z = 0), T3 (10 mm flute) MUST refuse a 17.86 mm groove.
+    let err = s
+        .execute(
+            "cam.toolpath.add",
+            &json!({"id": "oring-too-deep", "op": "trace", "tool": 3, "depth": 17.86, "path": oring_path}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("flute"), "uncleared blank must refuse on flute length: {err}");
+
+    // 2. Clear an annular flange band (R = 36..44 mm) down to Z = -16.5 with T1 (Ø3.175, 25 mm flute),
+    //    leaving a tall central hub at Z = 0 inside R < 36 (right inside the O-ring path's bounding box!).
+    for (idx, r) in [37.5, 39.0, 40.0, 41.0, 42.5].iter().enumerate() {
+        run(
+            &mut s,
+            "cam.toolpath.add",
+            json!({"id": format!("clear-flange-{idx}"), "op": "trace", "tool": 1, "depth": 16.5, "path": circle(*r)}),
+        );
+    }
+
+    // 3. Now the 17.86 mm O-ring groove is only 1.36 mm into the -16.5 mm flange, so T3 (10 mm flute)
+    //    MUST succeed even though the central hub inside its bounding box still stands at Z = 0!
+    let ok = run(
+        &mut s,
+        "cam.toolpath.add",
+        json!({"id": "oring-on-flange", "op": "trace", "tool": 3, "depth": 17.86, "path": oring_path}),
+    );
+    let op = op_view(&ok, "oring-on-flange");
+    assert!(near(op["min_z"].as_f64().unwrap(), -17.86, 1e-3), "cuts to -17.86: {op}");
 }

@@ -238,7 +238,8 @@ pub(crate) fn cleared_elsewhere(
     cmd: &'static str,
 ) -> Option<Cleared> {
     let face = elsewhere?;
-    if !matches!(spec.op.trim().to_ascii_lowercase().as_str(), "pocket" | "adaptive") {
+    let op_lc = spec.op.trim().to_ascii_lowercase();
+    if !matches!(op_lc.as_str(), "pocket" | "adaptive" | "rest") {
         return None;
     }
     let body = body_for_setup(s, job, spec.setup, cmd).ok()?;
@@ -274,6 +275,9 @@ pub(crate) fn cleared_elsewhere(
         .cam
         .as_ref()
         .is_some_and(|setup| setup.operations.iter().any(|o| o.id == spec.id && o.setup == spec.setup));
+    if op_lc == "rest" {
+        return Some(Cleared { region: r, from_leftover: false });
+    }
     let (r, from_leftover) = match (stock, spec.depth, stored) {
         (Some(stock), Some(depth), false) => {
             let t_open = std::time::Instant::now();
@@ -1032,7 +1036,8 @@ pub(crate) fn reads_the_part(op: &str, spec: &solidcraft_doc::cam::CamOperation)
     // gouge moves and `cam.verify` charged 2.99 M gouge cells. A polygon or a sketch draws its own
     // area and pays for no tessellation here.
     let names_a_loop = spec.region.as_ref().is_some_and(|r| !r.loops.is_empty());
-    follows_the_surface(op) || (op.trim().eq_ignore_ascii_case("pocket") && (spec.face.is_some() || names_a_loop))
+    follows_the_surface(op)
+        || (matches!(op.trim().to_ascii_lowercase().as_str(), "pocket" | "rest") && (spec.face.is_some() || names_a_loop))
 }
 
 /// The worst place a planned contour's **cutting** moves go below the part's own surface, **when
@@ -1500,17 +1505,27 @@ pub(crate) fn level_room_on(job_stock: [f64; 3], region: &Region, part: &cam_ver
                 t_all.elapsed().as_secs_f64() * 1000.0
             );
         }
-        let room = match hang {
+        let mut room = match hang {
             Some(room) if room.area().abs() > kept.area().abs() + 1e-6 => room,
             _ => kept.clone(),
         };
+        if let Some(over) = level_open_overhang(job_stock, &kept, part, floor_z, reach) {
+            if let Ok(u) = room.union(&over) {
+                room = u;
+            }
+        }
+        if let Some((with_fingers, _)) = level_fingers(job_stock, &room, part, floor_z, reach) {
+            room = with_fingers;
+        }
         return Some(LevelRoom { stand, kept: kept.clone(), room, kind: LevelWhere::Own });
     }
     // **Nowhere inside the level for the cutter to stand**, so the ground beside it is the room:
-    // over ground at or below this floor the pass is cutting air, and `standing_above` has already
-    // taken out the only ground it must keep off (see [`level_apron`]).
+    // grow by full cutter diameter (`2 * reach + cell`) into strictly safe lower ground so even a
+    // narrow 0.5 mm terrace beside a deeper pocket can hold a full disc of this cutter.
     let t_apron = std::time::Instant::now();
-    let apron = level_apron(job_stock, region, part, floor_z, reach).and_then(|a| a.difference(&stand.bare).ok());
+    let cell = part.cell_mm.max(1e-3);
+    let apron = level_apron_dist(job_stock, region, part, floor_z, 2.0 * reach + cell)
+        .and_then(|a| a.difference(&stand.bare).ok());
     let apron_ms = t_apron.elapsed().as_secs_f64() * 1000.0;
     if dbg {
         eprintln!(
@@ -1542,19 +1557,54 @@ pub(crate) fn level_room_on(job_stock: [f64; 3], region: &Region, part: &cam_ver
 /// clipped to ground at or below the floor: enough room for the disc to stand beside the band and
 /// take its edge off, and no more. `None` when the level itself is empty here.
 pub(super) fn level_apron(job_stock: [f64; 3], region: &Region, part: &cam_verify::Target, floor_z: f64, reach: f64) -> Option<Region> {
+    level_apron_dist(job_stock, region, part, floor_z, reach)
+}
+
+/// Like [`level_apron`], growing outward by `grow_dist` mm into strictly safe lower/flush ground.
+/// Outside `region`, cells adjacent (8-connected) to any outside raised wall (`surface > ceil`)
+/// are held back by one cell so 0.5 mm heightmap quantization can never encroach on a raised wall.
+pub(super) fn level_apron_dist(job_stock: [f64; 3], region: &Region, part: &cam_verify::Target, floor_z: f64, grow_dist: f64) -> Option<Region> {
+    level_apron_inner(job_stock, region, part, floor_z, grow_dist, false)
+}
+
+/// **Safe overhang across open step edges between pockets-within-pockets.**
+///
+/// Whenever a shallower level pocket borders a deeper pocket (surface strictly below
+/// `floor_z - GOUGE_TOL_MM`, or open air), extending the shallower pocket outward into the deeper
+/// pocket by `reach + 0.35 mm` lets the wider roughing cutter walk cleanly past the shared step
+/// edge. That eliminates the 0.1–0.3 mm razor-thin foil walls and external corner-radius spikes
+/// that otherwise stand between adjacent/nested pockets and force a smaller tool to slowly clear
+/// material the larger tool could easily have removed.
+///
+/// Only grows into strictly deeper/open ground (`!surface.is_finite() || surface <= floor_z - 0.05`)
+/// and holds 1 cell clear of every raised wall outside `kept`, so blind pockets surrounded by
+/// higher walls are completely untouched (`None`).
+pub(super) fn level_open_overhang(job_stock: [f64; 3], kept: &Region, part: &cam_verify::Target, floor_z: f64, reach: f64) -> Option<Region> {
+    if kept.is_empty() || reach <= 1e-9 || std::env::var_os("SC_CAM_NO_OPEN_OVERHANG").is_some() {
+        return None;
+    }
+    level_apron_inner(job_stock, kept, part, floor_z, reach + 0.35, true)
+}
+
+fn level_apron_inner(
+    job_stock: [f64; 3],
+    region: &Region,
+    part: &cam_verify::Target,
+    floor_z: f64,
+    grow_dist: f64,
+    strictly_lower_only: bool,
+) -> Option<Region> {
     let b = region.bounds()?;
     let cell = part.cell_mm.max(1e-3);
     let field = crate::cmd::cam_field::Field::at_cell(job_stock, cell);
     let [cw, ch] = field.cell_size();
     let (nx, ny) = (field.nx, field.ny);
     let (w, h) = (field.width, field.height);
-    // How far the apron reaches, in cells: the cutter's own reach, rounded up, and never less than
-    // one cell (a level a cell wide still needs the ground beside it).
-    let k = ((reach / cell).ceil() as isize).max(1);
-    let i0 = (((b.min.x + w / 2.0) / cw).floor() as isize - k - 1).max(0) as usize;
-    let mut i1 = (((b.max.x + w / 2.0) / cw).ceil() as isize + k + 2).clamp(0, nx as isize) as usize;
-    let j0 = (((b.min.y + h / 2.0) / ch).floor() as isize - k - 1).max(0) as usize;
-    let mut j1 = (((b.max.y + h / 2.0) / ch).ceil() as isize + k + 2).clamp(0, ny as isize) as usize;
+    let k = ((grow_dist / cell).ceil() as isize).max(1);
+    let i0 = (((b.min.x + w / 2.0) / cw).floor() as isize - k - 2).max(0) as usize;
+    let mut i1 = (((b.max.x + w / 2.0) / cw).ceil() as isize + k + 3).clamp(0, nx as isize) as usize;
+    let j0 = (((b.min.y + h / 2.0) / ch).floor() as isize - k - 2).max(0) as usize;
+    let mut j1 = (((b.max.y + h / 2.0) / ch).ceil() as isize + k + 3).clamp(0, ny as isize) as usize;
     if i1 <= i0 {
         i1 = (i0 + 1).min(nx);
     }
@@ -1562,35 +1612,39 @@ pub(super) fn level_apron(job_stock: [f64; 3], region: &Region, part: &cam_verif
         j1 = (j0 + 1).min(ny);
     }
     let ceil = floor_z + cam_verify::GOUGE_TOL_MM;
-    // The level's own cells, and only where this floor may cut: a cell whose surface stands above
-    // the floor is ground the part keeps and belongs to the level above this one.
+    let lower_ceil = floor_z - cam_verify::GOUGE_TOL_MM;
     let t_start = std::time::Instant::now();
     let inside = region_cell_mask(region, &field, i0, i1, j0, j1);
+    // Precompute raised-wall mask over the local window so the 8-neighbor wall guard is O(1)/cell.
+    let mut raised = vec![false; nx * ny];
     let mut mask = vec![false; nx * ny];
     let mut any = false;
+    let mut any_raised = false;
     for j in j0..j1 {
         let y = -h / 2.0 + (j as f64 + 0.5) * ch;
         for i in i0..i1 {
             let x = -w / 2.0 + (i as f64 + 0.5) * cw;
-            if !inside[j * nx + i] {
-                continue;
-            }
             let surface = part.at(x, y);
-            if surface.is_finite() && surface > ceil {
-                continue;
+            let is_raised = surface.is_finite() && surface > ceil;
+            raised[j * nx + i] = is_raised;
+            if is_raised {
+                any_raised = true;
             }
-            mask[j * nx + i] = true;
-            any = true;
+            if inside[j * nx + i] && !is_raised {
+                mask[j * nx + i] = true;
+                any = true;
+            }
         }
     }
     let t_mask = std::time::Instant::now();
-    if !any {
+    // For open-edge overhang (`strictly_lower_only`), only extend a recessed level that actually
+    // has raised walls nearby (a pocket-within-a-pocket); an isolated flat mesa with no raised
+    // walls anywhere around it keeps its own loop untouched.
+    if !any || (strictly_lower_only && !any_raised) {
         return None;
     }
-    // Grown by that reach, into ground this floor may cut and no further: each ring is re-tested
-    // against the floor, so the apron wraps a ridge on both sides but never climbs the step beside
-    // it.
-    let mut cur = mask;
+    let mut cur = mask.clone();
+    let mut grew_any = false;
     for _ in 0..k {
         let mut next = cur.clone();
         for j in j0..j1 {
@@ -1605,22 +1659,80 @@ pub(super) fn level_apron(job_stock: [f64; 3], region: &Region, part: &cam_verif
                 if !hit {
                     continue;
                 }
-                let x = -w / 2.0 + (i as f64 + 0.5) * cw;
-                let y = -h / 2.0 + (j as f64 + 0.5) * ch;
-                let surface = part.at(x, y);
-                if surface.is_finite() && surface > ceil {
+                if raised[j * nx + i] {
                     continue;
                 }
+                if strictly_lower_only {
+                    let x = -w / 2.0 + (i as f64 + 0.5) * cw;
+                    let y = -h / 2.0 + (j as f64 + 0.5) * ch;
+                    let surface = part.at(x, y);
+                    // Only overhang into a strictly deeper PART surface (another pocket floor),
+                    // never into open air outside the part's silhouette (`!surface.is_finite()`),
+                    // which belongs to the outer contour and holding skin/tabs.
+                    if !surface.is_finite() || surface > lower_ceil {
+                        continue;
+                    }
+                    // Wall-safety guard: never grow overhang into a cell touching any raised wall
+                    // (8-connected), so heightfield quantization never encroaches on a standing wall.
+                    let touches_raised = (-1_isize..=1).any(|dj| {
+                        (-1_isize..=1).any(|di| {
+                            if di == 0 && dj == 0 {
+                                return false;
+                            }
+                            let (nx_i, ny_j) = (i as isize + di, j as isize + dj);
+                            nx_i >= 0
+                                && ny_j >= 0
+                                && (nx_i as usize) < nx
+                                && (ny_j as usize) < ny
+                                && raised[ny_j as usize * nx + nx_i as usize]
+                        })
+                    });
+                    if touches_raised {
+                        continue;
+                    }
+                }
                 next[j * nx + i] = true;
+                grew_any = true;
             }
         }
         cur = next;
     }
+    if strictly_lower_only && !grew_any {
+        return None;
+    }
+    // For `strictly_lower_only`, only return the grown overhang cells (+ 1-cell overlap into `mask`
+    // so Clipper unions seamlessly with `kept` without leaving a pixel seam).
+    let trace_mask = if strictly_lower_only {
+        let mut ov = vec![false; nx * ny];
+        for j in j0..j1 {
+            for i in i0..i1 {
+                let idx = j * nx + i;
+                if cur[idx] && !mask[idx] {
+                    ov[idx] = true;
+                    for (di, dj) in [(-1_isize, 0_isize), (1, 0), (0, -1), (0, 1)] {
+                        let (nx_i, ny_j) = (i as isize + di, j as isize + dj);
+                        if nx_i >= 0 && ny_j >= 0 && (nx_i as usize) < nx && (ny_j as usize) < ny {
+                            let nidx = ny_j as usize * nx + nx_i as usize;
+                            if mask[nidx] {
+                                ov[nidx] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ov
+    } else {
+        cur
+    };
     let t_outline = std::time::Instant::now();
-    let out = Region::new(crate::cmd::cam_rest::outline(&cur, &field));
+    let out = Region::new(crate::cmd::cam_rest::outline(&trace_mask, &field));
+    if out.is_empty() {
+        return None;
+    }
     if std::env::var_os("SC_CAM_LEVEL_DEBUG").is_some() {
         eprintln!(
-            "  level-apron reach {reach:.3}: {} px mask in {:.0} ms, grow in {:.0} ms, outline+normalize in {:.0} ms ({} rings), area {:.0} mm2",
+            "  level-apron dist {grow_dist:.3} lower_only={strictly_lower_only}: {} px mask in {:.0} ms, grow in {:.0} ms, outline+normalize in {:.0} ms ({} rings), area {:.0} mm2",
             (i1 - i0) * (j1 - j0),
             t_mask.duration_since(t_start).as_secs_f64() * 1000.0,
             t_outline.duration_since(t_mask).as_secs_f64() * 1000.0,
@@ -1692,7 +1804,8 @@ pub(super) fn level_fingers(job_stock: [f64; 3], kept: &Region, part: &cam_verif
         if area <= LEVEL_FINGER_MM2 {
             continue;
         }
-        let Some(apron) = level_apron(job_stock, &piece, part, floor_z, reach) else { continue };
+        let cell = part.cell_mm.max(1e-3);
+        let Some(apron) = level_apron_dist(job_stock, &piece, part, floor_z, 2.0 * reach + cell) else { continue };
         // **Ground beside it, and enough of it to be room.** A level standing against a step gets
         // nothing here — the apron is clipped at the step — while one standing over lower ground
         // gets a strip a cutter's reach wide on each side, which is exactly the room the disc needs
@@ -1813,28 +1926,32 @@ fn level_standing_note(floor_z: f64, tool: &str, stand: &StandingAbove) -> Strin
 /// 19.05 mm of flute, and the cutter body sits in the design's own void (t_b4be9a31). A pocket in
 /// a wall gets `gorge` 0 and is refused exactly as before; the forgiveness is the planner's own
 /// priced rule, applied where the acceptance path can see the same geometry.
-fn flute_depth_refusal(id: &str, op: &str, tool: &JobTool, floor: f64, gorge: f64) -> Option<String> {
+fn flute_depth_refusal(id: &str, op: &str, tool: &JobTool, floor: f64, gorge: f64, wall_top: f64) -> Option<String> {
     // Drills are the exception the trade already knows: a peck cycle clears the chips, and a
     // drill's shank is turned down below its flutes exactly so the hole may be deeper than they
     // are (see `material_floor`). Only a side cut needs its flutes over the whole depth.
-    if !matches!(op, "pocket" | "adaptive" | "contour" | "trace" | "face" | "engrave" | "vcarve" | "deburr") {
+    if !matches!(op, "pocket" | "adaptive" | "contour" | "trace" | "face" | "engrave" | "vcarve" | "deburr" | "rest") {
         return None;
     }
     let flute = tool.flute_length.filter(|f| f.is_finite() && *f > 0.0)?;
-    if floor <= flute + 1e-6 {
+    // `wall_top` (<= 0.0) is the highest standing stock surface within shank clearance of this
+    // cut: if earlier operations already cleared the entire surrounding surface down to e.g.
+    // z = -16.50 mm, cutting a 1.36 mm deep groove to -17.86 mm only engages 1.36 mm of flute,
+    // not 17.86 mm! If an uncut wall at z = 0 stands within shank clearance, `wall_top` is 0.0
+    // and the full depth from the blank top is judged against the flutes.
+    let engaged = (floor + wall_top.min(0.0)).max(0.0);
+    if engaged <= flute + 1e-6 {
         return None;
     }
-    let room = gorge - tool.tool.diameter / 2.0;
+    let shank_r = tool.shank.max(tool.tool.diameter) / 2.0;
+    let room = gorge - shank_r;
     if room + 1e-9 >= cam_core::ops::SHANK_CLEARANCE_MM {
         return None;
     }
     Some(format!(
-        "`{id}` cuts to {floor:.2} mm below the top of the blank and T{n}'s flutes are {flute:.2} mm long, so the cutter body above \
-         them is {over:.2} mm into the wall at the floor of the cut: the flutes cannot clear their own chips over that depth, and a \
-         pass that steps down inside the flute still accumulates past it. Give this operation a cutter with at least {floor:.2} mm of \
-         flute, or cut to {flute:.2} mm here and take the rest from another setup",
+        "`{id}` cuts to {floor:.2} mm below the top of the blank ({engaged:.2} mm below the surrounding surface at z = {wall_top:.2} mm) and T{n}'s flutes are {flute:.2} mm long, so the cutter body above          them is {over:.2} mm into the wall at the floor of the cut: the flutes cannot clear their own chips over that depth, and a          pass that steps down inside the flute still accumulates past it. Give this operation a cutter with at least {engaged:.2} mm of          flute, or cut to {flute:.2} mm here and take the rest from another setup",
         n = tool.number,
-        over = floor - flute,
+        over = engaged - flute,
     ))
 }
 
@@ -2287,7 +2404,8 @@ pub(crate) fn take_material(
             // this model agree on that, and [`take_target`]'s `Pocket`/`Level` arms take it too. A
             // row the job does not hold a path for (pending a rebuild) keeps the region claim.
             let region = cleared_region(job, place, area);
-            let hit = job.tool_for(Some(place.tool)).is_some_and(|tool| crate::cmd::cam_plan::take_swept(stock, swept, tool.tool.diameter, region.as_ref()));
+            let sweep_clip = if !place.planned.is_empty() { Some(&place.planned) } else { region.as_ref() };
+            let hit = job.tool_for(Some(place.tool)).is_some_and(|tool| crate::cmd::cam_plan::take_swept(stock, swept, tool.tool.diameter, sweep_clip));
             if std::env::var_os("SC_CAM_TAKE_DEBUG").is_some() {
                 eprintln!("take_material: {} op={op} depth={depth:.3} swept={} claim={}", spec.id, swept.len(), if hit { "sweep" } else { "region" });
             }
@@ -2304,8 +2422,12 @@ pub(crate) fn take_material(
         // A rest pass's region is **derived**, so it is not recoverable from the face's loop
         // ordinals: the placement carries the area it cleared.
         "rest" => {
-            let left = spec.cut.stock_to_leave.unwrap_or(0.0).max(0.0);
-            stock.cut_region(&place.area, (depth - left).max(0.0));
+            let sweep_clip = if !place.planned.is_empty() { Some(&place.planned) } else { Some(&place.area) };
+            let hit = job.tool_for(Some(place.tool)).is_some_and(|tool| crate::cmd::cam_plan::take_swept(stock, swept, tool.tool.diameter, sweep_clip));
+            if !hit {
+                let left = spec.cut.stock_to_leave.unwrap_or(0.0).max(0.0);
+                stock.cut_region(&place.area, (depth - left).max(0.0));
+            }
         }
         // **A contour removes the band its cutter walks beside the line, not the loop's interior.** This
         // is the arm that matters most to the carry: the release cut round the part's outline leaves
@@ -2378,11 +2500,17 @@ pub(crate) fn take_material(
         // the job (a planned row's `spec` is what produced it), so the sweep the simulator and the
         // checker run is what advances this model: one reading, three consumers.
         "trace" | "engrave" | "vcarve" | "deburr" | "rough3d" | "waterline" | "parallel" | "pencil" => {
-            let Some(operation) = job.operations.iter().find(|o| o.id == spec.id) else { return };
+            let segs = if !swept.is_empty() {
+                swept
+            } else if let Some(operation) = job.operations.iter().find(|o| o.id == spec.id) {
+                operation.segments.as_slice()
+            } else {
+                return;
+            };
             let Some(tool) = job.tool_for(Some(place.tool)) else { return };
             let radius = tool.tool.radius();
             if radius.is_finite() && radius > 0.0 {
-                stock.cut_operation(&operation.segments, radius, crate::cmd::cam_field::Tip::of(&tool.tool));
+                stock.cut_operation(segs, radius, crate::cmd::cam_field::Tip::of(&tool.tool));
             }
         }
         _ => {}
@@ -2852,8 +2980,48 @@ pub(super) fn plan_operation(
                  ignore material that is not there",
             ));
         }
-        let rest = crate::cmd::cam_rest::derive(job, spec, source_kind, spec.reference_tool, threshold, spec.depth)
-            .map_err(|m| bad(cmd, format!("`{id}`: {m}")))?;
+        let rest = match crate::cmd::cam_rest::derive(job, spec, source_kind, spec.reference_tool, threshold, spec.depth) {
+            Ok(r) => r,
+            Err(first_err) => {
+                // During `cam.plan` measurement, proposed rows are not yet installed in `job.operations`,
+                // so a face-targeted level rest pass derives directly from the planner's in-process `stock`
+                // and the level's own kept face + safe room.
+                if let (Some(stock_model), Some(face_area), Some(depth_want)) = (stock, elsewhere, spec.depth) {
+                    let base = cleared.map_or(&face_area.region, |c| &c.region);
+                    let ref_r = spec
+                        .reference_tool
+                        .and_then(|s| job.tool_for(Some(s)))
+                        .map_or(job_tool.tool.diameter / 2.0, |t| t.tool.diameter / 2.0);
+                    let tool_r = job_tool.tool.diameter / 2.0;
+                    let (kept, ref_room, tool_room) = if let Some(p) = part {
+                        let stand = standing_above(job.stock.size, base, p, -depth_want)
+                            .unwrap_or_else(StandingAbove::empty);
+                        let lr_ref = level_room_on(job.stock.size, base, p, -depth_want, ref_r, stand.clone());
+                        let lr_tool = level_room_on(job.stock.size, base, p, -depth_want, tool_r, stand);
+                        let kept = lr_ref.as_ref().map_or_else(|| base.clone(), |lr| lr.kept.clone());
+                        let r_room = lr_ref.map_or_else(|| kept.clone(), |lr| lr.room);
+                        let t_room = lr_tool
+                            .map_or_else(|| r_room.clone(), |lr| lr.room.union(&r_room).unwrap_or(lr.room));
+                        (kept, r_room, t_room)
+                    } else {
+                        (base.clone(), base.clone(), base.clone())
+                    };
+                    crate::cmd::cam_rest::derive_proposed_level(
+                        job,
+                        spec,
+                        stock_model,
+                        &kept,
+                        &ref_room,
+                        &tool_room,
+                        depth_want,
+                        threshold,
+                    )
+                    .map_err(|m| bad(cmd, format!("`{id}`: {m} ({first_err})")))?
+                } else {
+                    return Err(bad(cmd, format!("`{id}`: {first_err}")));
+                }
+            }
+        };
         // **A rest pass with nothing left to cut is a refusal, not an empty program.** The operator
         // asked for the material the last tool left; there is none, and the row has to say which
         // reading of the stock it looked at and why the threshold left nothing.
@@ -2984,7 +3152,25 @@ pub(super) fn plan_operation(
     } else {
         0.0
     };
-    if let Some(why) = flute_depth_refusal(&id, op.as_str(), job_tool, floor, gorge) {
+    let wall_top = if let Some(stock_model) = stock {
+        let shank_r = job_tool.shank.max(job_tool.tool.diameter) / 2.0;
+        let halo_pad = shank_r + cam_core::ops::SHANK_CLEARANCE_MM;
+        if op == "trace" && !spec.path.is_empty() {
+            let pts = trace_samples(&spec.path, stock_model.cell_mm().max(0.25) * 0.5);
+            stock_model.highest_surface_along(&pts, halo_pad)
+        } else {
+            let probe_reg = if let Some(s) = picked.as_ref() {
+                s.area.inflate(halo_pad)
+            } else {
+                let base = cleared_region.unwrap_or(face_region);
+                base.inflate(halo_pad)
+            };
+            if probe_reg.is_empty() { 0.0 } else { stock_model.highest_surface_in(&probe_reg) }
+        }
+    } else {
+        0.0
+    };
+    if let Some(why) = flute_depth_refusal(&id, op.as_str(), job_tool, floor, gorge, wall_top) {
         return Err(bad(cmd, why));
     }
     // The rims a `deburr` breaks, when this operation is one: the placement keeps them beside the
@@ -3247,18 +3433,32 @@ pub(super) fn plan_operation(
             // row's own region, so a grown ring is a refusal). Growth is the level clear's privilege;
             // a named row keeps the ground it declared and the plan's `skipped` entry names what it
             // leaves.
-            if !named
-                && let Some((room, fingers)) = level_fingers(job.stock.size, &kept, p, -floor, radius)
-            {
-                notes.push(level_fingers_note(
-                    -floor,
-                    &format!("T{} (Ø{:.3} mm)", job_tool.number, job_tool.tool.diameter),
-                    fingers,
-                    &room,
-                    &kept,
-                ));
-                level_credit = Some(kept.clone());
-                level_kept = Some(room);
+            if !named {
+                let mut room = kept.clone();
+                let mut extended = false;
+                if let Some(over) = level_open_overhang(job.stock.size, &kept, p, -floor, radius) {
+                    if let Ok(u) = room.union(&over) {
+                        if u.area().abs() > room.area().abs() + 1e-6 {
+                            room = u;
+                            extended = true;
+                        }
+                    }
+                }
+                if let Some((with_fingers, fingers)) = level_fingers(job.stock.size, &room, p, -floor, radius) {
+                    notes.push(level_fingers_note(
+                        -floor,
+                        &format!("T{} (Ø{:.3} mm)", job_tool.number, job_tool.tool.diameter),
+                        fingers,
+                        &with_fingers,
+                        &kept,
+                    ));
+                    room = with_fingers;
+                    extended = true;
+                }
+                if extended {
+                    level_credit = Some(kept.clone());
+                    level_kept = Some(room);
+                }
             }
         } else {
             // **Nowhere inside the level for the cutter to stand.** The region this row was given is
@@ -3276,7 +3476,7 @@ pub(super) fn plan_operation(
             let room = if named {
                 None
             } else {
-                level_apron(job.stock.size, region, p, -floor, job_tool.tool.diameter / 2.0)
+                level_apron_dist(job.stock.size, region, p, -floor, job_tool.tool.diameter + p.cell_mm.max(1e-3))
                     .and_then(|a| if has_step { a.difference(&stand.bare).ok() } else { Some(a) })
             };
             match room {
@@ -3470,9 +3670,10 @@ pub(super) fn plan_operation(
                         job_tool.tool.diameter
                     );
                 }
+                let surf = highest_surface(stock, region);
                 let mut req = PocketRequest::new(&id, &job_tool.tool, settings, region, -floor);
                 req.reach =
-                    Reach { surface: highest_surface(stock, region), clearance: pocket_room(region, job_tool.tool.diameter), ..Reach::default() };
+                    Reach { surface: surf, clearance: pocket_room(region, job_tool.tool.diameter), ..Reach::default() };
                 req.material = job.material.clone();
                 req.arcs = true;
                 req.radial_stock = stock_to_leave;
@@ -3482,6 +3683,54 @@ pub(super) fn plan_operation(
                 // exactly what it planned before this field existed.
                 req.entry = entry;
                 req.ramp_angle_deg = ramp_angle;
+                // Per-Z-level stock-aware air-cut clipping: when earlier shallower pockets already
+                // cleared a substantial portion of this pocket's footprint down to an intermediate
+                // Z level, restrict that Z level to the remaining uncut sub-region grown by
+                // `2 * r_eff + cell` and intersected with `region` (proven to keep every valid
+                // tool center reaching uncut stock while staying strictly inside `region`).
+                if let Some(stock_model) = stock
+                    && std::env::var_os("SC_CAM_NO_LEVEL_CLIP").is_none()
+                    && !region.is_empty()
+                    && surf > -floor + 1e-6
+                {
+                    let full_area = region.area().abs();
+                    // Only clip intermediate Z levels when the pocket is genuinely cutting new
+                    // depth (not a repeat/spring pass whose floor is already cleared in stock).
+                    let floor_open = crate::cmd::cam_plan::stock_open_below(job.stock.size, region, stock_model, floor)
+                        .map_or(0.0, |o| o.area().abs());
+                    let start_z = if surf.is_finite() && surf < -1e-6 && surf > -floor + 1e-6 { surf } else { 0.0 };
+                    if floor_open < 0.85 * full_area
+                        && let Ok(z_levels) = cam_core::ops::z_levels_from(start_z, -floor, req.settings.stepdown)
+                        && z_levels.len() > 1
+                    {
+                        let r_eff = job_tool.tool.diameter / 2.0 + stock_to_leave;
+                        let cell = stock_model.cell_mm().max(0.15);
+                        for &z in &z_levels[..z_levels.len() - 1] {
+                            let d = -z;
+                            if !(d > 1e-6) {
+                                continue;
+                            }
+                            let Some(open) = crate::cmd::cam_plan::stock_open_below(job.stock.size, region, stock_model, d) else {
+                                continue;
+                            };
+                            if open.area().abs() < 0.15 * full_area {
+                                continue;
+                            }
+                            let uncut = region.difference(&open).unwrap_or_else(|_| region.clone());
+                            if uncut.area().abs() <= 0.05 {
+                                req.level_regions.push((z, Region::empty()));
+                            } else {
+                                let grown = uncut.inflate(2.0 * r_eff + cell);
+                                if let Ok(work_z) = grown.intersection(region)
+                                    && work_z.area().abs() < 0.85 * full_area
+                                    && !work_z.inflate(-r_eff).is_empty()
+                                {
+                                    req.level_regions.push((z, work_z));
+                                }
+                            }
+                        }
+                    }
+                }
                 cam_core::ops::pocket::plan(&req)
             }
             // **A rest pass is a pocket whose region came from the stock, not from the part.** The
@@ -4428,7 +4677,15 @@ pub(super) fn plan_operation(
                 // A trace cuts a groove the cutter's own width: there is no room beside the shank
                 // for it to hang in, so the wall is the tool's own diameter away and the flute
                 // length is the reach (the same rule a drill's hole gets).
-                req.reach = Reach { surface: highest_surface(stock, region), clearance: 0.0, ..Reach::default() };
+                let trace_surf = match stock {
+                    Some(stock_model) if !spec.path.is_empty() => {
+                        let pts = trace_samples(&spec.path, stock_model.cell_mm().max(0.25) * 0.5);
+                        let r = job_tool.tool.diameter / 2.0 + stock_to_leave;
+                        stock_model.highest_surface_along(&pts, r)
+                    }
+                    _ => highest_surface(stock, region),
+                };
+                req.reach = Reach { surface: trace_surf, clearance: 0.0, ..Reach::default() };
                 cam_core::ops::trace::plan(&req)
             }
             other => {
@@ -5639,6 +5896,37 @@ fn trace_path(id: &str, pieces: &[solidcraft_doc::cam::CamPathPiece], cmd: &'sta
 }
 
 /// The box a hand-authored path occupies, `[min x, min y, max x, max y]` in the stock frame.
+fn trace_samples(pieces: &[solidcraft_doc::cam::CamPathPiece], step: f64) -> Vec<P2> {
+    let step = step.max(0.1);
+    let mut out = Vec::new();
+    for piece in pieces {
+        match piece {
+            solidcraft_doc::cam::CamPathPiece::Line { from, to } => {
+                let len = (to[0] - from[0]).hypot(to[1] - from[1]);
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let n = ((len / step).ceil() as usize).clamp(1, 4096);
+                for k in 0..=n {
+                    #[allow(clippy::cast_precision_loss)]
+                    let t = k as f64 / n as f64;
+                    out.push(P2::new(from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t));
+                }
+            }
+            solidcraft_doc::cam::CamPathPiece::Arc { centre, radius, start_deg, sweep_deg } => {
+                let len = radius.abs() * sweep_deg.abs().to_radians();
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let n = ((len / step).ceil() as usize).clamp(4, 4096);
+                for k in 0..=n {
+                    #[allow(clippy::cast_precision_loss)]
+                    let t = k as f64 / n as f64;
+                    let a = (start_deg + sweep_deg * t).to_radians();
+                    out.push(P2::new(centre[0] + radius * a.cos(), centre[1] + radius * a.sin()));
+                }
+            }
+        }
+    }
+    out
+}
+
 fn trace_bounds(pieces: &[solidcraft_doc::cam::CamPathPiece]) -> [f64; 4] {
     let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     for piece in pieces {

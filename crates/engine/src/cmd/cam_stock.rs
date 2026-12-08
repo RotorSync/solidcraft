@@ -493,6 +493,45 @@ impl StockModel {
         if highest.is_finite() { highest } else { 0.0 }
     }
 
+    /// The **highest** surface within `radius` mm of any point in `points`, mm in the stock frame.
+    /// Used by `trace` operations (such as an O-ring groove on an already-cleared flange around a
+    /// taller hub) so flute-reach and Z-start checks measure the actual stock swept by the groove
+    /// and its shank halo instead of an unrelated boss inside the path's bounding box.
+    pub fn highest_surface_along(&self, points: &[P2], radius: f64) -> f64 {
+        let f = &self.field;
+        if f.nx == 0 || f.ny == 0 || points.is_empty() {
+            return 0.0;
+        }
+        let r = radius.max(0.0);
+        let r2 = r * r;
+        let [cw, ch] = f.cell_size();
+        let (w, h) = (f.width, f.height);
+        let mut least: Option<f64> = None;
+        for &p in points {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let i0 = (((p.x - r + w / 2.0) / cw).floor() as isize).clamp(0, f.nx as isize - 1) as usize;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let i1 = (((p.x + r + w / 2.0) / cw).ceil() as isize).clamp(0, f.nx as isize - 1) as usize;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let j0 = (((p.y - r + h / 2.0) / ch).floor() as isize).clamp(0, f.ny as isize - 1) as usize;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let j1 = (((p.y + r + h / 2.0) / ch).ceil() as isize).clamp(0, f.ny as isize - 1) as usize;
+            for j in j0..=j1 {
+                let cy = -h / 2.0 + (j as f64 + 0.5) * ch;
+                let dy = cy - p.y;
+                for i in i0..=i1 {
+                    let cx = -w / 2.0 + (i as f64 + 0.5) * cw;
+                    let dx = cx - p.x;
+                    if dx * dx + dy * dy <= r2 + (cw.max(ch) * 0.5).powi(2) {
+                        let d = f.depth[j * f.nx + i];
+                        least = Some(least.map_or(d, |a: f64| a.min(d)));
+                    }
+                }
+            }
+        }
+        least.map_or(0.0, |d| -d)
+    }
+
     /// The least depth of material taken off anywhere inside `region`, mm. `None` when the
     /// region covers no cell at all.
     fn least_depth_in(&self, region: &Region) -> Option<f64> {
@@ -638,8 +677,51 @@ impl StockModel {
             let to = segment.to();
             if let Some(from) = prev {
                 match segment {
-                    cam_core::model::Segment::Feed { .. } | cam_core::model::Segment::Arc { .. } => {
+                    cam_core::model::Segment::Feed { .. } => {
                         self.field.cut(from, to, radius, tip);
+                    }
+                    cam_core::model::Segment::Arc { arc, .. } => {
+                        // Sweep circular arcs along their true curve (not a straight chord from
+                        // `from` to `to`, which cuts straight through the centre of circular grooves
+                        // and leaves the actual circular band uncut in StockModel).
+                        let (cx, cy) = (arc.center[0], arc.center[1]);
+                        let r0 = (from[0] - cx).hypot(from[1] - cy);
+                        let r1 = (to[0] - cx).hypot(to[1] - cy);
+                        let a0 = (from[1] - cy).atan2(from[0] - cx);
+                        let mut sweep = (to[1] - cy).atan2(to[0] - cx) - a0;
+                        if arc.clockwise {
+                            while sweep > 0.0 {
+                                sweep -= std::f64::consts::TAU;
+                            }
+                            if sweep.abs() < 1e-9 && (from[0] - to[0]).hypot(from[1] - to[1]) < 1e-6 && r0 > 1e-6 {
+                                sweep = -std::f64::consts::TAU;
+                            }
+                        } else {
+                            while sweep < 0.0 {
+                                sweep += std::f64::consts::TAU;
+                            }
+                            if sweep.abs() < 1e-9 && (from[0] - to[0]).hypot(from[1] - to[1]) < 1e-6 && r0 > 1e-6 {
+                                sweep = std::f64::consts::TAU;
+                            }
+                        }
+                        let arc_len = f64::midpoint(r0, r1) * sweep.abs();
+                        let step = (self.cell_mm().max(0.15) * 0.5).min(radius * 0.5).max(0.1);
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let n = ((arc_len / step).ceil() as usize).clamp(4, 512);
+                        let mut p_prev = from;
+                        for k in 1..=n {
+                            #[allow(clippy::cast_precision_loss)]
+                            let t = k as f64 / n as f64;
+                            let ang = a0 + sweep * t;
+                            let r_here = r0 + (r1 - r0) * t;
+                            let p_cur = if k == n {
+                                to
+                            } else {
+                                [cx + r_here * ang.cos(), cy + r_here * ang.sin(), from[2] + (to[2] - from[2]) * t]
+                            };
+                            self.field.cut(p_prev, p_cur, radius, tip);
+                            p_prev = p_cur;
+                        }
                     }
                     cam_core::model::Segment::Rapid { .. } => {}
                 }

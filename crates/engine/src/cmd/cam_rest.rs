@@ -397,17 +397,37 @@ pub fn rest_of(
     source_kind: RestSource,
     tool_radius: f64,
 ) -> Rest {
+    rest_of_in(stock, source, source, source, ref_radius, floor, threshold, reference, source_kind, tool_radius)
+}
+
+/// Like [`rest_of`], but distinguishes the material to finish (`target`, e.g. a level's own kept
+/// face) from the safe room the reference cutter swept (`ref_room`, which may include open-edge
+/// overhangs into deeper pockets) and the safe room this cutter may stand in (`tool_room`).
+#[allow(clippy::too_many_arguments)]
+pub fn rest_of_in(
+    stock: &StockModel,
+    target: &Region,
+    ref_room: &Region,
+    tool_room: &Region,
+    ref_radius: f64,
+    floor: f64,
+    threshold: f64,
+    reference: &str,
+    source_kind: RestSource,
+    tool_radius: f64,
+) -> Rest {
+    let source = target;
     let f = stock.field();
     let [cw, ch] = f.cell_size();
     let cell_area = cw * ch;
     let source_area = source.area().abs();
-    // **What a disc of the reference cutter's radius could reach**: the opening of the source
-    // region. Placing the disc anywhere inside `erode(source, R)` and sweeping it covers exactly
-    // `inflate(erode(source, R), R)` — every cell some path with this cutter could have taken.
-    let reach = if ref_radius > 1e-9 && !source.is_empty() {
-        source.erode(ref_radius).inflate(ref_radius)
+    // **What a disc of the reference cutter's radius could reach**: the opening of `ref_room`.
+    // Placing the disc anywhere inside `erode(ref_room, R)` and sweeping it covers exactly
+    // `inflate(erode(ref_room, R), R)` — every cell some path with this cutter could have taken.
+    let reach = if ref_radius > 1e-9 && !ref_room.is_empty() {
+        ref_room.erode(ref_radius).inflate(ref_radius)
     } else {
-        source.clone()
+        ref_room.clone()
     };
     let mut mask = vec![false; f.nx * f.ny];
     let (mut remove, mut reached, mut thin) = (0.0_f64, 0.0_f64, 0.0_f64);
@@ -452,10 +472,10 @@ pub fn rest_of(
     // radius: every cell a disc of this size can reach from open floor. A square pocket's corner is
     // outside it for any round cutter, so what remains of the leftover there is the cutter's own
     // corner — the material `cam.verify` will still show standing, said before the pass is posted.
-    let tool_reach = if tool_radius > 1e-9 && !source.is_empty() {
-        source.erode(tool_radius).inflate(tool_radius)
+    let tool_reach = if tool_radius > 1e-9 && !tool_room.is_empty() {
+        tool_room.erode(tool_radius).inflate(tool_radius)
     } else {
-        source.clone()
+        tool_room.clone()
     };
     // **The corner this cutter cannot square**, by region arithmetic rather than by counting grid
     // cells: the leftover less the opening of the source at this cutter's radius. Counting cells
@@ -484,7 +504,7 @@ pub fn rest_of(
     // The locus this pass's cutter can stand on at all: the source's own wall offset. Every stroke
     // is a piece of its boundary, which is why the cutter never rubs the wall and never leaves the
     // pocket the operator drew.
-    let centres = if tool_radius > 1e-9 && !source.is_empty() { source.erode(tool_radius) } else { source.clone() };
+    let centres = if tool_radius > 1e-9 && !tool_room.is_empty() { tool_room.erode(tool_radius) } else { tool_room.clone() };
     for (place, (cells, piece)) in places.iter().enumerate() {
         let thin = tool_radius > 1e-9 && piece.erode(tool_radius).is_empty();
         if thin {
@@ -529,7 +549,7 @@ pub fn rest_of(
         if traced.is_empty() {
             None
         } else {
-            Some(grown_site(&Region::new(traced), source, tool_radius))
+            Some(grown_site(&Region::new(traced), tool_room, tool_radius))
         }
     };
     // **The area the pass is given**: the strokes' own stretches of wall offset, and the ring
@@ -556,7 +576,7 @@ pub fn rest_of(
     };
     let mut rest = Rest {
         region,
-        limit: source.clone(),
+        limit: tool_room.clone(),
         cut_region,
         floor,
         surface: 0.0,
@@ -597,7 +617,7 @@ pub fn rest_of(
     // viable entry" for a corner it can perfectly well cut.
     if tool_radius > 1e-9 {
         if let Some(site) = &rest.rings_site {
-            rest.rings_entry = open_floor_beside(&rest, source, site, tool_radius);
+            rest.rings_entry = open_floor_beside(&rest, tool_room, site, tool_radius);
         }
     }
     // A stroke's own entry is its first point, so it needs no separate search; the pass's `entry`
@@ -1339,15 +1359,32 @@ pub fn derive(
     // this pass after.
     let specs = &job.setup.operations;
     let mut reference: Option<(usize, &crate::cmd::cam::OpPlacement)> = None;
+    let want_face = spec.face.and_then(|f| usize::try_from(f).ok());
     for (index, operation) in job.operations.iter().enumerate() {
         let Some(place) = job.placement.get(&operation.id) else { continue };
         if specs.get(index).is_some_and(|s| s.setup != setup) {
+            continue;
+        }
+        if want_face.is_some_and(|f| place.face != f) {
             continue;
         }
         if ref_slot.is_some_and(|slot| place.tool != slot) {
             continue;
         }
         reference = Some((index, place));
+    }
+    // Fallback when no op matched both face and ref_slot: match by ref_slot alone.
+    if reference.is_none() && want_face.is_some() {
+        for (index, operation) in job.operations.iter().enumerate() {
+            let Some(place) = job.placement.get(&operation.id) else { continue };
+            if specs.get(index).is_some_and(|s| s.setup != setup) {
+                continue;
+            }
+            if ref_slot.is_some_and(|slot| place.tool != slot) {
+                continue;
+            }
+            reference = Some((index, place));
+        }
     }
     let Some((index, place)) = reference else {
         return Err(match ref_slot {
@@ -1437,10 +1474,87 @@ pub fn derive(
     // The cutter this pass runs with is what its leftover has to be grown by, so the planner is
     // given an area a disc of its own size can stand in.
     let tool_radius = job.tool_for(spec.tool).map_or(0.0, |t| t.tool.diameter / 2.0);
-    let mut rest = rest_of(&stock, &source, ref_radius, floor, threshold, &reference_words, source_kind, tool_radius);
+    // When this rest pass follows an earlier rest pass on the same face (e.g., T3 after T2),
+    // the level's full kept face and safe room come from the level's initial pocket on that face.
+    let (target_region, ref_room) = if source_kind == RestSource::Previous && want_face.is_some() {
+        let first_on_face = want_face.and_then(|f| {
+            job.operations.iter().enumerate().find_map(|(idx, op)| {
+                let pl = job.placement.get(&op.id)?;
+                if specs.get(idx).is_some_and(|s| s.setup != setup) || pl.face != f || pl.area.is_empty() {
+                    return None;
+                }
+                if specs.get(idx).is_some_and(|s| s.op.eq_ignore_ascii_case("rest")) {
+                    return None;
+                }
+                Some(pl)
+            })
+        });
+        let base_target = first_on_face.map_or_else(|| source.clone(), |pl| pl.area.clone());
+        let base_room = first_on_face
+            .filter(|pl| !pl.planned.is_empty())
+            .map(|pl| pl.planned.clone())
+            .or_else(|| (!place.planned.is_empty()).then(|| place.planned.clone()))
+            .unwrap_or_else(|| base_target.clone());
+        (base_target, base_room)
+    } else {
+        (source.clone(), source.clone())
+    };
+    let tool_room = if want_face.is_some() {
+        ref_room.union(&target_region).unwrap_or_else(|_| ref_room.clone())
+    } else {
+        target_region.clone()
+    };
+    let mut rest = rest_of_in(&stock, &target_region, &ref_room, &tool_room, ref_radius, floor, threshold, &reference_words, source_kind, tool_radius);
     // **Which cutter this row runs, and which is the smallest the job mounts.** A leftover too
     // narrow for every one of them is declined by name, width and tool — never left as an invisible
     // spike the program walks past.
+    rest.cutter_word = match job.tool_for(spec.tool) {
+        Some(t) => format!("T{} (Ø{:.2} mm)", t.number, t.tool.diameter),
+        None => "no cutter".to_string(),
+    };
+    rest.narrowest_mounted = job
+        .tools
+        .iter()
+        .filter(|t| t.tool.diameter.is_finite() && t.tool.diameter > 0.0)
+        .fold(None, |a: Option<(i64, f64)>, t| match a {
+            Some((_, d)) if d <= t.tool.diameter => a,
+            _ => Some((t.number, t.tool.diameter)),
+        });
+    Ok(rest)
+}
+
+
+/// Derive a level rest pass during `cam.plan` (before proposed rows are installed in `job.operations`),
+/// reading directly from the planner's in-process `stock` and the level's kept face & safe rooms.
+#[allow(clippy::too_many_arguments)]
+pub fn derive_proposed_level(
+    job: &crate::cmd::cam::CamJob,
+    spec: &solidcraft_doc::cam::CamOperation,
+    stock: &StockModel,
+    target: &Region,
+    ref_room: &Region,
+    tool_room: &Region,
+    floor: f64,
+    threshold: f64,
+) -> std::result::Result<Rest, String> {
+    let ref_tool = spec.reference_tool.and_then(|s| job.tool_for(Some(s))).ok_or_else(|| {
+        "a proposed level rest pass needs `reference_tool` naming the wider cutter whose leftover it finishes".to_string()
+    })?;
+    let ref_radius = ref_tool.tool.diameter / 2.0;
+    let reference_words = format!("T{} ({:.2} mm)", ref_tool.number, ref_tool.tool.diameter);
+    let tool_radius = job.tool_for(spec.tool).map_or(0.0, |t| t.tool.diameter / 2.0);
+    let mut rest = rest_of_in(
+        stock,
+        target,
+        ref_room,
+        tool_room,
+        ref_radius,
+        floor,
+        threshold,
+        &reference_words,
+        RestSource::Previous,
+        tool_radius,
+    );
     rest.cutter_word = match job.tool_for(spec.tool) {
         Some(t) => format!("T{} (Ø{:.2} mm)", t.number, t.tool.diameter),
         None => "no cutter".to_string(),

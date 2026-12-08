@@ -774,12 +774,21 @@ fn take_target(
                 // standing on the shelf, and every hole in that level is then measured from the
                 // blank's top. `level_region` is the distinction, and it is the same region the
                 // row itself is planned from.
-                let surface = PartSurface::of_body(body, job).ok();
-                let region = level_region(&found, surface.as_ref(), Some((body, job)));
-                if take_swept(stock, motion, tool_diameter, Some(&region)) {
+                if take_swept(stock, motion, tool_diameter, None) {
                     return;
                 }
-                stock.cut_region(&region, *depth);
+                let surface = PartSurface::of_body(body, job).ok();
+                let region = level_region(&found, surface.as_ref(), Some((body, job)));
+                // Priced (`estimated: true`) level row has no motion yet: credit only what this
+                // cutter's disc can actually sweep (`erode(r).inflate(r)`), so a narrower rest pass
+                // planned right after it sees the real unreachable corners instead of an empty diff!
+                let r = tool_diameter / 2.0;
+                let reachable = if r > 1e-9 { region.erode(r).inflate(r) } else { region.clone() };
+                if !reachable.is_empty() {
+                    stock.cut_region(&reachable, *depth);
+                } else {
+                    stock.cut_region(&region, *depth);
+                }
                 return;
             }
             // No face to read the region from: the path is all the truth there is.
@@ -5510,7 +5519,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
             // the blank's top over an opening the other side already cut into.
             let surface_z = stock.highest_surface_in(&region);
             let pin = pinned(job, &probe_spec);
-            let mut candidates = mills_widest_first(job);
+            let mut candidates = flat_mills_widest_first(job);
             if let Some(slot) = pin {
                 candidates.sort_by_key(|t| if t.number == slot { 0 } else { 1 });
             }
@@ -5536,7 +5545,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                 // opening has 14.75 mm of it and nothing for a shank to bear on, a Ø3.175 in a Ø3.4
                 // bore none.
                 let cut = depth.max(0.0);
-                let room = (inner - tool.tool.diameter / 2.0).max(0.0);
+                let room = (inner - tool.shank.max(tool.tool.diameter) / 2.0).max(0.0);
                 let flute = tool.tool.flute_length;
                 if flute.is_finite() && flute > 0.0 && cut > flute + 1e-9 && room + 1e-9 < cam_core::ops::SHANK_CLEARANCE_MM {
                     refusals.push(format!(
@@ -6685,6 +6694,7 @@ fn row_disc_cuts_part(
         return None;
     }
     // The row's own footprint, grown by the cutter: triangles outside it cannot be touched.
+    // Include arc sweep extents so MeshBins never misses a wall touched by an arc midpoint.
     let (mut min, mut max) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
     for seg in motion {
         let to = seg.to();
@@ -6692,6 +6702,15 @@ fn row_disc_cuts_part(
         min[1] = min[1].min(to[1]);
         max[0] = max[0].max(to[0]);
         max[1] = max[1].max(to[1]);
+        if let cam_core::model::Segment::Arc { arc, .. } = seg {
+            let r_arc = (to[0] - arc.center[0]).hypot(to[1] - arc.center[1]);
+            if r_arc.is_finite() {
+                min[0] = min[0].min(arc.center[0] - r_arc);
+                min[1] = min[1].min(arc.center[1] - r_arc);
+                max[0] = max[0].max(arc.center[0] + r_arc);
+                max[1] = max[1].max(arc.center[1] + r_arc);
+            }
+        }
     }
     let bins = MeshBins::over(
         tris,
@@ -6712,12 +6731,49 @@ fn row_disc_cuts_part(
             continue;
         };
         prev = Some(to);
+        // Walk circular arcs along their true curve (not a straight chord between endpoints,
+        // which dips inside circular bosses and falsely rejects valid wider roughing cutters).
+        let arc_params = match seg {
+            cam_core::model::Segment::Arc { arc, .. } => {
+                let (cx, cy) = (arc.center[0], arc.center[1]);
+                let r0 = (from[0] - cx).hypot(from[1] - cy);
+                let r1 = (to[0] - cx).hypot(to[1] - cy);
+                let a0 = (from[1] - cy).atan2(from[0] - cx);
+                let mut sweep = (to[1] - cy).atan2(to[0] - cx) - a0;
+                if arc.clockwise {
+                    while sweep > 0.0 {
+                        sweep -= std::f64::consts::TAU;
+                    }
+                    if sweep.abs() < 1e-9 && (from[0] - to[0]).hypot(from[1] - to[1]) < 1e-6 && r0 > 1e-6 {
+                        sweep = -std::f64::consts::TAU;
+                    }
+                } else {
+                    while sweep < 0.0 {
+                        sweep += std::f64::consts::TAU;
+                    }
+                    if sweep.abs() < 1e-9 && (from[0] - to[0]).hypot(from[1] - to[1]) < 1e-6 && r0 > 1e-6 {
+                        sweep = std::f64::consts::TAU;
+                    }
+                }
+                let r_mid = f64::midpoint(r0, r1);
+                let len = (r_mid * sweep.abs()).hypot(to[2] - from[2]);
+                Some((cx, cy, r0, r1, a0, sweep, len))
+            }
+            _ => None,
+        };
         let (dx, dy, dz) = (to[0] - from[0], to[1] - from[1], to[2] - from[2]);
-        let len = (dx * dx + dy * dy + dz * dz).sqrt();
-        let n = ((len / step).ceil() as usize).max(1);
+        let len = arc_params.map_or_else(|| (dx * dx + dy * dy + dz * dz).sqrt(), |p| p.6);
+        let n = ((len / step).ceil() as usize).clamp(1, 4096);
         for i in 0..=n {
             let f = i as f64 / n as f64;
-            let at = [from[0] + dx * f, from[1] + dy * f, from[2] + dz * f];
+            let at = match arc_params {
+                Some((cx, cy, r0, r1, a0, sweep, _)) => {
+                    let ang = a0 + sweep * f;
+                    let r_here = r0 + (r1 - r0) * f;
+                    [cx + r_here * ang.cos(), cy + r_here * ang.sin(), from[2] + dz * f]
+                }
+                None => [from[0] + dx * f, from[1] + dy * f, from[2] + dz * f],
+            };
             let mut probes: Vec<(f64, f64, f64)> = vec![(at[0], at[1], 0.0)];
             // **The rim sample stops where the check's own lens does** (t_f2f84b35). `cam.verify`
             // judges a cell of the disc only when the disc covers it clear of its rim — a cell
@@ -7313,8 +7369,9 @@ fn level_finish_row(
     // **A cutter whose estimate earned the row and whose own path then refused it.** Kept apart from
     // `chosen` so the sentence written when nothing helps can say which cutter was tried and why it
     // was not taken, instead of claiming no mill in the rack was capable.
-    let mut refused: Option<(&JobTool, String)> = None;
-    for tool in mills_widest_first(job) {
+    let refused: Option<(&JobTool, String)> = None;
+    let mut nothing_left_in_stock = false;
+    for tool in flat_mills_widest_first(job) {
         if tool.tool.diameter >= ceiling - 1e-9 {
             continue;
         }
@@ -7342,17 +7399,18 @@ fn level_finish_row(
         // other mounted mill can reach, the smallest mill buys the only improvement left, and the
         // post's uncut check will charge whatever is left standing (t_44c24d0d: the face-167 lip was
         // refused at 19.46 → 10.34 mm² and verified as a failure the Ø1 mm row could have taken).
-        let narrowest_mounted = mills_widest_first(job).last().map_or(0.0, |t| t.tool.diameter);
+        let narrowest_mounted = flat_mills_widest_first(job).last().map_or(0.0, |t| t.tool.diameter);
         let last_resort = (tool.tool.diameter - narrowest_mounted).abs() <= 1e-9
             && left - after > LEVEL_SLIVER_MM2;
         if !second_pass_clears_its_corner(left, after, radius) && !last_resort {
             continue;
         }
         let spec = CamOperation {
-            id: format!("plan-{}-pocket", ops.len() + 1),
-            op: "pocket".to_string(),
+            id: format!("plan-{}-rest", ops.len() + 1),
+            op: "rest".to_string(),
             face: Some(face_index as u64),
             tool: Some(tool.number),
+            reference_tool: Some(last.number),
             depth: Some(depth),
             setup: site,
             ..CamOperation::default()
@@ -7361,42 +7419,32 @@ fn level_finish_row(
         let measured = measure_on(s, job, &spec, Some(stock), site, cmd);
         let measure_ms = t_measure.elapsed().as_secs_f64() * 1000.0;
         if dbg {
-            eprintln!("  candidate face {face_index} T{} measured its row in {measure_ms:.0} ms", tool.number);
+            eprintln!("  candidate face {face_index} T{} rest measured in {measure_ms:.0} ms", tool.number);
         }
         match measured {
             Ok(m) => {
-                // **The row's own measured path, not the estimate, decides whether it ships.**
-                // `after` above is read from geometry; `m.coverage` is the same reading
-                // `cam.verify` will make of the path this row would post. On the pinned lid's
-                // 2.10 mm level the estimate cleared the halving test by 0.036 mm² and the row
-                // measured 99.538 mm² of one-radius strips standing, so the plan offered a second
-                // pass over ground the first row had already finished whose own audit refused it.
-                // A row that cannot keep its claim is not a finisher, whatever it promised: the
-                // cutter is tried only for the rows it may still be owed, and the next narrower one
-                // is asked instead.
-                if !finisher_keeps_its_claim(&m) {
-                    let said = m
-                        .coverage
-                        .as_ref()
-                        .map(|a| a.words(&spec.id, tool.tool.diameter))
-                        .unwrap_or_default();
-                    refused = Some((tool, said.clone()));
-                    warnings.push(format!(
-                        "the second pass over face {face_index}'s level at z = {:.2} mm was planned on T{} ({} mm) \
-                         over the {left:.2} mm² its own estimate left there, and the row's own coverage refuses it — {said}",
-                        -depth,
-                        tool.number,
-                        dia_text(tool.tool.diameter)
-                    ));
-                    continue;
+                // Skip pure-air rest rows where no actual feed motion was generated.
+                let has_cut = m.motion.iter().any(|seg| matches!(seg, cam_core::model::Segment::Feed { .. } | cam_core::model::Segment::Arc { .. }));
+                if !has_cut {
+                    nothing_left_in_stock = true;
+                    break;
                 }
                 chosen = Some((tool, m, after_region));
                 break;
             }
-            Err(e) => warnings.push(format!(
-                "the second pass over face {face_index}'s level at z = {:.2} mm was not offered on T{} ({}): {e}",
-                -depth, tool.number, dia_text(tool.tool.diameter)
-            )),
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("nothing left to cut") || msg.contains("nothing left worth cutting") {
+                    // The swept in-process stock shows the previous cutter already cleared everything
+                    // on this level: no rest pass is needed and no air-cutting row should be emitted.
+                    nothing_left_in_stock = true;
+                    break;
+                }
+                warnings.push(format!(
+                    "the rest pass over face {face_index}'s level at z = {:.2} mm was not offered on T{} ({}): {e}",
+                    -depth, tool.number, dia_text(tool.tool.diameter)
+                ));
+            }
         }
     }
     if dbg {
@@ -7407,6 +7455,9 @@ fn level_finish_row(
         );
     }
     let Some((tool, m, after_region)) = chosen else {
+        if nothing_left_in_stock {
+            return;
+        }
         let tail = match refused {
             Some((tool, _)) => format!(
                 "no narrower mill in the rack takes it down to its own corner allowance — T{} ({} mm) was planned over it and its own path left the material standing",
@@ -7422,7 +7473,7 @@ fn level_finish_row(
         // cannot enter the passage anywhere, and one narrower than it is what the operator is told to
         // buy.
         let width = passage_width(&remaining);
-        let rack = mills_widest_first(job);
+        let rack = flat_mills_widest_first(job);
         let narrowest = rack.last();
         let (narrow_number, narrow_dia) = narrowest.map_or((0, 0.0), |t| (t.number, t.tool.diameter));
         let narrow_name = narrowest.map_or_else(String::new, |t| t.name.clone());
@@ -7467,10 +7518,11 @@ fn level_finish_row(
         dia_text(tool.tool.diameter)
     );
     let spec = CamOperation {
-        id: format!("plan-{}-pocket", ops.len() + 1),
-        op: "pocket".to_string(),
+        id: format!("plan-{}-rest", ops.len() + 1),
+        op: "rest".to_string(),
         face: Some(face_index as u64),
         tool: Some(tool.number),
+        reference_tool: Some(last.number),
         depth: Some(depth),
         setup: site,
         ..CamOperation::default()
@@ -8058,7 +8110,7 @@ fn blank_levels(
             }
             got
         };
-        for tool in mills_widest_first(job) {
+        for tool in flat_mills_widest_first(job) {
             let radius = tool.tool.diameter / 2.0;
             let (inner, area_here) = if tool.tool.diameter > 2.0 * inner + 1e-9 {
                 match room_of(radius, &mut rooms) {
@@ -8106,15 +8158,11 @@ fn blank_levels(
             // measured path has always spoken in that ruler — `plan_operation` hands
             // `flute_depth_refusal` the row's depth below the blank's top — so a priced row must
             // use it too, or the panel offers a plan its own acceptance throws back.
-            let cut = depth.max(0.0);
+            let halo_pad = tool.shank.max(tool.tool.diameter) / 2.0 + cam_core::ops::SHANK_CLEARANCE_MM;
+            let halo = level_cleared.inflate(halo_pad);
+            let wall_top = if halo.is_empty() { 0.0 } else { stock.highest_surface_in(&halo) };
+            let cut = (depth + wall_top.min(0.0)).max(0.0);
             let flute = tool.tool.flute_length;
-            // **A priced row keeps the same flute rule the measured one does.** `cam.plan.accept`
-            // measures every row it takes, and a side cut whose floor is below the flutes is
-            // refused there (`flute_depth_refusal`) — so a row priced from geometry that reaches
-            // past them must be refused here, with the same arithmetic, or the panel offers a
-            // plan its own acceptance throws back. The E13g lid's −21.15 mm level on the Ø12.7
-            // (19.05 mm of flute) is exactly that: offered as `plan-28-pocket`, refused by
-            // `cam.plan.accept`.
             if flute.is_finite() && flute > 0.0 && cut > flute + 1e-9 {
                 refusals.push(format!(
                     "T{}: this level is {cut:.2} mm below the top of the blank, deeper than its {flute:.2} mm flute: give this level a cutter with at least {cut:.2} mm of flute, or take it in a second setup",
@@ -8753,6 +8801,14 @@ fn level_holes(
                 depth_mm: None,
                     feature: feature.clone(),
                     why: emptied_words(job, setup_body, ops, before, at_start, left, centre, &feature, ""), ..PlanSkip::plain() });
+                continue;
+            }
+        } else if !floor.through {
+            let hole_reg = Region::new(vec![points.to_vec()]);
+            let cleared_to = -stock.highest_surface_in(&hole_reg);
+            if cleared_to >= floor.depth - crate::cmd::cam_stock::GONE_MM {
+                // Earlier level pockets in this setup already cleared this blind opening down to
+                // its floor — boring it again would be 100% air cutting.
                 continue;
             }
         }
@@ -10309,6 +10365,22 @@ fn mills_widest_first(job: &CamJob) -> Vec<&JobTool> {
     out
 }
 
+/// Flat-bottomed milling cutters (Flat and Bull), widest first — used for flat 2.5D level pockets
+/// and through-holes so a ball-nose cutter is never chosen to pocket a flat floor when flat mills
+/// are mounted. Falls back to `mills_widest_first` only if the rack holds no flat or bull mill.
+fn flat_mills_widest_first(job: &CamJob) -> Vec<&JobTool> {
+    let mut out: Vec<&JobTool> = job
+        .tools
+        .iter()
+        .filter(|t| matches!(t.tool.kind, cam_core::ToolType::Flat | cam_core::ToolType::Bull))
+        .collect();
+    if out.is_empty() {
+        return mills_widest_first(job);
+    }
+    out.sort_by(|a, b| b.tool.diameter.total_cmp(&a.tool.diameter).then(a.number.cmp(&b.number)));
+    out
+}
+
 /// The narrowest cutter in the rack that **cuts sideways**, mm: mills with a waist, which is what a
 /// pocket, a bore or a facing pass runs. A drill only plunges and a cone narrows to its point, so
 /// neither can stand in a groove — this number is the one a groove's own half-width is compared
@@ -11433,6 +11505,39 @@ impl PartSurface {
         })
     }
 
+    /// Exact polygon version of [`stands_above`]: tests whether any up-facing part triangle above
+    /// `face_z` actually lies inside `mouth` (rather than merely inside its bounding circle, which
+    /// falsely catches surrounding walls around non-circular deeper pockets inside a shallower pocket).
+    pub(crate) fn stands_above_in(&self, face_z: f64, mouth: &Region, centre: P2, radius: f64) -> bool {
+        let above = face_z + 1e-3;
+        let flush = face_z - 1e-3;
+        let r2 = radius * radius;
+        let eroded_mouth = mouth.inflate(-0.05);
+        self.triangles.iter().any(|t| {
+            let nz = (t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[1][1] - t[0][1]) * (t[2][0] - t[0][0]);
+            if nz <= 0.0 {
+                return false;
+            }
+            let top = t.iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max);
+            if top > above {
+                let cx = (t[0][0] + t[1][0] + t[2][0]) / 3.0;
+                let cy = (t[0][1] + t[1][1] + t[2][1]) / 3.0;
+                if (cx - centre.x).powi(2) + (cy - centre.y).powi(2) > r2 {
+                    return false;
+                }
+                return if !eroded_mouth.is_empty() {
+                    eroded_mouth.contains(P2::new(cx, cy))
+                } else {
+                    mouth.contains(P2::new(cx, cy))
+                };
+            }
+            if top >= flush && !eroded_mouth.is_empty() {
+                return t.iter().all(|p| eroded_mouth.contains(P2::new(p[0], p[1])));
+            }
+            false
+        })
+    }
+
     /// The first material a downward ray meets below `above`, as `(top, bottom)` in the stock frame:
     /// the interval between the surface that enters it and the one that leaves it.
     ///
@@ -12155,10 +12260,12 @@ pub(crate) fn level_region(face: &FaceArea, surface: Option<&PartSurface>, nests
             if dbg {
                 eprintln!("  loop {} hole n={} centre=({:.2},{:.2}) r={:.3} stands_above={}", i + 1, ring.len(), centre.x, centre.y, radius, surface.stands_above(face.z, centre, radius));
             }
-            if !surface.stands_above(face.z, centre, radius) {
-                // A hole through this level: the pocket takes its mouth with the rest of the shelf.
+            let mouth = Region::new(vec![ring.clone()]);
+            if !surface.stands_above_in(face.z, &mouth, centre, radius) {
+                // A deeper pocket or through-hole inside this level: the pocket takes its mouth
+                // with the rest of the shelf (no raised island inside the polygon).
                 if dbg {
-                    eprintln!("    -> through-hole: mouth taken with the shelf");
+                    eprintln!("    -> deeper/through-hole: mouth taken with the shelf");
                 }
                 continue;
             }
@@ -12172,7 +12279,6 @@ pub(crate) fn level_region(face: &FaceArea, surface: Option<&PartSurface>, nests
             // with the rest of the level ([`VoidLoop`]).
             if let Some((body, job)) = nests {
                 let found = voids.get_or_insert_with(|| level_voids(body, job));
-                let mouth = Region::new(vec![ring.clone()]);
                 for void in found.iter() {
                     // Wholly inside, not merely centred there: the E13g lid also has a Ø66 loop on a
                     // face above this one, concentric with the spigot, and filling that would bore
@@ -12821,4 +12927,58 @@ mod cutter_disc_tests {
             fully_swept.area().abs()
         );
     }
+    #[test]
+    fn row_disc_cuts_part_walks_arcs_without_false_chord_hits() {
+        // Vertical circular boss of radius 4.5 mm centered at (0, 0), top at z = -4.7, floor at -7.9.
+        let r_boss = 4.5_f64;
+        let z_top = -4.7_f64;
+        let z_bot = -7.9_f64;
+        let segs = 64usize;
+        let mut tris: Vec<[[f64; 3]; 3]> = Vec::new();
+        for k in 0..segs {
+            let a0 = std::f64::consts::TAU * (k as f64) / (segs as f64);
+            let a1 = std::f64::consts::TAU * ((k + 1) as f64) / (segs as f64);
+            let p0 = [r_boss * a0.cos(), r_boss * a0.sin()];
+            let p1 = [r_boss * a1.cos(), r_boss * a1.sin()];
+            // Top and bottom cap triangles (closed solid for vertical ray solidity test)
+            tris.push([[0.0, 0.0, z_top], [p0[0], p0[1], z_top], [p1[0], p1[1], z_top]]);
+            tris.push([[0.0, 0.0, z_bot], [p1[0], p1[1], z_bot], [p0[0], p0[1], z_bot]]);
+            // Side wall quads
+            tris.push([[p0[0], p0[1], z_bot], [p1[0], p1[1], z_bot], [p1[0], p1[1], z_top]]);
+            tris.push([[p0[0], p0[1], z_bot], [p1[0], p1[1], z_top], [p0[0], p0[1], z_top]]);
+        }
+        let tool_r = 1.5875_f64;
+        // Clear 90-degree arc at exact tangency radius R = r_boss + tool_r = 6.0875 mm:
+        // A straight chord between 0° and 90° dips to 6.0875 / sqrt(2) = 4.30 mm (inside the boss!),
+        // whereas walking the true circular arc never touches the boss.
+        let r_clear = r_boss + tool_r + 0.01;
+        let clear_motion = vec![
+            cam_core::model::Segment::Feed { to: [r_clear, 0.0, -6.0], feed: 800.0, air_reentry: false },
+            cam_core::model::Segment::Arc {
+                to: [0.0, r_clear, -6.0],
+                arc: cam_core::model::ArcSpec::new([0.0, 0.0], false),
+                feed: None,
+            },
+        ];
+        assert!(
+            row_disc_cuts_part(&tris, &clear_motion, tool_r).is_none(),
+            "a circular arc clearing a cylindrical boss must not falsely hit via straight-chord sagitta"
+        );
+
+        // An arc that genuinely overlaps the boss by 0.5 mm must still be caught.
+        let r_hit = r_boss + tool_r - 0.5;
+        let hit_motion = vec![
+            cam_core::model::Segment::Feed { to: [r_hit, 0.0, -6.0], feed: 800.0, air_reentry: false },
+            cam_core::model::Segment::Arc {
+                to: [0.0, r_hit, -6.0],
+                arc: cam_core::model::ArcSpec::new([0.0, 0.0], false),
+                feed: None,
+            },
+        ];
+        assert!(
+            row_disc_cuts_part(&tris, &hit_motion, tool_r).is_some(),
+            "an arc genuinely cutting into the boss must still be refused"
+        );
+    }
+
 }

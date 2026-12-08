@@ -82,6 +82,12 @@ pub struct PocketRequest<'a> {
     /// perimeter). The planner extends clearing strictly outward across these edges so no thin
     /// corner ears remain, and descends in open air outside the open edge before feeding in.
     pub open_edges: Vec<(P2, P2)>,
+    /// Optional per-Z-level restricted clearing regions (pairs of `(z_mm, work_region)` where
+    /// `work_region ⊆ region`). When a shallower earlier operation has already removed a large
+    /// fraction of the stock at `z_mm`, passing the uncut sub-region grown by `2 * tool_r + cell`
+    /// and intersected with `region` avoids cutting air over already-cleared shelves while keeping
+    /// the exact same safety boundary and stepdown invariant. An empty `Region` skips the Z level.
+    pub level_regions: Vec<(f64, Region)>,
 }
 
 impl<'a> PocketRequest<'a> {
@@ -108,6 +114,7 @@ impl<'a> PocketRequest<'a> {
             reach: Reach::default(),
             entry_at: None,
             open_edges: Vec::new(),
+            level_regions: Vec::new(),
         }
     }
 }
@@ -495,7 +502,97 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
         order.reverse();
     }
 
+    let allow_plunge = matches!(req.entry, EntryMode::Plunge) || allows_plunge(&req.material);
+    let feed_slot = super::engagement_feed_for(&settings, 1.0, &req.material);
+    let feed_step = super::engagement_feed_for(
+        &settings,
+        (stepover / tool.diameter.max(1e-6)).clamp(0.05, 1.0),
+        &req.material,
+    );
+
     for z in &levels {
+        // Optional per-Z-level stock-aware region override: skip completely cleared Z levels or
+        // clear only the remaining uncut sub-region so deeper pockets do not cut air over
+        // already-cleared shallower shelves.
+        if let Some((_, lreg)) = req.level_regions.iter().find(|(lz, _)| (*lz - *z).abs() < 1e-4) {
+            if lreg.is_empty() {
+                cut_to = *z;
+                continue;
+            }
+            let l_allowed = lreg.inflate(-(tool_r + req.radial_stock));
+            if !l_allowed.is_empty() {
+                let l_offsets = ring_offsets(lreg, tool_r, req.radial_stock, stepover);
+                let mut l_rings = inflate_offsets(lreg, &l_offsets);
+                let l_first = swept_bands(&l_rings, tool_r);
+                let l_leftover = l_first
+                    .as_ref()
+                    .and_then(|swept| lreg.difference(swept).ok())
+                    .unwrap_or_else(Region::empty);
+                l_rings.extend(cleanup_rings(&l_leftover, &l_allowed, tool_r, req.radial_stock, stepover));
+                if !l_rings.is_empty() {
+                    let mut l_order: Vec<usize> = (0..l_rings.len()).collect();
+                    if req.order == RingOrder::InsideOut {
+                        l_order.reverse();
+                    }
+                    let l_first_start = l_order
+                        .first()
+                        .and_then(|i| l_rings.get(*i))
+                        .and_then(|ring| ring.loops().first())
+                        .and_then(|l| l.first().copied());
+                    if let Ok(ep) = entry::plan(&EntryRequest {
+                        region: lreg,
+                        allowed: &l_allowed,
+                        tool_radius: tool_r,
+                        stepdown: settings.stepdown.min((cut_to - *z).max(1e-3)),
+                        ramp_angle_deg: req.ramp_angle_deg,
+                        mode: req.entry,
+                        allow_plunge,
+                        towards: l_first_start,
+                    }) {
+                        let links_first = l_order.first().and_then(|i| l_rings.get(*i)).is_some_and(|ring| {
+                            ring.loops()
+                                .iter()
+                                .any(|lp| lp.iter().any(|&v| link_inside(&l_allowed, ep.point, v)))
+                        });
+                        if links_first || !matches!(ep.mode, EntryMode::Plunge | EntryMode::Auto) {
+                            b.reenter(ep.arrival(), cut_to)?;
+                            match ep.mode {
+                                EntryMode::Helix => entry::helix(&mut b, &ep, cut_to, *z)?,
+                                EntryMode::Ramp => entry::ramp(&mut b, &ep, cut_to, *z)?,
+                                EntryMode::Plunge | EntryMode::Auto => {
+                                    b.feed_to(P3::at(ep.point, *z), settings.plunge)?;
+                                }
+                            }
+                        }
+                    }
+                    for (pos, &ri) in l_order.iter().enumerate() {
+                        if let Some(ring) = l_rings.get(ri) {
+                            let ring_is_opening = pos == 0;
+                            cut_loops(
+                                &mut b,
+                                &l_allowed,
+                                ring,
+                                cut_to,
+                                *z,
+                                allow_plunge,
+                                req.ramp_angle_deg,
+                                &req.policy,
+                                &mut report,
+                                lreg,
+                                tool_r,
+                                ring_is_opening,
+                                feed_slot,
+                                feed_step,
+                            )?;
+                        }
+                    }
+                    b.set_feed(None);
+                    cut_to = *z;
+                    continue;
+                }
+            }
+        }
+
         if let Some((air_pt, lead_in)) = open_air_entry {
             b.reenter(air_pt, cut_to)?;
             b.feed_to(P3::at(air_pt, *z), settings.plunge)?;
@@ -531,25 +628,31 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
                 }
             }
             if let Some(entry_plan) = plan {
-                // Return to the column the previous level cleared, then enter.
-                b.reenter(entry_plan.arrival(), cut_to)?;
-                match entry_plan.mode {
-                    EntryMode::Helix => entry::helix(&mut b, &entry_plan, cut_to, *z)?,
-                    EntryMode::Ramp => entry::ramp(&mut b, &entry_plan, cut_to, *z)?,
-                    EntryMode::Plunge | EntryMode::Auto => {
-                        b.feed_to(P3::at(entry_plan.point, *z), settings.plunge)?;
+                // On multi-lobe rest pockets where `entry_at` sits over open floor that cannot
+                // link directly inside `allowed` to any loop of the first ring, plunging there
+                // only stabs empty air before `cut_loop` retracts and hops away — skip that
+                // wasted dummy plunge and let `cut_loop` reenter directly over each lobe.
+                let skip_dummy_entry = req.entry_at.is_some()
+                    && matches!(entry_plan.mode, EntryMode::Plunge | EntryMode::Auto)
+                    && !order.first().and_then(|i| rings.get(*i)).is_some_and(|ring| {
+                        ring.loops()
+                            .iter()
+                            .any(|lp| lp.iter().any(|&v| link_inside(&allowed, entry_plan.point, v)))
+                    });
+                if !skip_dummy_entry {
+                    // Return to the column the previous level cleared, then enter.
+                    b.reenter(entry_plan.arrival(), cut_to)?;
+                    match entry_plan.mode {
+                        EntryMode::Helix => entry::helix(&mut b, &entry_plan, cut_to, *z)?,
+                        EntryMode::Ramp => entry::ramp(&mut b, &entry_plan, cut_to, *z)?,
+                        EntryMode::Plunge | EntryMode::Auto => {
+                            b.feed_to(P3::at(entry_plan.point, *z), settings.plunge)?;
+                        }
                     }
                 }
             }
         }
 
-        let allow_plunge = matches!(req.entry, EntryMode::Plunge) || allows_plunge(&req.material);
-        let feed_slot = super::engagement_feed_for(&settings, 1.0, &req.material);
-        let feed_step = super::engagement_feed_for(
-            &settings,
-            (stepover / tool.diameter.max(1e-6)).clamp(0.05, 1.0),
-            &req.material,
-        );
         for (pos, &ri) in order.iter().enumerate() {
             if let Some(ring) = rings.get(ri) {
                 // First ring entering uncut stock (without an open-air edge) or single-ring narrow
@@ -819,7 +922,7 @@ fn cut_loop(
             b.reenter(start, cut_to)?;
             return ramp_into_closed_loop(b, &closed, cut_to, z, ramp_angle_deg);
         }
-        b.hop_to(start)?;
+        b.reenter(start, cut_to)?;
         b.plunge_to(z)?;
     }
     b.feed_polyline(&closed, z)?;
@@ -1270,4 +1373,91 @@ mod tests {
             "single-level annular moat should lift only once (final retract), not {lifts} times"
         );
     }
+    #[test]
+    fn level_regions_skips_already_cleared_upper_z_levels() {
+        let reg = square(40.0);
+        let tool = six_mm_flat();
+        let mut settings = Settings::default();
+        settings.stepdown = 1.0;
+        let full_req = PocketRequest::new("full", &tool, settings.clone(), &reg, -4.0);
+        let full_op = plan(&full_req).expect("full pocket plans");
+
+        let mut clipped_req = PocketRequest::new("clipped", &tool, settings, &reg, -4.0);
+        // z = -1.0 is completely cleared (empty region -> skipped); z = -2.0 only has a 14x14 corner left.
+        clipped_req.level_regions.push((-1.0, Region::empty()));
+        clipped_req.level_regions.push((
+            -2.0,
+            Region::rect(Bounds::new(P2::new(-20.0, -20.0), P2::new(-6.0, -6.0))),
+        ));
+        let clipped_op = plan(&clipped_req).expect("clipped pocket plans");
+
+        assert!(
+            clipped_op.feed_length() < full_op.feed_length() * 0.72,
+            "per-Z level clipping eliminates upper-level air cutting: clipped {:.1} vs full {:.1}",
+            clipped_op.feed_length(),
+            full_op.feed_length()
+        );
+        // Bottom Z level still reaches -4.0 cleanly.
+        assert!(
+            (clipped_op.min_z() - (-4.0)).abs() < 1e-6,
+            "reaches pocket floor -4.0: {}",
+            clipped_op.min_z()
+        );
+    }
+
+    #[test]
+    fn hopped_plunge_reenters_cleared_column_before_plunging() {
+        // Two disconnected 10x10 pockets in CPVC (plunge allowed) stepped across 3 Z levels.
+        let lobe_a = vec![
+            P2::new(-20.0, -5.0),
+            P2::new(-10.0, -5.0),
+            P2::new(-10.0, 5.0),
+            P2::new(-20.0, 5.0),
+        ];
+        let lobe_b = vec![
+            P2::new(10.0, -5.0),
+            P2::new(20.0, -5.0),
+            P2::new(20.0, 5.0),
+            P2::new(10.0, 5.0),
+        ];
+        let reg = Region::new(vec![lobe_a, lobe_b]);
+        let tool = Tool::new("T2", ToolType::Flat, 2.0);
+        let mut settings = Settings::default();
+        settings.stepdown = 1.0;
+        settings.safe_z = 10.0;
+        settings.feed = 600.0;
+        settings.plunge = 200.0;
+        let mut req = PocketRequest::new("two-lobes", &tool, settings, &reg, -3.0);
+        req.material = "cpvc".to_string();
+        req.entry = EntryMode::Plunge;
+        let op = plan(&req).expect("two-lobe pocket plans");
+
+        // Every slow plunge at plunge rate (air_reentry == false) must plunge at most stepdown (1.0 mm),
+        // never 11-13 mm from safe_z = +10.0.
+        let mut prev = [0.0_f64; 3];
+        let mut has_prev = false;
+        let mut air_reentries = 0usize;
+        for seg in &op.segments {
+            let to = seg.to();
+            if has_prev {
+                if let Segment::Feed { feed, air_reentry, .. } = *seg {
+                    if air_reentry {
+                        air_reentries += 1;
+                    } else if (to[0] - prev[0]).hypot(to[1] - prev[1]) < 1e-6 && to[2] < prev[2] - 1e-6 {
+                        let drop = prev[2] - to[2];
+                        assert!(
+                            drop <= 1.05,
+                            "slow plunge drop {drop:.2} mm (from {:.2} to {:.2}) exceeded stepdown at feed {feed}",
+                            prev[2],
+                            to[2]
+                        );
+                    }
+                }
+            }
+            prev = to;
+            has_prev = true;
+        }
+        assert!(air_reentries >= 3, "expected air_reentry descents down to cut_to, saw {air_reentries}");
+    }
+
 }
