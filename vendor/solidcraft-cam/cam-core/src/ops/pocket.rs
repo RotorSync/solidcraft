@@ -435,7 +435,7 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
         )));
     }
 
-    let mut rings = inflate_offsets(work_region, &offsets);
+    let main_rings = inflate_offsets(work_region, &offsets);
     // **What the rings themselves miss, cut by a second pass inside it.**
     //
     // A run of concentric offsets covers a region only while the offsets keep the same shape. Where
@@ -456,19 +456,24 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
     // then planning the same ring set again over the same ground posts the whole pocket twice, for
     // 400 - 397.9 = 2.2 mm² of actual leftover on a plain 20 x 20 square mouth (measured), which is
     // the squared-off corner a flat cutter cannot reach anyway.
-    let first = swept_bands(&rings, tool_r);
+    //
+    // Keep `cleanup` separate from `main_rings` so `RingOrder::InsideOut` only reverses the main
+    // concentric rings and NEVER runs residual cusp dots ahead of the main rings into solid stock.
+    let first = swept_bands(&main_rings, tool_r);
     let leftover = first.as_ref().and_then(|swept| work_region.difference(swept).ok()).unwrap_or_else(Region::empty);
-    rings.extend(cleanup_rings(&leftover, &allowed, tool_r, req.radial_stock, stepover));
-    if rings.is_empty() {
+    let cleanup = cleanup_rings(&leftover, &allowed, tool_r, req.radial_stock, stepover);
+    if main_rings.is_empty() && cleanup.is_empty() {
         return Err(Error::geometry(format!(
             "{}: every cutting ring turned out empty",
             req.id
         )));
     }
 
-    let mut order: Vec<usize> = (0..rings.len()).collect();
-    if req.order == RingOrder::InsideOut {
-        order.reverse();
+    // For open-sided pockets, cutting outside-in after descending in open air lets the cutter
+    // walk directly in from the open stock edge without plunging or helically entering solid metal.
+    let mut main_order: Vec<usize> = (0..main_rings.len()).collect();
+    if req.order == RingOrder::InsideOut && open_air_entry.is_none() {
+        main_order.reverse();
     }
 
     // **The point the caller asked to enter at**, as a region one cutter wide: `entry::plan` reads
@@ -496,11 +501,6 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
     let mut loop_ramp_entry = false;
     let mut cut_to = start_z;
     let mut report = DirectionReport::new(&req.policy);
-    // For open-sided pockets, cutting outside-in after descending in open air lets the cutter
-    // walk directly in from the open stock edge without plunging or helically entering solid metal.
-    if open_air_entry.is_some() && req.order == RingOrder::InsideOut {
-        order.reverse();
-    }
 
     let allow_plunge = matches!(req.entry, EntryMode::Plunge) || allows_plunge(&req.material);
     let feed_slot = super::engagement_feed_for(&settings, 1.0, &req.material);
@@ -509,6 +509,10 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
         (stepover / tool.diameter.max(1e-6)).clamp(0.05, 1.0),
         &req.material,
     );
+    // Cap stay-down link distance between post-ring cleanup passes so adjacent cusp strokes along
+    // a narrow strip stay smooth at depth, while long jumps across a cleared bowl retract instead
+    // of dragging the cutter across the floor.
+    let max_cleanup_stay_down = (3.0 * tool.diameter).max(3.0 * stepover);
 
     for z in &levels {
         // Optional per-Z-level stock-aware region override: skip completely cleared Z levels or
@@ -522,21 +526,23 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
             let l_allowed = lreg.inflate(-(tool_r + req.radial_stock));
             if !l_allowed.is_empty() {
                 let l_offsets = ring_offsets(lreg, tool_r, req.radial_stock, stepover);
-                let mut l_rings = inflate_offsets(lreg, &l_offsets);
-                let l_first = swept_bands(&l_rings, tool_r);
+                let l_main_rings = inflate_offsets(lreg, &l_offsets);
+                let l_first = swept_bands(&l_main_rings, tool_r);
                 let l_leftover = l_first
                     .as_ref()
                     .and_then(|swept| lreg.difference(swept).ok())
                     .unwrap_or_else(Region::empty);
-                l_rings.extend(cleanup_rings(&l_leftover, &l_allowed, tool_r, req.radial_stock, stepover));
-                if !l_rings.is_empty() {
-                    let mut l_order: Vec<usize> = (0..l_rings.len()).collect();
+                let l_cleanup = cleanup_rings(&l_leftover, &l_allowed, tool_r, req.radial_stock, stepover);
+                if !l_main_rings.is_empty() || !l_cleanup.is_empty() {
+                    let mut l_main_order: Vec<usize> = (0..l_main_rings.len()).collect();
                     if req.order == RingOrder::InsideOut {
-                        l_order.reverse();
+                        l_main_order.reverse();
                     }
-                    let l_first_start = l_order
+                    let l_first_ring = l_main_order
                         .first()
-                        .and_then(|i| l_rings.get(*i))
+                        .and_then(|i| l_main_rings.get(*i))
+                        .or_else(|| l_cleanup.first());
+                    let l_first_start = l_first_ring
                         .and_then(|ring| ring.loops().first())
                         .and_then(|l| l.first().copied());
                     if let Ok(ep) = entry::plan(&EntryRequest {
@@ -549,10 +555,12 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
                         allow_plunge,
                         towards: l_first_start,
                     }) {
-                        let links_first = l_order.first().and_then(|i| l_rings.get(*i)).is_some_and(|ring| {
-                            ring.loops()
-                                .iter()
-                                .any(|lp| lp.iter().any(|&v| link_inside(&l_allowed, ep.point, v)))
+                        let links_first = l_first_ring.is_some_and(|ring| {
+                            ring.loops().iter().any(|lp| {
+                                lp.iter().any(|&v| {
+                                    link_inside(&l_allowed, ep.point, v)
+                                })
+                            })
                         });
                         if links_first || !matches!(ep.mode, EntryMode::Plunge | EntryMode::Auto) {
                             b.reenter(ep.arrival(), cut_to)?;
@@ -565,8 +573,8 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
                             }
                         }
                     }
-                    for (pos, &ri) in l_order.iter().enumerate() {
-                        if let Some(ring) = l_rings.get(ri) {
+                    for (pos, &ri) in l_main_order.iter().enumerate() {
+                        if let Some(ring) = l_main_rings.get(ri) {
                             let ring_is_opening = pos == 0;
                             cut_loops(
                                 &mut b,
@@ -583,15 +591,38 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
                                 ring_is_opening,
                                 feed_slot,
                                 feed_step,
+                                f64::INFINITY,
                             )?;
                         }
                     }
+                    cut_cleanup_rings(
+                        &mut b,
+                        &l_allowed,
+                        &l_cleanup,
+                        cut_to,
+                        *z,
+                        allow_plunge,
+                        req.ramp_angle_deg,
+                        &req.policy,
+                        &mut report,
+                        lreg,
+                        tool_r,
+                        l_main_rings.is_empty(),
+                        feed_slot,
+                        feed_step,
+                        max_cleanup_stay_down,
+                    )?;
                     b.set_feed(None);
                     cut_to = *z;
                     continue;
                 }
             }
         }
+
+        let first_ring = main_order
+            .first()
+            .and_then(|i| main_rings.get(*i))
+            .or_else(|| cleanup.first());
 
         if let Some((air_pt, lead_in)) = open_air_entry {
             b.reenter(air_pt, cut_to)?;
@@ -602,9 +633,7 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
         } else if !loop_ramp_entry {
             if plan.is_none() {
                 // Aim a ramp at the first ring that will actually be cut.
-                let first_ring_start = order
-                    .first()
-                    .and_then(|i| rings.get(*i))
+                let first_ring_start = first_ring
                     .and_then(|ring| ring.loops().first())
                     .and_then(|l| l.first().copied());
                 match entry::plan(&EntryRequest {
@@ -621,7 +650,7 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
                     // Narrow/crescent regions (e.g. rest-machining corner remnants) may be too tight
                     // for a helix or straight ramp even though valid clearing loops exist: fall back
                     // to ramping directly along each closed ring loop instead of refusing entry.
-                    Err(_) if matches!(req.entry, EntryMode::Auto | EntryMode::Ramp) && !rings.is_empty() => {
+                    Err(_) if matches!(req.entry, EntryMode::Auto | EntryMode::Ramp) && first_ring.is_some() => {
                         loop_ramp_entry = true;
                     }
                     Err(e) => return Err(e),
@@ -634,10 +663,12 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
                 // wasted dummy plunge and let `cut_loop` reenter directly over each lobe.
                 let skip_dummy_entry = req.entry_at.is_some()
                     && matches!(entry_plan.mode, EntryMode::Plunge | EntryMode::Auto)
-                    && !order.first().and_then(|i| rings.get(*i)).is_some_and(|ring| {
-                        ring.loops()
-                            .iter()
-                            .any(|lp| lp.iter().any(|&v| link_inside(&allowed, entry_plan.point, v)))
+                    && !first_ring.is_some_and(|ring| {
+                        ring.loops().iter().any(|lp| {
+                            lp.iter().any(|&v| {
+                                link_inside(&allowed, entry_plan.point, v)
+                            })
+                        })
                     });
                 if !skip_dummy_entry {
                     // Return to the column the previous level cleared, then enter.
@@ -653,8 +684,8 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
             }
         }
 
-        for (pos, &ri) in order.iter().enumerate() {
-            if let Some(ring) = rings.get(ri) {
+        for (pos, &ri) in main_order.iter().enumerate() {
+            if let Some(ring) = main_rings.get(ri) {
                 // First ring entering uncut stock (without an open-air edge) or single-ring narrow
                 // pocket slots full-width (`ae / D = 1.0`); subsequent offset rings cut at `stepover`.
                 let ring_is_opening = pos == 0 && open_air_entry.is_none();
@@ -673,9 +704,27 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
                     ring_is_opening,
                     feed_slot,
                     feed_step,
+                    f64::INFINITY,
                 )?;
             }
         }
+        cut_cleanup_rings(
+            &mut b,
+            &allowed,
+            &cleanup,
+            cut_to,
+            *z,
+            allow_plunge,
+            req.ramp_angle_deg,
+            &req.policy,
+            &mut report,
+            work_region,
+            tool_r,
+            main_rings.is_empty() && open_air_entry.is_none(),
+            feed_slot,
+            feed_step,
+            max_cleanup_stay_down,
+        )?;
         b.set_feed(None);
         cut_to = *z;
     }
@@ -697,6 +746,77 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
 /// Each loop is walked the way the policy wants it — the material of a pocket lies outside its
 /// rings, and of an island inside one, so the two kinds of loop are walked the opposite way round
 /// and both come out climb.
+/// Cut post-ring cleanup passes (narrow-lobe sub-rings and cusp centre dots) in nearest-neighbour
+/// order from the cutter's current position, always after the main concentric rings have cleared
+/// the pocket at this Z level.
+#[allow(clippy::too_many_arguments)]
+fn cut_cleanup_rings(
+    b: &mut PathBuilder,
+    allowed: &Region,
+    cleanup: &[Region],
+    cut_to: f64,
+    z: f64,
+    allow_plunge: bool,
+    ramp_angle_deg: f64,
+    policy: &DirectionPolicy,
+    report: &mut DirectionReport,
+    region: &Region,
+    tool_r: f64,
+    first_is_opening: bool,
+    feed_slot: f64,
+    feed_step: f64,
+    max_stay_down: f64,
+) -> Result<()> {
+    let mut used = vec![false; cleanup.len()];
+    for step in 0..cleanup.len() {
+        let next_idx = if let Some(at) = b.xy() {
+            let mut best: Option<(usize, f64)> = None;
+            for (i, ring) in cleanup.iter().enumerate() {
+                if used[i] {
+                    continue;
+                }
+                let d = ring
+                    .loops()
+                    .iter()
+                    .flat_map(|lp| lp.iter())
+                    .map(|&v| at.dist(v))
+                    .fold(f64::INFINITY, f64::min);
+                if best.is_none_or(|(_, bd)| d < bd) {
+                    best = Some((i, d));
+                }
+            }
+            best.map(|(i, _)| i)
+        } else {
+            used.iter().position(|&u| !u)
+        };
+        let Some(idx) = next_idx else {
+            break;
+        };
+        used[idx] = true;
+        let Some(ring) = cleanup.get(idx) else {
+            continue;
+        };
+        cut_loops(
+            b,
+            allowed,
+            ring,
+            cut_to,
+            z,
+            allow_plunge,
+            ramp_angle_deg,
+            policy,
+            report,
+            region,
+            tool_r,
+            first_is_opening && step == 0,
+            feed_slot,
+            feed_step,
+            max_stay_down,
+        )?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cut_loops(
     b: &mut PathBuilder,
@@ -713,6 +833,7 @@ fn cut_loops(
     ring_is_opening: bool,
     feed_slot: f64,
     feed_step: f64,
+    max_stay_down: f64,
 ) -> Result<()> {
     let loops = ring.loops();
     let starts: Vec<P2> = loops
@@ -749,7 +870,7 @@ fn cut_loops(
             ring_is_opening
         };
         b.set_feed(Some(if slotting { feed_slot } else { feed_step }));
-        cut_loop(b, allowed, &loop_pts, cut_to, z, allow_plunge, ramp_angle_deg)?;
+        cut_loop(b, allowed, &loop_pts, cut_to, z, allow_plunge, ramp_angle_deg, max_stay_down)?;
         b.set_feed(None);
     }
     Ok(())
@@ -865,6 +986,7 @@ pub(crate) fn ramp_into_closed_loop(
 /// current position inside `allowed`, avoiding unnecessary retracts across islands when stepping
 /// between concentric rings. A link move that stays inside `allowed` is fed at depth (it is
 /// already-cleared material); anything else lifts to `safe_z`. Never a rapid at depth.
+#[allow(clippy::too_many_arguments)]
 fn cut_loop(
     b: &mut PathBuilder,
     allowed: &Region,
@@ -873,6 +995,7 @@ fn cut_loop(
     z: f64,
     allow_plunge: bool,
     ramp_angle_deg: f64,
+    max_stay_down: f64,
 ) -> Result<()> {
     if pts.len() < 3 {
         return Ok(());
@@ -885,7 +1008,10 @@ fn cut_loop(
             if d < best_any.1 {
                 best_any = (i, d);
             }
-            if best_direct.is_none_or(|(_, bd)| d < bd) && link_inside(allowed, at, v) {
+            if best_direct.is_none_or(|(_, bd)| d < bd)
+                && d <= max_stay_down
+                && link_inside(allowed, at, v)
+            {
                 best_direct = Some((i, d));
             }
         }
@@ -909,7 +1035,7 @@ fn cut_loop(
     match b.xy() {
         Some(at) if at.dist(start) <= 1e-6 => {}
         Some(at) => {
-            if link_inside(allowed, at, start) {
+            if at.dist(start) <= max_stay_down && link_inside(allowed, at, start) {
                 b.feed(P3::at(start, z))?;
             } else {
                 hopped = true;
@@ -1460,4 +1586,125 @@ mod tests {
         assert!(air_reentries >= 3, "expected air_reentry descents down to cut_to, saw {air_reentries}");
     }
 
+
+    #[test]
+    fn inside_out_runs_main_rings_before_cleanup_and_caps_stay_down() {
+        // Large circular pocket with an off-center island at 80% stepover (like Cover Lid main
+        // cavity): `cleanup_rings` emits 0.10 mm cusp-cleanup dots around the pinched crescent tips.
+        // Previously `order.reverse()` flipped those dots AHEAD of the main rings, forcing a retract
+        // out of the helix and 30-50 mm full-slot G1 slashes straight across uncut stock.
+        let circle = |cx: f64, cy: f64, r: f64| -> Vec<P2> {
+            (0..96)
+                .map(|i| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let a = std::f64::consts::TAU * (i as f64) / 96.0;
+                    P2::new(cx + r * a.cos(), cy + r * a.sin())
+                })
+                .collect()
+        };
+        // Circular outer wall + circular off-center island so every legitimate ring chord is short
+        // (< 3.5 mm) and any long horizontal G1 move is guaranteed to be a stay-down link.
+        let outer = Region::new(vec![circle(0.0, 0.0, 48.0)]);
+        let island = Region::new(vec![circle(-4.0, -20.0, 15.0)]);
+        let region = outer.difference(&island).expect("pocket with off-center island");
+
+        let tool = Tool::new("T1", ToolType::Flat, 3.175);
+        let mut settings = Settings::default();
+        settings.stepover = 2.54; // 80% of Ø3.175 -> guarantees corner cusps & cleanup dots
+        settings.stepdown = 1.0;
+        let mut req = PocketRequest::new("cavity", &tool, settings.clone(), &region, -1.0);
+        req.order = RingOrder::InsideOut;
+        req.entry = EntryMode::Helix;
+        req.material = "cpvc".to_string();
+
+        // Confirm this geometry actually triggers cleanup dots so the test is non-vacuous.
+        let r = tool.radius();
+        let allowed = region.inflate(-r);
+        let main_rings = inflate_offsets(&region, &ring_offsets(&region, r, 0.0, settings.stepover));
+        let swept = swept_bands(&main_rings, r).expect("swept bands");
+        let leftover = region.difference(&swept).expect("leftover");
+        let cleanup = cleanup_rings(&leftover, &allowed, r, 0.0, settings.stepover);
+        assert!(
+            !cleanup.is_empty(),
+            "expected coarse 80% stepover on island pocket to produce cleanup passes"
+        );
+
+        let op = plan(&req).expect("plan cavity");
+        let max_stay_down = (3.0 * tool.diameter).max(3.0 * settings.stepover);
+
+        // 1. After the helix reaches z = -1.0, the cutter must NOT retract before cutting the main
+        //    rings, and the first flat cut must not be a 0.10 mm cleanup dot.
+        let mut reached_floor = false;
+        let mut flat_cuts_before_first_retract = 0usize;
+        let mut first_flat_cut_len = 0.0_f64;
+        let mut seen_retract_after_floor = false;
+        let mut prev = [0.0_f64; 3];
+        let mut has_prev = false;
+        let mut max_cleanup_link = 0.0_f64;
+        let mut first_dot_idx: Option<usize> = None;
+        let mut total_flat_segs = 0usize;
+        let mut consec_dot_sides = 0usize;
+
+        for seg in &op.segments {
+            let to = seg.to();
+            if has_prev {
+                if !reached_floor && seg.is_cut() && (to[2] - (-1.0)).abs() < 1e-4 {
+                    reached_floor = true;
+                } else if reached_floor {
+                    if matches!(seg, Segment::Rapid { .. }) && to[2] > 0.0 {
+                        seen_retract_after_floor = true;
+                        consec_dot_sides = 0;
+                    } else if matches!(seg, Segment::Feed { .. })
+                        && (to[2] - (-1.0)).abs() < 1e-4
+                        && (prev[2] - (-1.0)).abs() < 1e-4
+                    {
+                        let d = (to[0] - prev[0]).hypot(to[1] - prev[1]);
+                        if !seen_retract_after_floor {
+                            flat_cuts_before_first_retract += 1;
+                            if flat_cuts_before_first_retract == 1 {
+                                first_flat_cut_len = d;
+                            }
+                        }
+                        let dx = (to[0] - prev[0]).abs();
+                        let dy = (to[1] - prev[1]).abs();
+                        let is_dot_side = ((dx - 2.0 * CENTRE_LOOP_MM).abs() < 1e-3 && dy < 1e-3)
+                            || ((dy - 2.0 * CENTRE_LOOP_MM).abs() < 1e-3 && dx < 1e-3);
+                        if is_dot_side {
+                            consec_dot_sides += 1;
+                            if consec_dot_sides == 4 && first_dot_idx.is_none() {
+                                first_dot_idx = Some(total_flat_segs);
+                            }
+                        } else {
+                            consec_dot_sides = 0;
+                            if first_dot_idx.is_some() {
+                                max_cleanup_link = max_cleanup_link.max(d);
+                            }
+                        }
+                        total_flat_segs += 1;
+                    } else {
+                        consec_dot_sides = 0;
+                    }
+                }
+            }
+            prev = to;
+            has_prev = true;
+        }
+
+        assert!(
+            first_dot_idx.is_some_and(|idx| idx > (total_flat_segs * 4) / 5),
+            "cleanup dots must run AFTER main rings, not ahead of them (first_dot_idx={first_dot_idx:?} of {total_flat_segs})"
+        );
+        assert!(
+            flat_cuts_before_first_retract > 100,
+            "helix must connect directly into the main concentric rings without retracting (only {flat_cuts_before_first_retract} moves before retract)"
+        );
+        assert!(
+            first_flat_cut_len <= max_stay_down + 1e-3,
+            "helix-to-first-ring link was {first_flat_cut_len:.2} mm > {max_stay_down:.2} mm"
+        );
+        assert!(
+            max_cleanup_link <= max_stay_down + 1e-3,
+            "unexpected long stay-down link during cleanup of {max_cleanup_link:.2} mm (cap {max_stay_down:.2} mm)"
+        );
+    }
 }
