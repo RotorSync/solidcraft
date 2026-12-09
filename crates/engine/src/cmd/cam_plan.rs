@@ -5023,6 +5023,46 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
         // meet in a clean step instead of leaving a feather where one floor stops and the other
         // starts. The row states the material, the overlap, and how much of the region was
         // already open — all three numbers the operator can check.
+        // **A loop whose floor is already open removes nothing.** Earlier rows in this setup (such
+        // as the facing pass reaching `floor.depth`, or a level pocket clearing the seat inside a
+        // stepped bore) may already have cleared all cutter-reachable stock down to `floor.depth`.
+        // Re-running a rough + finish pocket over that loop cuts 100% pure air (e.g. cover lid's
+        // `b-plan-13-pocket-finish` at z = -1.95 after `b-plan-1-face` at -1.95, or main lid's
+        // `b-plan-49-pocket` after `b-plan-48-pocket` + setup A's through-bore).
+        if floor.depth > 1e-6
+            && let Some(region) = region_of_loops(&job.loops, &[ordinal])
+            && let Some(open) = stock_open_below(job.stock.size, &region, &stock, floor.depth)
+        {
+            let probe_check = CamOperation {
+                id: format!("plan-{}-pocket", ops.len() + 1),
+                op: "pocket".to_string(),
+                region: Some(CamRegion { loops: vec![ordinal], polygon: Vec::new(), sketch: None, column, silhouette: false }),
+                depth: Some(floor.depth),
+                ..CamOperation::default()
+            };
+            let already_here = state_of(job, &probe_check) == "present";
+            let rem = region.difference(&open).unwrap_or_else(|_| region.clone());
+            let narrowest_r = narrowest_mill(job) / 2.0;
+            let reachable_rem = if narrowest_r.is_finite() && narrowest_r > 0.0 {
+                rem.inflate(-narrowest_r).inflate(narrowest_r).area().abs()
+            } else {
+                rem.area().abs()
+            };
+            if !already_here && reachable_rem < 1.0 && area >= 1.0 {
+                let stood = stock.depth_at(centre.x, centre.y);
+                let feature = format!("loop {ordinal} ({area:.0} mm²)");
+                skipped.push(PlanSkip {
+                    depth_mm: Some(floor.depth),
+                    feature,
+                    why: format!(
+                        "the rows ahead of this one already clear loop {ordinal} down to {depth:.2} mm (the stock stands at {stood:.2} mm below the top of the blank here), so cutting it again would remove nothing",
+                        depth = floor.depth
+                    ),
+                    ..PlanSkip::plain()
+                });
+                continue;
+            }
+        }
         let mut carried_note: Option<String> = None;
         if carried && let Some(region) = region_of_loops(&job.loops, &[ordinal]) {
             let left = stock.most_material_in(&region);
@@ -5471,10 +5511,38 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
         // frame (it mirrors the offset for a turned block), so the number is the underside the
         // checker judges the program against, not a nominal one.
         let seat = crate::cmd::cam::part_offset_of(job, site).get(2).copied().unwrap_or(0.0);
-        let floor = (job.stock.size[2] - seat).max(0.0);
-        let depth = through_depth(job.stock.size[2], floor, true);
+        let global_floor = (job.stock.size[2] - seat).max(0.0);
         for open in &throughs {
             let region = Region::new(vec![open.ring.clone()]);
+            // Measure this hole's own underside at its rim (matching `cam.verify`'s "its own
+            // underside at the hole's rim"): a flange bolt hole whose flange ends at z = -8.90 mm
+            // only needs to clear past -8.90 mm, not drill 16 mm into waste stock below the flange.
+            let floor = part_map
+                .as_ref()
+                .and_then(|part| {
+                    let rim = region.inflate(part.cell_mm.max(0.5) * 1.5);
+                    let mut deepest_rim = f64::INFINITY;
+                    for lp in rim.loops() {
+                        let n = lp.len();
+                        if n < 3 {
+                            continue;
+                        }
+                        let stride = (n / 64).max(1);
+                        for i in (0..n).step_by(stride) {
+                            let pt = lp[i];
+                            if part.present_at(pt.x, pt.y) {
+                                let bot = part.floor_at(pt.x, pt.y);
+                                if bot.is_finite() && bot < deepest_rim {
+                                    deepest_rim = bot;
+                                }
+                            }
+                        }
+                    }
+                    (deepest_rim.is_finite() && deepest_rim < 0.0)
+                        .then_some((-deepest_rim).min(global_floor))
+                })
+                .unwrap_or(global_floor);
+            let depth = through_depth(job.stock.size[2], floor, true);
             let diameter = 2.0 * open.radius;
             let feature = format!(
                 "the {} opening at ({:.2}, {:.2}) — a hole right through the part",
@@ -5498,18 +5566,21 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                 ..CamOperation::default()
             };
             let already_present = state_of(job, &probe_spec) == "present";
-            // **Nothing standing means somebody already took it.** Either this setup's own rows got
-            // there first (the face's holes are planned above) or the carried block arrived open
-            // because the other side cut it through. When THIS setup already holds the accepted
-            // through-pocket operation (`already_present`), keep it in the proposal as `"present"`
-            // so replans preserve operator pins and do not hide or re-propose it.
-            let left = stock.most_material_in(&region);
-            if left <= crate::cmd::cam_stock::GONE_MM && !already_present {
-                let at_start = carried_at_start.as_ref().map_or(left, |s| s.most_material_in(&region));
+            // **Nothing standing means somebody already took it.** Probe the interior core (clear
+            // of single grazing dexel cells on the circular wall) so an already-drilled Ø3.4 bore
+            // is not re-planned due to one boundary pixel on the rim. Also skip when the interior
+            // is already cleared down to this hole's own underside (`depth`).
+            let inset_r = stock.cell_mm().min(open.radius * 0.45);
+            let core = if inset_r > 1e-3 { region.inflate(-inset_r) } else { Region::empty() };
+            let probe_reg = if core.is_empty() { &region } else { &core };
+            let left = stock.most_material_in(probe_reg);
+            let already_past_floor = stock.highest_surface_in(probe_reg) <= -(floor - crate::cmd::cam_waste::AIR_TOL_MM);
+            if (left <= crate::cmd::cam_stock::GONE_MM || already_past_floor) && !already_present {
+                let at_start = carried_at_start.as_ref().map_or(left, |s| s.most_material_in(probe_reg));
                 skipped.push(PlanSkip {
                     depth_mm: Some(depth),
                     feature: feature.clone(),
-                    why: emptied_words(job, part_body, &ops, before, at_start, left, open.centre, &feature, ""),
+                    why: emptied_words(job, part_body, &ops, before, at_start, if already_past_floor { 0.0 } else { left }, open.centre, &feature, ""),
                     ..PlanSkip::plain()
                 });
                 continue;
@@ -5544,14 +5615,16 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                 // The wall for this cut is the *gorge* the column stands in: a Ø12.7 in a Ø42.20
                 // opening has 14.75 mm of it and nothing for a shank to bear on, a Ø3.175 in a Ø3.4
                 // bore none.
-                let cut = depth.max(0.0);
-                let room = (inner - tool.shank.max(tool.tool.diameter) / 2.0).max(0.0);
+                let shank_r = tool.shank.max(tool.tool.diameter) / 2.0;
+                let halo = region.inflate(shank_r + cam_core::ops::SHANK_CLEARANCE_MM);
+                let wall_top = if halo.is_empty() { 0.0 } else { stock.highest_surface_in(&halo) };
+                let cut = (depth + wall_top.min(0.0)).max(0.0);
+                let room = (inner - shank_r).max(0.0);
                 let flute = tool.tool.flute_length;
                 if flute.is_finite() && flute > 0.0 && cut > flute + 1e-9 && room + 1e-9 < cam_core::ops::SHANK_CLEARANCE_MM {
                     refusals.push(format!(
-                        "T{}: the row cuts to {cut:.2} mm below the top of the blank (z = {:.2} mm, from the surface at z = {surface_z:.2} mm the rows ahead leave), deeper than its {flute:.2} mm flute, and the wall stands only {room:.2} mm from its shank",
+                        "T{}: the row cuts to {depth:.2} mm below the top of the blank ({cut:.2} mm below the surrounding wall at z = {wall_top:.2} mm, from the surface at z = {surface_z:.2} mm the rows ahead leave), deeper than its {flute:.2} mm flute, and the wall stands only {room:.2} mm from its shank",
                         tool.number,
-                        -cut
                     ));
                     continue;
                 }
@@ -5733,7 +5806,45 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                 height,
                 start_deg: q.outline.as_ref().and_then(|o| o.tabs.as_ref()).and_then(|t| t.start_deg).unwrap_or(0.0),
             });
-            let sampled = (floor_depth - skin_mm).max(0.0);
+            let mut sampled = (floor_depth - skin_mm).max(0.0);
+            // **On a non-final setup (a flip follows), never part the piece out or undercut the
+            // next setup's outer flange.** When `site + 1 < job.placements.len()`, setup B will
+            // turn the blank over and machine its own outer shelves and final release contour.
+            // Cutting a full-depth parting kerf on setup A leaves holding tabs only at setup B's
+            // top face, where setup B's outer-flange pocket chops them off and frees the part
+            // mid-program. Cap setup A's silhouette contour at 2.0 mm above the shallowest
+            // underside of the part along the silhouette perimeter so a full 360-degree solid web
+            // (>= 1.20 mm hold rule) stays intact throughout setup B until setup B releases it.
+            let has_later_setup = usize::from(site) + 1 < job.setup.placements.len();
+            if ordinal == 0
+                && has_later_setup
+                && let Some(part) = part_map.as_ref()
+            {
+                let inset = Region::new(vec![ring.clone()]).inflate(-1.0);
+                let mut highest_underside = f64::NEG_INFINITY;
+                for lp in inset.loops() {
+                    let n = lp.len();
+                    if n < 3 {
+                        continue;
+                    }
+                    let stride = (n / 180).max(1);
+                    for i in (0..n).step_by(stride) {
+                        let pt = lp[i];
+                        if part.present_at(pt.x, pt.y) {
+                            let bot = part.floor_at(pt.x, pt.y);
+                            if bot.is_finite() && bot > highest_underside {
+                                highest_underside = bot;
+                            }
+                        }
+                    }
+                }
+                if highest_underside.is_finite() {
+                    let bridge_cap = (-highest_underside - 2.0).max(0.0);
+                    if bridge_cap < sampled {
+                        sampled = bridge_cap;
+                    }
+                }
+            }
             let probe = CamOperation {
                 id: format!("plan-{}-contour", ops.len() + 1),
                 op: "contour".to_string(),
@@ -8041,7 +8152,7 @@ fn blank_levels(
         // already taken to this level's own floor. If that leaves nothing of a face that really has
         // ground, every pass a row would make is travel through air: the level is reported, naming
         // the row that opened it, rather than planned at full depth.
-        if level_cleared.area().abs() < 1.0 && area_mm2 >= 1.0 {
+        if level_cleared.area().abs() < 1.0 && area_mm2 >= 1.0 && state_of(job, &probe) != "present" {
             let at = face.region.max_inscribed_point().map(|(a, _)| a).unwrap_or(P2::ORIGIN);
             let opener = ops.iter().rev().find(|o| target_reaches(job, setup_body, &o.target, at)).map(|o| format!("`{}`", o.spec.id));
             let stood = stock.depth_at(at.x, at.y);
@@ -8098,7 +8209,18 @@ fn blank_levels(
                     }
                 };
                 let lr = level_room_on(job.stock.size, &level_cleared, p, -depth, radius, stand);
-                let got = lr.as_ref().and_then(|lr| lr.cutter_room(radius));
+                let got = lr.as_ref().and_then(|lr| {
+                    let room_info = lr.cutter_room(radius)?;
+                    // A cutter accepted via `room_of` must actually sweep part of this face's own
+                    // ground (`face.region`), not only a disconnected void inside an island.
+                    let swept = lr.room.inflate(-radius).inflate(radius);
+                    let covers_face = face
+                        .region
+                        .intersection(&swept)
+                        .ok()
+                        .is_some_and(|ov| ov.area().abs() > 1e-2);
+                    covers_face.then_some(room_info)
+                });
                 rooms.push((radius, lr));
                 got
             };
@@ -9075,6 +9197,8 @@ pub(crate) fn stock_open_below(job_stock: [f64; 3], region: &Region, stock: &Sto
     let inside = crate::cmd::cam::region_cell_mask(region, &field, i0, i1, j0, j1);
     let mut mask = vec![false; nx * ny];
     let mut any = false;
+    let mut any_inside = false;
+    let mut all_open = true;
     for j in j0..j1 {
         let y = -h / 2.0 + (j as f64 + 0.5) * ch;
         for i in i0..i1 {
@@ -9082,14 +9206,22 @@ pub(crate) fn stock_open_below(job_stock: [f64; 3], region: &Region, stock: &Sto
             if !inside[j * nx + i] {
                 continue;
             }
+            any_inside = true;
             if stock.depth_at(x, y) >= floor {
                 mask[j * nx + i] = true;
                 any = true;
+            } else {
+                all_open = false;
             }
         }
     }
     if !any {
         return None;
+    }
+    // Every cell inside `region` already stands at or below `floor`: return `region` itself
+    // instead of a cell-centre-shrunk outline that leaves a bogus half-cell border sliver.
+    if any_inside && all_open {
+        return Some(region.clone());
     }
     let loops = crate::cmd::cam_rest::outline(&mask, &field);
     if loops.is_empty() {
@@ -11599,13 +11731,14 @@ impl PartSurface {
         let zone = Region::new(vec![ring.to_vec()]);
         self.triangles.iter().any(|t| {
             let nz = (t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[1][1] - t[0][1]) * (t[2][0] - t[0][0]);
-            if nz <= 0.0 {
+            if nz <= 1e-9 {
                 return false;
             }
             if t.iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max) <= above {
                 return false;
             }
-            t.iter().all(|p| zone.contains(P2::new(p[0], p[1])))
+            let c = P2::new((t[0][0] + t[1][0] + t[2][0]) / 3.0, (t[0][1] + t[1][1] + t[2][1]) / 3.0);
+            zone.contains(c)
         })
     }
 
@@ -12279,6 +12412,7 @@ pub(crate) fn level_region(face: &FaceArea, surface: Option<&PartSurface>, nests
             // with the rest of the level ([`VoidLoop`]).
             if let Some((body, job)) = nests {
                 let found = voids.get_or_insert_with(|| level_voids(body, job));
+                let mut added_voids: Vec<(P2, f64)> = Vec::new();
                 for void in found.iter() {
                     // Wholly inside, not merely centred there: the E13g lid also has a Ø66 loop on a
                     // face above this one, concentric with the spigot, and filling that would bore
@@ -12286,14 +12420,22 @@ pub(crate) fn level_region(face: &FaceArea, surface: Option<&PartSurface>, nests
                     if !(void.z > face.z + 1e-3 && void.ring.iter().all(|p| mouth.contains(*p))) {
                         continue;
                     }
-                    // Open to the sky, not merely drawn on a face above: a void with material still
-                    // standing over it is a cavity under a roof, and filling its loop would take the
-                    // roof with it. The E13g shelf's spigot bore is air from the top down; the lid's
-                    // Ø26.6 seat is not — a plate 0.50 mm thick spans it, and pocketing the seat's own
-                    // loop cut 15.60 mm into the part over 49000 cells (t_0571, measured).
+                    // Open to the sky (not roofed above `face.z`) and belonging to a hollow boss/
+                    // spigot rather than an unrelated recess deep inside a much larger multi-feature
+                    // island (such as a centre bore 33 mm inside an outer O-ring groove's island).
+                    let mouth_area = mouth.area().abs();
+                    let void_area = Region::new(vec![void.ring.clone()]).area().abs();
+                    if mouth_area > 1e-6 && void_area < mouth_area * 0.25 {
+                        continue;
+                    }
                     if surface.roofed(&void.ring, face.z) {
                         continue;
                     }
+                    let (vc, vr) = loop_circle(&void.ring);
+                    if added_voids.iter().any(|(ac, ar)| ac.dist(vc) <= 0.1 && (*ar - vr).abs() <= 0.1) {
+                        continue;
+                    }
+                    added_voids.push((vc, vr));
                     rings.push(void.ring.clone());
                 }
             }

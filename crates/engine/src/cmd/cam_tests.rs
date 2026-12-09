@@ -12880,3 +12880,58 @@ fn trace_groove_on_cleared_flange_around_tall_hub_passes_short_flute_check() {
     let op = op_view(&ok, "oring-on-flange");
     assert!(near(op["min_z"].as_f64().unwrap(), -17.86, 1e-3), "cuts to -17.86: {op}");
 }
+
+#[test]
+fn non_final_setup_silhouette_contour_leaves_bridge_above_back_flange() {
+    // Reproduces Main Lid Setup A -> Setup B hold bridge failure: a 2-setup part with an outer
+    // flange at Setup A's top (z_A = 0..-8 mm) and a narrower body going down to z_A = -20 mm.
+    // Setup A's silhouette contour must stop >= 2.0 mm above the flange underside (-8 mm -> <= 6 mm)
+    // so that when flipped to Setup B and the outer flange is pocketed down to z_B = -12 mm, a
+    // solid >= 2.0 mm perimeter web still holds the part for `cam.plan.accept` on Setup B.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60.0, "width": 60.0, "height": 8.0, "corner": [-30.0, -30.0, 12.0], "body_name": "Flange"}));
+    run(&mut s, "solid.box", json!({"length": 36.0, "width": 36.0, "height": 12.0, "corner": [-18.0, -18.0, 0.0], "body_name": "Body"}));
+    run(&mut s, "solid.combine", json!({"target": "Flange", "tools": ["Body"], "operation": "join"}));
+    // Add a narrow top boss so Setup A's machined face is smaller than Flange (triggering silhouette contour).
+    run(&mut s, "solid.box", json!({"length": 20.0, "width": 20.0, "height": 2.0, "corner": [-10.0, -10.0, 20.0], "body_name": "Hub"}));
+    run(&mut s, "solid.combine", json!({"target": "Flange", "tools": ["Hub"], "operation": "join"}));
+
+    s.selection = vec![crate::Sel::Body { name: "Flange".to_string() }];
+    let tools = json!([
+        {"number": 1, "library": "o-flute-bits/spiral-o-3-175-25mm"}
+    ]);
+    run(
+        &mut s,
+        "cam.job.create",
+        json!({
+            "tools": tools,
+            "material": "cpvc",
+            "stock": [80.0, 80.0, 23.0],
+            "part_offset": [0.0, 0.0, 0.5],
+            "placements": [{}, {"flip": true}]
+        }),
+    );
+
+    let a = run(&mut s, "cam.plan", json!({"setup": 0, "alternatives": false, "auto_load": false}));
+    let a_contour = a["ops"]
+        .as_array()
+        .expect("ops")
+        .iter()
+        .find(|o| o["kind"] == "contour")
+        .expect("Setup A proposes silhouette contour");
+    let a_depth = a_contour["depth"].as_f64().expect("contour depth");
+    assert!(
+        a_depth <= 8.6,
+        "non-final Setup A silhouette contour must stop above flange underside (~10.5 - 2.0 = 8.5 mm), got {a_depth}"
+    );
+    let taken_a = run(&mut s, "cam.plan.accept", json!({}));
+    assert_eq!(taken_a["remaining"], json!([]), "Setup A accepts cleanly: {taken_a}");
+
+    let _b = run(&mut s, "cam.plan", json!({"setup": 1, "alternatives": false, "auto_load": false}));
+    let taken_b = run(&mut s, "cam.plan.accept", json!({}));
+    assert_eq!(
+        taken_b["remaining"],
+        json!([]),
+        "Setup B accepts cleanly without part-release hold failure: {taken_b}"
+    );
+}

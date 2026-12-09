@@ -363,7 +363,36 @@ pub(crate) fn snap(ring: &[P2], cell_mm: f64) -> Snap {
     if truth.on_cell_path > 0 {
         truth.tolerance_mm = Truth::compensated_tolerance_mm(cell).max(truth.tolerance_mm);
     }
-    Snap { ring: dedupe(&out), truth }
+    let mut ring = dedupe(&out);
+    if cam_core::select::Loops::new(Vec::new()).ring(&ring).is_err() {
+        // Compensating sharp corners or piece transitions can fold a local vertex across its
+        // neighbour. Clean the polygon through Clipper so the release ring is guaranteed simple;
+        // if that fails, fall back to a Clipper inward inset of the raw traced ring.
+        let pick_outer = |reg: &cam_core::region::Region| -> Option<Vec<P2>> {
+            reg.loops()
+                .iter()
+                .enumerate()
+                .filter(|(i, l)| !reg.is_hole(*i) && l.len() >= 3)
+                .max_by(|(_, a), (_, b)| {
+                    cam_core::region::Region::new(vec![(*a).clone()])
+                        .area()
+                        .abs()
+                        .total_cmp(&cam_core::region::Region::new(vec![(*b).clone()]).area().abs())
+                })
+                .map(|(_, l)| dedupe(l))
+                .filter(|l| cam_core::select::Loops::new(Vec::new()).ring(l).is_ok())
+        };
+        let cleaned = cam_core::region::Region::new(vec![ring.clone()]).inflate(0.0);
+        if let Some(simple) = pick_outer(&cleaned) {
+            ring = simple;
+        } else {
+            let fallback = cam_core::region::Region::new(vec![rotated]).inflate(-shift);
+            if let Some(simple) = pick_outer(&fallback) {
+                ring = simple;
+            }
+        }
+    }
+    Snap { ring, truth }
 }
 
 /// **The direction each point of a cell-path run is drawn inward along**: the left normal of the
@@ -961,6 +990,23 @@ mod tests {
         assert!(
             words.contains("is reconstructed from that trace as 1 arc"),
             "release row words must report 1 reconstructed arc: {words}"
+        );
+    }
+
+    #[test]
+    fn snap_always_returns_simple_non_crossing_ring() {
+        // Slotted disc with a tight shoulder notch: snap must never emit a self-crossing polygon.
+        let r = 64.5_f64;
+        let (rings, cell) = traced([160.0, 160.0, 12.7], 0.15, |x, y| {
+            let in_disc = x * x + y * y <= r * r;
+            let in_notch = x > r - 6.0 && y.abs() < 1.2;
+            in_disc && !in_notch
+        });
+        let ring = largest(&rings);
+        let snapped = snap(&ring, cell);
+        assert!(
+            cam_core::select::Loops::new(Vec::new()).ring(&snapped.ring).is_ok(),
+            "snapped release ring must be a simple non-crossing polygon"
         );
     }
 }

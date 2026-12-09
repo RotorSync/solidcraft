@@ -933,12 +933,27 @@ fn try_arc_run(pts: &[P2], start: usize, tol: f64) -> Option<(Arc, usize)> {
     // sampled arc is the sampling: an arc arrives as many short chords, a polygon as a few
     // long ones. A chord subtending more than 30 degrees of the circle is a corner, not a
     // sample, so no run may contain one.
-    let max_chord = 2.0 * arc.r * 15.0_f64.to_radians().sin();
+    //
+    // A single long straight wall sandwiched between two tiny corner-fillet chords also puts
+    // four points within `tol` of a huge circle while the straight chord itself bows well
+    // outside the polyline (0.30 mm on a 9.75 mm isogrid triangle wall). Cap every chord by
+    // the maximum sagitta a real sampled arc chord can have, and reject any run where a
+    // single chord carries more than 60 % of the entire arc sweep.
+    let max_sag = tol.max(0.015);
+    let max_chord_sag = if arc.r > max_sag {
+        2.0 * (2.0 * arc.r * max_sag - max_sag * max_sag).max(0.0).sqrt()
+    } else {
+        2.0 * arc.r
+    };
+    let max_chord = (2.0 * arc.r * 15.0_f64.to_radians().sin()).min(max_chord_sag);
     if a.dist(b) > max_chord || b.dist(c) > max_chord {
         return None;
     }
 
     let dir = arc.sweep.signum();
+    let step_ab = swept_angle(a, b, arc.c).abs();
+    let step_bc = swept_angle(b, c, arc.c).abs();
+    let mut max_step = step_ab.max(step_bc);
     let mut sweep = arc.sweep;
     let mut j = start + 2;
     // `sweep` already runs from `a` to `c`, so the next angle must be measured from `c`.
@@ -960,11 +975,12 @@ fn try_arc_run(pts: &[P2], start: usize, tol: f64) -> Option<(Arc, usize)> {
         if sweep.abs() > TAU - 1e-3 {
             break;
         }
+        max_step = max_step.max(step.abs());
         last = next;
         j += 1;
     }
     let count = j + 1 - start;
-    if count < MIN_ARC_POINTS || sweep.abs() < MIN_ARC_SWEEP {
+    if count < MIN_ARC_POINTS || sweep.abs() < MIN_ARC_SWEEP || max_step > 0.60 * sweep.abs() {
         return None;
     }
     Some((Arc::new(arc.c, arc.r, arc.a0, sweep), j))
@@ -1143,6 +1159,23 @@ mod tests {
             (at - pts[0]).norm() < 1e-12,
             "the ring closes on the point it began at: it ends at {at:?}, and began at {:?}",
             pts[0]
+        );
+    }
+
+    #[test]
+    fn fit_arcs_does_not_bow_across_straight_wall_between_corner_fillets() {
+        // Reproduces Main Lid Side B isogrid triangle wall: two tiny corner-fillet chords at the
+        // ends of a 9.75 mm straight wall must never be fitted into one giant outward-bulging arc.
+        let pts = vec![
+            P2::new(120.210, -116.569),
+            P2::new(120.194, -116.509),
+            P2::new(115.325, -108.066),
+            P2::new(115.277, -108.015),
+        ];
+        let pieces = fit_arcs(&pts, 5e-4);
+        assert!(
+            pieces.iter().all(|p| matches!(p, Piece::Line { .. })),
+            "a 9.75 mm straight wall between two tiny fillet chords must stay a line, got {pieces:?}"
         );
     }
 }

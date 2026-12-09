@@ -448,7 +448,19 @@ impl Region {
         // smaller than it is. The floor keeps a very long thin region from grinding: its erosion
         // is empty after a couple of steps whatever the step is.
         let short = self.bounds().map_or(diag, |b| b.width().min(b.height()));
-        let step = (short / 4.0).max(0.002).min(0.25_f64.max(diag / 400.0));
+        let mut step = (short / 4.0).max(0.002).min(0.25_f64.max(diag / 400.0));
+        // An annular ring (e.g. a Ø104 mm O-ring groove 0.7 mm wide) has large bounding box `short`
+        // so the initial `step` can erase the entire ring on the first erosion, leaving only boundary
+        // vertices with clearance 0. Halve `step` when the first erosion is empty.
+        let mut halved = false;
+        while step > 0.002 && self.inflate(-step).is_empty() {
+            step = (step * 0.5).max(0.002);
+            halved = true;
+        }
+        if halved {
+            // Take 4 sub-steps across the thin band so the centerline is sampled accurately.
+            step = (step * 0.25).max(0.002);
+        }
         let mut guard = 0;
         let t_erode = std::time::Instant::now();
         // **The erosion is from the original region at every depth, which is what keeps the plan
@@ -899,5 +911,27 @@ mod tests {
         assert_eq!(point_in_polygon(P2::new(5.0, 5.0), &l), InOut::Inside);
         assert_eq!(point_in_polygon(P2::new(15.0, 5.0), &l), InOut::Outside);
         assert_eq!(point_in_polygon(P2::new(10.0, 5.0), &l), InOut::Boundary);
+    }
+
+    #[test]
+    fn max_inscribed_point_finds_centerline_of_thin_annular_ring() {
+        // Ø104 mm O-ring groove with 0.70 mm radial width (R = 52.0..52.7 mm):
+        // initial erosion step exceeds 0.35 mm, so halving step must still find reach ~0.35 mm.
+        let circle = |r: f64, ccw: bool| -> Vec<P2> {
+            let n = 128;
+            (0..n)
+                .map(|i| {
+                    let k = if ccw { i } else { n - 1 - i };
+                    let a = std::f64::consts::TAU * (k as f64) / (n as f64);
+                    P2::new(r * a.cos(), r * a.sin())
+                })
+                .collect()
+        };
+        let ring = Region::new(vec![circle(52.7, true), circle(52.0, false)]);
+        let (_, reach) = ring.max_inscribed_point().expect("annulus has an inscribed circle");
+        assert!(
+            reach > 0.28 && reach <= 0.36,
+            "thin Ø104 x 0.70 mm annular ring must report ~0.35 mm half-width, got {reach}"
+        );
     }
 }
