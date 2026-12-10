@@ -204,3 +204,54 @@ fn a_rotary_axis_that_is_not_a_b_or_c_is_refused() {
     let why = load(&json).err().expect("refused").to_string();
     assert!(why.contains("not one of A, B or C"), "{why}");
 }
+/// When an index turn coincides with a tool change (`T2` at A180 -> `T1` at A270), the tool
+/// change already lifted to `z_change` (higher than `rotary.clearance`). `index_rotation` must
+/// NOT plunge back down to `rotary.clearance` before parking in machine coordinates (`G53 G0 Z-3`,
+/// `G53 G0 Y-100`, `G0 A270`).
+#[test]
+fn tool_change_before_index_never_plunges_before_machine_park() {
+    let json = r#"{
+  "schema": "solidcraft-cam/toolpath/1",
+  "units": "mm",
+  "machine": { "post": "carvera" },
+  "stock": { "size": [45.0, 19.05, 19.05], "origin": "top_center", "material": "delrin" },
+  "rotary": { "axis": "A", "safe_y": -100.0, "clearance": 10.0 },
+  "tools": [
+    { "id": "T1", "type": "flat", "diameter": 3.175, "flutes": 1, "rpm": 12000 },
+    { "id": "T2", "type": "flat", "diameter": 2.0, "flutes": 1, "rpm": 12000 }
+  ],
+  "operations": [
+    {
+      "id": "op1", "type": "pocket", "tool": "T2", "a": 180.0,
+      "settings": { "feed": 600.0, "plunge": 200.0, "safe_z": 5.0, "retract_z": 10.0 },
+      "segments": [
+        { "kind": "rapid", "to": [0.0, 0.0, 5.0] },
+        { "kind": "feed", "to": [0.0, 0.0, -2.0] },
+        { "kind": "feed", "to": [5.0, 0.0, -2.0] }
+      ]
+    },
+    {
+      "id": "op2", "type": "face", "tool": "T1", "a": 270.0,
+      "settings": { "feed": 800.0, "plunge": 250.0, "safe_z": 5.0, "retract_z": 10.0 },
+      "segments": [
+        { "kind": "rapid", "to": [0.0, 0.0, 5.0] },
+        { "kind": "feed", "to": [0.0, 0.0, -2.0] },
+        { "kind": "feed", "to": [5.0, 0.0, -2.0] }
+      ]
+    }
+  ],
+  "meta": { "generator": "rotary test", "generated_at": "2026-12-10", "warnings": [] }
+}"#;
+    let g = render(json).expect("renders");
+    let lines: Vec<&str> = g.lines().collect();
+    let m6 = lines.iter().position(|l| *l == "M6 T1").expect("M6 T1");
+    let a270 = lines.iter().position(|l| *l == "G0 A270.000").expect("A270");
+    assert!(m6 < a270, "M6 precedes A270: {g}");
+    let between = &lines[m6 + 1..a270];
+    assert!(
+        !between.iter().any(|l| l.starts_with("G0 Z")),
+        "must not emit a work-frame G0 Z plunge between M6 T1 and G0 A270: {between:?}"
+    );
+    assert!(between.contains(&"G53 G0 Z-3.000"), "machine Z park present: {between:?}");
+    assert!(between.contains(&"G53 G0 Y-100.000"), "machine Y park present: {between:?}");
+}

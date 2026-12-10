@@ -242,6 +242,7 @@ pub(super) fn rotary_report(
         merged.clearance_cells += report.clearance_cells;
         merged.below_table_moves += report.below_table_moves;
         merged.obstacle_moves += report.obstacle_moves;
+        merged.fixture_moves += report.fixture_moves;
         merged.missed_cells += report.missed_cells;
         merged.missed_places += report.missed_places;
         // One sentence per setup, each naming its own cells: a band forgiven on side A is not
@@ -1025,8 +1026,15 @@ pub(crate) fn run_verify(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, lim
         // built from and reported by name, area and depth — as a warning, because a 3-axis program
         // cannot take it off and a refusal would only be forced past (see `add_undercuts`).
         if let Some(tris) = part.as_ref() {
-            let frame = if job.is_rotary() { "the part as A0 presents it; an index that turns this face to the spindle cuts it in that index's program" } else { "" };
-            add_undercuts(&mut report, tris, cell_mm, &mut limits, frame);
+            if job.is_rotary() && job.setup.setup_count() > 1 && setup.is_none() {
+                limits.push(format!(
+                    "the single-direction A0 undercut scan is omitted on this {}-index rotary job because features on the sides and underside are presented to the spindle at their own index angles",
+                    job.setup.setup_count()
+                ));
+            } else {
+                let frame = if job.is_rotary() { "the part as A0 presents it; an index that turns this face to the spindle cuts it in that index's program" } else { "" };
+                add_undercuts(&mut report, tris, cell_mm, &mut limits, frame);
+            }
         }
         report
     };

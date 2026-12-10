@@ -284,8 +284,9 @@ fn index_rotation(em: &mut Emitter, style: &Style, rotary: &crate::model::Rotary
     if !a.is_finite() {
         return Err(PostError::BadIndex(a));
     }
-    // Retract above the stock (work frame), then park in machine coordinates clear of the chuck.
-    em.rapid_z(rotary.clearance.max(style.default_retract_z));
+    // Retract above the stock (work frame) only if below clearance (never plunge down from
+    // `z_change` right after a tool change), then park in machine coordinates clear of the chuck.
+    em.rapid_z_up(rotary.clearance.max(style.default_retract_z));
     em.comment(&format!("4th axis :: index {} to A{}", rotary.axis, trim_num(a)));
     em.push(format!("G53 G0 Z{}", coord(rotary.park_z)));
     em.push(format!("G53 G0 Y{}", coord(rotary.safe_y)));

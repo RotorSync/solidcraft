@@ -712,7 +712,7 @@ pub(crate) fn job_create(s: &mut Session, p: &Value) -> Result<Value> {
         entry: entry_word_of(CMD, q.entry.as_deref())?,
         // The 4th axis, when the blank is held in one: the machine's centre, its safe park and its
         // tailstock. A flat job carries none, and every field it writes is what it always was.
-        rotary,
+        rotary: rotary.clone(),
         // No origin chosen is the zero every program had before there was a choice: the blank's
         // bottom-left corner in X and Y, its top face in Z. A rotary job re-resolves this onto the
         // axis below, because its zero is the rotary centreline.
@@ -723,7 +723,27 @@ pub(crate) fn job_create(s: &mut Session, p: &Value) -> Result<Value> {
         probe: solidcraft_doc::cam::CamProbe::default(),
         // The no-go volumes: a clamp, a fixture, the chuck. None is a job with nothing on the
         // table but the blank, which is every job that has not declared one.
-        keepouts: q.keepouts.iter().map(cam_keepout::of_spec).collect(),
+        keepouts: {
+            let mut keepouts: Vec<solidcraft_doc::cam::CamKeepOut> = q.keepouts.iter().map(cam_keepout::of_spec).collect();
+            if let (Some(r), Some(clear)) = (&rotary, q.rotary.as_ref().and_then(|p| p.chuck_clearance)) {
+                if !clear.is_finite() || clear < 0.0 {
+                    return Err(bad("cam.job.create", "`rotary.chuck_clearance` must be a non-negative number of millimetres"));
+                }
+                if !keepouts.iter().any(|k| k.name.eq_ignore_ascii_case("chuck")) {
+                    let half_len = size[0] / 2.0;
+                    let axis_z = -size[2] / 2.0 + r.centre[1];
+                    let chuck_r = (r.max_diameter / 2.0).min(28.0);
+                    keepouts.push(solidcraft_doc::cam::CamKeepOut {
+                        name: "chuck".to_string(),
+                        kind: "box".to_string(),
+                        min: [-half_len - 60.0, -chuck_r, axis_z - chuck_r],
+                        max: [-half_len + clear, chuck_r, axis_z + chuck_r],
+                        ..Default::default()
+                    });
+                }
+            }
+            keepouts
+        },
         // And the fixtures: the solids that really stand there. A job that declares none carries
         // an empty list, resolves to an empty bench and checks and posts exactly what it did
         // before.
@@ -2394,6 +2414,37 @@ fn rim_run_length(rim: &[P2]) -> f64 {
 /// skim, three pockets, a bore, three drill groups) is what B is measured against, not a
 /// proposal that may never have been accepted.
 pub(crate) fn start_stock(s: &Session, job: &CamJob, setup: u8, cmd: &'static str) -> Result<StockModel> {
+    if job.is_rotary() {
+        let target_a = job.setup.index_of(usize::from(setup));
+        if setup == 0 {
+            return Ok(StockModel::blank_of(job, target_a));
+        }
+        let mut prior: Vec<(f64, crate::cmd::cam_field::Field)> = Vec::new();
+        for index in 0..usize::from(setup) {
+            let prev_a = job.setup.index_of(index);
+            let mut prev_stock = StockModel::blank_of(job, prev_a);
+            let mut applied = 0usize;
+            for spec in &job.setup.operations {
+                if usize::from(spec.setup) != index {
+                    continue;
+                }
+                let Some(place) = job.placement.get(spec.id.as_str()) else { continue };
+                let area = if spec.face.is_some() {
+                    let body = super::plan::body_for_setup(s, job, index as u8, cmd).ok();
+                    body.and_then(|b| super::plan::operation_area_on(&b, job, spec.face, cmd).ok())
+                } else {
+                    None
+                };
+                let swept = job.operations.iter().find(|o| o.id == spec.id).map_or(&[][..], |o| o.segments.as_slice());
+                super::plan::take_material(&mut prev_stock, job, spec, place, area.as_ref(), swept);
+                applied += 1;
+            }
+            if applied > 0 {
+                prior.push((prev_a, prev_stock.into_field()));
+            }
+        }
+        return Ok(StockModel::carried_from_rotary(job, &prior, target_a, setup));
+    }
     let mut stock = StockModel::blank_of(job, job.setup.index_of(0));
     for index in 0..usize::from(setup) {
         let mut applied = 0usize;

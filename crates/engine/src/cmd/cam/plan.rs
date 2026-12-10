@@ -3900,7 +3900,11 @@ pub(super) fn plan_operation(
                 let mut req = ContourRequest::new(&id, &job_tool.tool, settings, outer, side, -floor);
                 // A profile cuts one side of its loop and leaves the other in air: there is no
                 // gorge whose wall a shank could bear on.
-                req.reach = Reach { surface: highest_surface(stock, outer), clearance: f64::INFINITY, ..Reach::default() };
+                let contour_surface = match side {
+                    Side::Outside => highest_surface(stock, &outer.inflate(job_tool.tool.diameter + stock_to_leave)),
+                    Side::Inside => highest_surface(stock, outer),
+                };
+                req.reach = Reach { surface: contour_surface, clearance: f64::INFINITY, ..Reach::default() };
                 req.material = job.material.clone();
                 req.arcs = true;
                 req.tabs = tabs;
@@ -4379,8 +4383,15 @@ pub(super) fn plan_operation(
                 // The wall is the hole's own; the shank is the cutter's. In a wide opening there
                 // is room to spare and the flute length is not a reach; in a hole a hair over the
                 // cutter the shank is against the wall the moment it passes the flutes.
+                let bore_surface = match stock {
+                    Some(st) => holes
+                        .iter()
+                        .map(|h| st.highest_surface_along(&[h.centre], (h.diameter * 0.5).max(0.05)))
+                        .fold(f64::NEG_INFINITY, f64::max),
+                    None => 0.0,
+                };
                 req.reach = Reach {
-                    surface: highest_surface_under(stock, holes.iter().map(|h| h.centre)),
+                    surface: if bore_surface.is_finite() { bore_surface } else { 0.0 },
                     clearance: shank_room(&holes, &job_tool.tool),
                     bottom: material_floor(part, &holes, job.stock.size[2]),
                 };
@@ -5423,7 +5434,33 @@ pub(crate) fn circle_of(points: &[P2]) -> Option<Hole> {
     if points.len() < 8 {
         return None;
     }
-    let centre = centroid(points);
+    // Algebraic Kasa least-squares circle fit on mean-centred coordinates: unlike an unweighted
+    // vertex centroid, this recovers the exact centre even when a STEP/BREP circle is split into
+    // unevenly tessellated arcs (e.g. a seam dividing a cylinder into unequal halves).
+    let mean = centroid(points);
+    let (mut suu, mut suv, mut svv, mut sus, mut svs) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for &p in points {
+        let u = p.x - mean.x;
+        let v = p.y - mean.y;
+        let s = u * u + v * v;
+        suu += u * u;
+        suv += u * v;
+        svv += v * v;
+        sus += u * s;
+        svs += v * s;
+    }
+    let det = suu * svv - suv * suv;
+    let centre = if det.is_finite() && det.abs() > 1e-12 {
+        let uc = 0.5 * (sus * svv - svs * suv) / det;
+        let vc = 0.5 * (svs * suu - sus * suv) / det;
+        if uc.is_finite() && vc.is_finite() {
+            P2::new(mean.x + uc, mean.y + vc)
+        } else {
+            mean
+        }
+    } else {
+        mean
+    };
     let r = mean_radius(points, centre);
     if !r.is_finite() || r <= 0.0 {
         return None;
@@ -5431,6 +5468,16 @@ pub(crate) fn circle_of(points: &[P2]) -> Option<Hole> {
     let tol = (r * 0.02).max(0.02);
     if points.iter().any(|p| (p.dist(centre) - r).abs() > tol) {
         return None;
+    }
+    // Also check edge midpoints so a D-shape (a circle cut by a long straight chord whose endpoints
+    // lie on the circle) is never mistaken for a full circle.
+    for i in 0..points.len() {
+        let a = points[i];
+        let b = points[(i + 1) % points.len()];
+        let mid = P2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+        if (mid.dist(centre) - r).abs() > tol {
+            return None;
+        }
     }
     Some(Hole { centre, diameter: 2.0 * r })
 }

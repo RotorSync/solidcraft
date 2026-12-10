@@ -3977,11 +3977,30 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
     // reported 771561 gouge cells on 40 moves of `plan-1-face`), and on side B it left the 0.40 mm
     // skin the card measures. An allowance is stock left *on a wall* for a finishing pass to take
     // down; it is not a licence to cut below the face the setup is machining to.
+    // On a rotary index, curved or cylindrical geometry (e.g. a round head or boss) can stand
+    // higher than the highest planar face (`job.face_z`). A full-blank facing pass must NEVER cut
+    // deeper than the part's actual highest point in this setup's rotated orientation; if the
+    // facing pass stops above `job.face_z`, `blank_levels` pockets `job.face` around the taller
+    // standing geometry instead.
+    let rotary_part_top_z = if job.is_rotary() {
+        part_body.and_then(|b| {
+            let size = b.body.size();
+            let mesh = b.body.mesh(&solidcraft_kernel::MeshTolerance::chord((size * 2e-3).max(1e-6))).ok()?;
+            let max_z = mesh.positions.iter().map(|pt| pt.z).fold(f64::NEG_INFINITY, f64::max);
+            max_z.is_finite().then_some((max_z - job.frame.top).min(0.0))
+        })
+    } else {
+        None
+    };
+    let safe_face_z = rotary_part_top_z.map_or(job.face_z, |top_z| job.face_z.max(top_z));
+    let face_clamped_above_face = job.is_rotary() && job.face_z < safe_face_z - TOP_EPS;
     let facing_skim = {
         let seat = crate::cmd::cam::part_offset_of(job, site).get(2).copied().unwrap_or(0.0);
         let over = job.stock.size[2] - job.part_size[2] - seat;
         if job.is_rotary() {
-            job.depth_available()
+            let need = (-safe_face_z).max(0.0);
+            let already = (-stock.highest_surface_in(&job.region)).max(0.0);
+            if need > already + TOP_EPS { need } else { 0.0 }
         } else if over > TOP_EPS {
             over
         } else {
@@ -4117,6 +4136,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
         &refused_grooves,
         before,
         site,
+        face_clamped_above_face,
         cmd,
     );
 
@@ -4431,10 +4451,13 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
         // A neck that really is open — t_be097478's Ø2.2 bore under a Ø4 countersink on a plate
         // with no floor under it — reads `Mouth::Clear` here and keeps `feature_floor`'s through
         // reading unchanged.
-        let floor = if floor.through && index.is_none()
+        let floor = if floor.through
             && let Some(surface) = surface.as_ref()
         {
-            let radius = hole.diameter / 2.0;
+            // Inset 4% inside the hole wall so the sample ring checks material inside the bore
+            // (catching stepped counterbores over a smaller concentric through-hole) without
+            // grazing the cylinder wall itself.
+            let radius = (hole.diameter * 0.5) * if index.is_none() { 1.0 } else { 0.96 };
             const RING: usize = 240;
             let ring: Vec<P2> = (0..RING)
                 .map(|i| {
@@ -4632,6 +4655,17 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
     }
     groups.sort_by(|a, b| b.diameter.total_cmp(&a.diameter).then_with(|| a.loops.first().cmp(&b.loops.first())));
     for group in groups {
+        // If earlier operations in this setup (such as a level pocket on the exact same bore floor)
+        // have already cleared the entire disc of every hole in this group down to `group.depth`,
+        // emitting a duplicate bore/drill would cut 100% air.
+        if !group.through
+            && group.holes.iter().all(|h| {
+                stock.highest_surface_along(&[h.centre], (h.diameter * 0.5).max(0.05))
+                    <= -group.depth + TOP_EPS
+            })
+        {
+            continue;
+        }
         let id = format!("plan-{}-{}", ops.len() + 1, group.op);
         let mut spec = CamOperation {
             id: id.clone(),
@@ -5845,6 +5879,13 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                     }
                 }
             }
+            // On a rotary job held in the 4th-axis chuck, a 360-degree silhouette parting contour
+            // would sever the part from the chuck stub; furthermore, if earlier facing already
+            // cleared down to `sampled`, cutting an outline contour at `sampled` is 100% pure air.
+            let outline_top = stock.highest_surface_in(&Region::new(vec![ring.clone()]));
+            let skip_outline = job.is_rotary()
+                || sampled <= (-outline_top) + MIN_CUT_MM;
+            if !skip_outline {
             let probe = CamOperation {
                 id: format!("plan-{}-contour", ops.len() + 1),
                 op: "contour".to_string(),
@@ -6039,6 +6080,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                         "the outline cannot be released by anything mounted at {sampled:.1} mm deep: {}",
                         if refusals.is_empty() { "no flat cutter is mounted".to_string() } else { refusals.join("; ") }
                     ), ..PlanSkip::plain() }),
+            }
             }
         } else {
             warnings.push("the part stands in the blank but no loop encloses it: there is no outline to release".to_string());
@@ -7718,6 +7760,7 @@ fn blank_levels(
     refused_grooves: &[Refused],
     before: char,
     site: u8,
+    include_job_face: bool,
     cmd: &'static str,
 ) {
     let state = s.world_state().ok();
@@ -7732,7 +7775,7 @@ fn blank_levels(
         .into_iter()
         // The machined face is where the program already is, and the stock's top is the facing
         // pass's own ground: neither is a level left standing.
-        .filter(|(index, z)| *index != job.face && -*z > TOP_EPS)
+        .filter(|(index, z)| (include_job_face || *index != job.face) && -*z > TOP_EPS)
         .collect();
     // Shallowest first: each level is cleared with the material above it still standing, which is
     // the order an operator cuts a stepped part in.

@@ -295,6 +295,11 @@ pub struct CamRotaryParam {
     pub height: Option<f64>,
     /// How far the blank reaches from the chuck, mm.
     pub length: Option<f64>,
+    /// Optional safe clearance from the chuck face (`X = 0`) along the blank, mm.
+    /// When set, automatically adds a `"chuck"` keep-out volume covering the chuck jaws
+    /// and stub (`X <= chuck_clearance`) so facing, pocketing, and `cam.verify` keep the
+    /// cutter, shank, and collet out of the steel chuck across every index.
+    pub chuck_clearance: Option<f64>,
     /// The measured rotary centre along X, mm. Omitted is the machine profile's nominal.
     pub centre_x: Option<f64>,
     /// Where the blank's cross-section centre sits from the rotary axis, mm along Y. Omitted is

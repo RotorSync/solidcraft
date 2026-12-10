@@ -23,7 +23,7 @@ use crate::entry::{self, EntryMode, EntryRequest, DEFAULT_RAMP_ANGLE_DEG};
 use crate::error::{Error, Result};
 use crate::geom::P2;
 use crate::model::{OpType, Operation};
-use crate::ops::{Reach, allows_plunge, check, finish_with, z_levels};
+use crate::ops::{Reach, allows_plunge, check, finish_with, z_levels_from};
 use crate::order::nearest_neighbour_order;
 use crate::tool::{Settings, Tool};
 
@@ -142,7 +142,19 @@ pub fn plan(req: &BoreRequest<'_>) -> Result<Operation> {
         }
     }
 
-    let levels = z_levels(req.depth, settings.stepdown)?;
+    let already_open = req.reach.surface.is_finite() && req.reach.surface <= req.depth + 1e-6;
+    let start_z = if already_open {
+        req.depth
+    } else if req.reach.surface.is_finite() && req.reach.surface < -1e-6 {
+        req.reach.surface
+    } else {
+        0.0
+    };
+    let levels = if already_open {
+        vec![req.depth]
+    } else {
+        z_levels_from(start_z, req.depth, settings.stepdown)?
+    };
     let order = order_permutation(&holes);
 
     let mut b = PathBuilder::new(settings, req.depth).with_arc_fitting(true);
@@ -160,7 +172,7 @@ pub fn plan(req: &BoreRequest<'_>) -> Result<Operation> {
         let Some(hole) = holes.get(i).copied() else {
             continue;
         };
-        bore_one(&mut b, req, hole, &levels, tool_r, clockwise, &sense, &mut report, &mut entries)?;
+        bore_one(&mut b, req, hole, start_z, already_open, &levels, tool_r, clockwise, &sense, &mut report, &mut entries)?;
     }
 
     b.retract()?;
@@ -181,6 +193,8 @@ fn bore_one(
     b: &mut PathBuilder,
     req: &BoreRequest<'_>,
     hole: Hole,
+    start_z: f64,
+    already_open: bool,
     levels: &[f64],
     tool_r: f64,
     clockwise: bool,
@@ -207,7 +221,7 @@ fn bore_one(
         region: &region,
         allowed: &allowed,
         tool_radius: tool_r,
-        stepdown: req.settings.stepdown.min(-req.depth),
+        stepdown: req.settings.stepdown.min((start_z - req.depth).max(1e-3)),
         ramp_angle_deg: req.ramp_angle_deg,
         mode: req.entry,
         allow_plunge: allows_plunge(&req.material),
@@ -217,17 +231,24 @@ fn bore_one(
     // Recorded before the moves are cut, so the record and the path are the same decision.
     entries.push(crate::entry::EntryRecord::of(&entry_request, &entry_plan, req.depth, req.entry_limit.as_deref()));
 
-    b.hop_to(hole.centre)?;
-    // Descent: the entry planner decided how the cutter gets in, and the bore follows it. A
-    // helix clears the core of the hole on a spiral; a ramp slides down a straight run; a
-    // plunge is the answer when the hole gives the cutter room for neither and the material
-    // allows one — a hole only a hair larger than the cutter, where there is no room for a
-    // spiral or a run, and refusing it was the invariant this branch used to hit.
-    match entry_plan.mode {
-        EntryMode::Helix => entry::helix(b, &entry_plan, 0.0, req.depth)?,
-        EntryMode::Ramp => entry::ramp(b, &entry_plan, 0.0, req.depth)?,
-        EntryMode::Plunge | EntryMode::Auto => {
-            b.feed_to(crate::geom::P3::at(entry_plan.point, req.depth), req.settings.plunge)?;
+    if already_open {
+        // The hole column is already cleared down to `req.depth`: reenter straight to `req.depth`
+        // for wall finish/sizing rather than helixing from Z = 0 through empty air.
+        b.reenter(entry_plan.arrival(), req.depth)?;
+    } else {
+        if start_z < -1e-6 {
+            b.reenter(entry_plan.arrival(), start_z)?;
+        } else {
+            b.hop_to(hole.centre)?;
+        }
+        // Descent: start from `start_z` (`req.reach.surface`, already cleared by facing or a shallower
+        // pocket) instead of cutting empty air from Z = 0.0 down to the bore's mouth.
+        match entry_plan.mode {
+            EntryMode::Helix => entry::helix(b, &entry_plan, start_z, req.depth)?,
+            EntryMode::Ramp => entry::ramp(b, &entry_plan, start_z, req.depth)?,
+            EntryMode::Plunge | EntryMode::Auto => {
+                b.feed_to(crate::geom::P3::at(entry_plan.point, req.depth), req.settings.plunge)?;
+            }
         }
     }
 
@@ -312,11 +333,21 @@ fn cut_ring(b: &mut PathBuilder, centre: P2, radius: f64, z: f64, clockwise: boo
         // A zero-radius ring is the cutter spinning in place: nothing to cut.
         return Ok(());
     }
-    const SEGMENTS: usize = 72;
-    let mut pts = Vec::with_capacity(SEGMENTS + 1);
-    for i in 0..=SEGMENTS {
+    // Adaptive chord density holding <= 0.002 mm sagitta error (16..=72 segments): avoids
+    // emitting 72 tiny 8-micron chords around a 0.10 mm bore orbit while keeping large circles smooth.
+    const SAGITTA_MM: f64 = 0.002;
+    let segments: usize = if r <= SAGITTA_MM * 2.0 {
+        16
+    } else {
+        let half_angle = (1.0 - (SAGITTA_MM / r).min(0.5)).acos();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let n = (std::f64::consts::TAU / (2.0 * half_angle)).ceil() as usize;
+        n.clamp(16, 72)
+    };
+    let mut pts = Vec::with_capacity(segments + 1);
+    for i in 0..=segments {
         #[allow(clippy::cast_precision_loss)]
-        let turn = i as f64 / SEGMENTS as f64;
+        let turn = i as f64 / segments as f64;
         let a = std::f64::consts::TAU * if clockwise { -turn } else { turn };
         pts.push(centre + P2::polar(r, a));
     }
@@ -630,5 +661,27 @@ mod tests {
                 Segment::Rapid { .. } => {}
             }
         }
+    }
+
+    #[test]
+    fn bore_starts_from_reach_surface_instead_of_cutting_air() {
+        let tool = Tool::new("T3", ToolType::Flat, 1.0);
+        let mut settings = Settings::default();
+        settings.stepdown = 0.5;
+        settings.stepover = 0.45;
+        let holes = [Hole { centre: P2::ORIGIN, diameter: 2.2 }];
+
+        let full = plan(&BoreRequest::new("b-full", &tool, settings.clone(), &holes, -10.0)).expect("full bore");
+        let mut from_shelf = BoreRequest::new("b-shelf", &tool, settings, &holes, -10.0);
+        from_shelf.reach.surface = -6.0;
+        let shelf = plan(&from_shelf).expect("shelf bore");
+
+        assert!(
+            shelf.feed_length() < full.feed_length() * 0.55,
+            "starting bore at reach.surface = -6.0 must skip upper 6 mm of air: shelf {:.1} vs full {:.1}",
+            shelf.feed_length(),
+            full.feed_length()
+        );
+        assert!((shelf.min_z() - (-10.0)).abs() < 1e-6, "still reaches floor -10.0: {}", shelf.min_z());
     }
 }

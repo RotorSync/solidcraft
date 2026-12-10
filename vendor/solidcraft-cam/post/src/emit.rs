@@ -541,6 +541,17 @@ impl Emitter {
         }
     }
 
+    /// Lift Z to at least `z` (stock-frame) if Z is unknown or currently below `z`.
+    /// Never descends from a higher clearance (such as `z_change` after a tool change)
+    /// right before a machine-coordinate park.
+    pub fn rapid_z_up(&mut self, z: f64) {
+        let z = self.frame.z(z);
+        if self.z().is_none_or(|p| p < z - AXIS_EPS) {
+            self.push(format!("G0 Z{}", coord(self.air_cut_z(z))));
+            self.set_pos(None, None, Some(z));
+        }
+    }
+
     /// The program text: lines joined with `\n`, trailing newline, no blank tail.
     pub fn finish(mut self) -> String {
         while self.out.last().is_some_and(|l| l.is_empty()) {

@@ -211,6 +211,128 @@ impl StockModel {
         Self::carried_from_cut(&a.field, frame, thickness, mirrors_y, setup)
     }
 
+    /// **4th-axis multi-index stock projection**: build the remaining stock at rotary angle
+    /// `target_a` after replaying every earlier rotary setup `(prev_a, prev_field)`.
+    ///
+    /// Projects every column `(x, y_t)` at `target_a` through the 3D cross-section of the blank
+    /// and every prior setup's cut height-map (rotated around the X rotary axis using the exact
+    /// convention of `cam::face::rotated_body_about`), producing both the remaining top surface
+    /// (`field`) and the remaining bottom extent (`floor`). This lets `cam.plan` plan any number
+    /// of indexed rotary setups (`A0`, `A90`, `A180`, `A270`, or arbitrary angles) without
+    /// re-cutting material already removed at earlier indexes.
+    pub fn carried_from_rotary(
+        job: &crate::cmd::cam::CamJob,
+        prior: &[(f64, Field)],
+        target_a: f64,
+        setup: u8,
+    ) -> Self {
+        let mut out = StockModel::blank_of(job, target_a);
+        if prior.is_empty() {
+            return out;
+        }
+        let size = job.stock_envelope();
+        let thickness = size[2].max(1e-3);
+        let r_env = thickness * 0.5;
+        let is_cyl = !job.is_rotary_bar();
+        let r_cyl = job.stock.size[1].min(job.stock.size[2]) * 0.5;
+        let [ox, oy] = job
+            .setup
+            .rotary
+            .as_ref()
+            .map_or([0.0, 0.0], |r| r.centre);
+        // Rotation parameters `(sin(da), cos(da))` mapping a point in `target_a`'s axis-centered
+        // `(y_t, z_t)` plane back into each earlier setup `prev_a`'s frame (`da = prev_a - target_a`).
+        let rot_prior: Vec<(f64, f64, &Field)> = prior
+            .iter()
+            .map(|(pa, f)| {
+                let (s, c) = (pa - target_a).to_radians().sin_cos();
+                (s, c, f)
+            })
+            .collect();
+
+        let (nx, ny) = (out.field.nx, out.field.ny);
+        let mut floor = Field::at_cell([out.field.width, out.field.height, thickness], out.field.cell_size()[0]);
+        let dz = 0.25_f64;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let nz = ((thickness / dz).ceil() as usize).max(4);
+
+        for j in 0..ny {
+            for i in 0..nx {
+                let cell = j * nx + i;
+                if out.field.material[cell] == 0 {
+                    out.field.depth[cell] = thickness;
+                    floor.depth[cell] = 0.0;
+                    continue;
+                }
+                let [x, y_t] = out.field.cell_centre(i, j);
+                let d_lo = out.field.depth[cell].clamp(0.0, thickness);
+                let d_hi = if is_cyl { thickness } else { (d_lo + out.field.solid).min(thickness) };
+                let mut first_d: Option<f64> = None;
+                let mut last_d: Option<f64> = None;
+
+                for k in 0..=nz {
+                    #[allow(clippy::cast_precision_loss)]
+                    let d_t = d_lo + (d_hi - d_lo) * (k as f64 / nz as f64);
+                    let z_t = r_env - d_t;
+                    if is_cyl {
+                        let (s0, c0) = (-target_a).to_radians().sin_cos();
+                        let y0 = y_t * c0 - z_t * s0 - ox;
+                        let z0 = y_t * s0 + z_t * c0 - oy;
+                        if y0 * y0 + z0 * z0 > (r_cyl + 1e-4) * (r_cyl + 1e-4) {
+                            continue;
+                        }
+                    }
+                    let mut alive = true;
+                    for &(s, c, pf) in &rot_prior {
+                        let y_p = y_t * c - z_t * s;
+                        let z_p = y_t * s + z_t * c;
+                        let d_p = r_env - z_p;
+                        if d_p < 0.0 || d_p > thickness {
+                            continue;
+                        }
+                        let [pcw, pch] = pf.cell_size();
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let pi = (((x + pf.width * 0.5) / pcw).floor().clamp(0.0, (pf.nx.saturating_sub(1)) as f64)) as usize;
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let pj = (((y_p + pf.height * 0.5) / pch).floor().clamp(0.0, (pf.ny.saturating_sub(1)) as f64)) as usize;
+                        let pcell = pj * pf.nx + pi;
+                        if pf.material[pcell] == 0 || d_p < pf.depth[pcell] - 1e-4 {
+                            alive = false;
+                            break;
+                        }
+                    }
+                    if alive {
+                        if first_d.is_none() {
+                            first_d = Some(d_t);
+                        }
+                        last_d = Some(d_t);
+                    }
+                }
+
+                if let (Some(top_d), Some(bot_d)) = (first_d, last_d) {
+                    out.field.depth[cell] = top_d.clamp(0.0, thickness);
+                    floor.depth[cell] = bot_d.clamp(top_d, thickness);
+                } else {
+                    out.field.depth[cell] = thickness;
+                    floor.depth[cell] = 0.0;
+                }
+            }
+        }
+        out.floor = Some(floor);
+        out.origin = StockOrigin::Carried {
+            setup,
+            thickness,
+            words: format!(
+                "4th-axis rotary stock at A{target_a:.0}°, {:.2} × {:.2} × {:.2} mm, projected from {} prior index(es)",
+                size[0],
+                size[1],
+                thickness,
+                prior.len()
+            ),
+        };
+        out
+    }
+
     /// Whether this stock is a previous setup's work rather than a blank.
     pub fn carried(&self) -> bool {
         self.floor.is_some()

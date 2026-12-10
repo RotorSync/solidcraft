@@ -118,7 +118,7 @@ pub fn plan(req: &EntryRequest<'_>) -> Result<EntryPlan> {
         // corkscrewing down at 35°+ in a single turn.
         if let Some(radius) = helix_radius_that_fits(req.allowed, point, clearance, req.tool_radius, req.tool_radius * COMFORTABLE_HELIX_TOOL_FRACTION) {
             let max_angle = req.ramp_angle_deg.max(5.0);
-            let pitch = helix_pitch_for(radius, req.stepdown, max_angle);
+            let pitch = helix_pitch_for(radius, req.tool_radius, req.stepdown, max_angle);
             return Ok(EntryPlan {
                 mode: EntryMode::Helix,
                 point,
@@ -174,7 +174,7 @@ pub fn plan(req: &EntryRequest<'_>) -> Result<EntryPlan> {
     // that had a proper entry changes.
     if try_helix {
         if let Some(radius) = helix_radius_that_fits(req.allowed, point, clearance, req.tool_radius, MIN_HELIX_RADIUS_MM) {
-            let pitch = helix_pitch_for(radius, req.stepdown, req.ramp_angle_deg);
+            let pitch = helix_pitch_for(radius, req.tool_radius, req.stepdown, req.ramp_angle_deg);
             return Ok(EntryPlan {
                 mode: EntryMode::Helix,
                 point,
@@ -288,10 +288,10 @@ fn helix_radius_that_fits(
 /// corkscrew, so its pitch is the one the ramp angle implies (`tau · r · tan(angle)`), floored
 /// so a tiny circle does not become a thousand-move spiral and capped by the stepdown it may
 /// never exceed.
-fn helix_pitch_for(radius: f64, stepdown: f64, ramp_angle_deg: f64) -> f64 {
+fn helix_pitch_for(radius: f64, tool_radius: f64, stepdown: f64, ramp_angle_deg: f64) -> f64 {
     let angle = ramp_angle_deg.clamp(0.5, 45.0).to_radians();
     let from_angle = std::f64::consts::TAU * radius * angle.tan();
-    let floor = (2.0 * radius * MIN_BITE_PER_DIAMETER).max(1e-3);
+    let floor = (2.0 * tool_radius * MIN_BITE_PER_DIAMETER).max(1e-3);
     from_angle.max(floor).min(stepdown)
 }
 

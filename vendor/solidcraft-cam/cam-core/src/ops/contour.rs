@@ -21,7 +21,7 @@ use crate::ops::trace::{lead_in_pieces, lead_out_pieces, Lead, LeadSide};
 use crate::error::{Error, Result};
 use crate::geom::{Prim, P2, P3, Walk, CHORD_TOL};
 use crate::model::{OpType, Operation};
-use crate::ops::{Reach, check, finish_with, z_levels};
+use crate::ops::{Reach, check, finish_with, z_levels_from};
 use crate::region::Region;
 use crate::tool::{Settings, Tool};
 
@@ -204,7 +204,15 @@ pub fn plan(req: &ContourRequest<'_>) -> Result<Operation> {
         )));
     }
 
-    let levels = z_levels(req.depth, settings.stepdown)?;
+    let start_z = if req.reach.surface.is_finite()
+        && req.reach.surface < -1e-6
+        && req.reach.surface > req.depth + 1e-6
+    {
+        req.reach.surface
+    } else {
+        0.0
+    };
+    let levels = z_levels_from(start_z, req.depth, settings.stepdown)?;
     let mut b = PathBuilder::new(settings, req.depth).with_arc_fitting(req.arcs);
     b.retract()?;
 
@@ -317,7 +325,7 @@ pub fn plan(req: &ContourRequest<'_>) -> Result<Operation> {
             .unwrap_or_default();
         let arrive = approach.first().map(Prim::start).unwrap_or(loop_start);
 
-        let mut cut_to = 0.0_f64;
+        let mut cut_to = start_z;
         for (level_idx, z) in levels.iter().enumerate() {
             let is_final = level_idx + 1 == levels.len();
             b.reenter(arrive, cut_to)?;
@@ -1343,5 +1351,24 @@ mod tests {
         // Four levels, so three boundaries between them, and the retract at the end.
         assert_eq!(c.lift, 4, "the lead's own start is not where the lap ends");
         assert!(c.air.is_empty(), "lifts at {:?} undo themselves", c.air);
+    }
+
+    #[test]
+    fn contour_starts_from_reach_surface_instead_of_cutting_air() {
+        let mut tool = crate::tool::Tool::new("T1", crate::tool::ToolType::Flat, 3.175); tool.flute_length = 20.0;
+        let square = Region::rect(crate::geom::Bounds::new(P2::new(-10.0, -10.0), P2::new(10.0, 10.0)));
+        let mut settings = Settings::default();
+        settings.stepdown = 1.0;
+        let full = plan(&ContourRequest::new("c-full", &tool, settings, &square, Side::Outside, -10.0)).expect("full");
+        let mut faced_req = ContourRequest::new("c-faced", &tool, settings, &square, Side::Outside, -10.0);
+        faced_req.reach.surface = -5.0;
+        let faced = plan(&faced_req).expect("faced");
+        assert!((faced.min_z() + 10.0).abs() < 1e-6, "still reaches floor -10");
+        let full_feeds = full.segments.iter().filter(|s| !matches!(s, Segment::Rapid { .. })).count();
+        let faced_feeds = faced.segments.iter().filter(|s| !matches!(s, Segment::Rapid { .. })).count();
+        assert!(
+            faced_feeds < full_feeds * 2 / 3,
+            "starting at surface=-5 should skip the top 5 air passes: faced={faced_feeds}, full={full_feeds}"
+        );
     }
 }

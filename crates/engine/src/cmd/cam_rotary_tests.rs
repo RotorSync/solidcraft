@@ -1297,3 +1297,86 @@ fn the_index_park_height_is_the_profiles_number_and_moving_it_moves_one_word_per
     let text = serde_json::to_string(&page).expect("the sheet");
     assert!(text.contains("G53 G0 Z-5"), "the sheet and the program name one height: {text}");
 }
+
+
+/// `rotary.chuck_clearance` synthesises a `"chuck"` keep-out volume covering the jaws and stub
+/// (`X <= chuck_clearance`), clipping facing passes away from the steel chuck across all indexes
+/// and passing `cam.verify` and `cam.post` cleanly.
+#[test]
+fn rotary_chuck_clearance_protects_chuck_across_all_indexes() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 12, "height": 12}));
+    let body = s.model.state().bodies.first().map(|b| b.name.clone()).expect("a body");
+    s.selection = vec![crate::Sel::Body { name: body }];
+    let created = run(
+        &mut s,
+        "cam.job.create",
+        json!({
+            "machine": "carvera_c1",
+            "material": "delrin",
+            "rotary": {"diameter": 20.0, "length": 44.0, "chuck_clearance": 6.0},
+            "placements": [{"a_deg": 0.0}, {"a_deg": 90.0}, {"a_deg": 180.0}, {"a_deg": 270.0}],
+            "tools": [
+                {"number": 1, "name": "Endmill 3.175", "kind": "flat", "diameter": 3.175, "flutes": 1, "flute_length": 20.0, "overall_length": 40.0, "shank": 3.175, "rpm": 12000, "feed": 800, "plunge": 250, "stepdown": 1.0, "stepover": 1.5}
+            ]
+        }),
+    );
+    let keepouts = created["job"]["keepouts"].as_array().expect("keepouts");
+    assert!(keepouts.iter().any(|k| k["name"] == "chuck"), "chuck keepout synthesized: {created}");
+
+    for setup in 0..4 {
+        let plan = run(&mut s, "cam.plan", json!({"setup": setup}));
+        assert!(plan.get("error").is_none(), "setup {setup} cam.plan failed: {plan}");
+        let acc = run(&mut s, "cam.plan.accept", json!({}));
+        assert!(acc.get("error").is_none(), "setup {setup} cam.plan.accept failed: {acc}");
+    }
+    let ver = run(&mut s, "cam.verify", json!({}));
+    assert_eq!(ver["verdict"], "OK", "4-index cam.plan verify failed: {ver}");
+
+    let path = scratch("rotary-chuck-clearance").join("four.nc");
+    let posted = run(&mut s, "cam.post", json!({"path": path.to_string_lossy()}));
+    assert_eq!(posted["check"]["verdict"], "OK", "post check failed: {posted}");
+    assert_eq!(posted["readback"]["round_trip"], true, "readback failed: {posted}");
+
+    let g = std::fs::read_to_string(&path).expect("program written");
+    let min_x = g
+        .lines()
+        .filter(|l| !l.starts_with('(') && !l.contains("G53"))
+        .filter_map(|l| l.split_whitespace().find_map(|w| w.strip_prefix('X').and_then(|v| v.parse::<f64>().ok())))
+        .fold(f64::INFINITY, f64::min);
+    // Cutter radius is 1.5875 mm and chuck_clearance is 6.0 mm, so tool centre X >= 7.58 mm everywhere.
+    assert!(min_x >= 7.5, "tool entered chuck clearance zone: min_x={min_x:.3}");
+}
+
+/// `circle_of` uses an algebraic Kasa circle fit plus edge-midpoint validation, so unevenly
+/// tessellated split-arc STEP holes are still recognized accurately while D-shaped loops cut by
+/// a straight chord are rejected.
+#[test]
+fn circle_of_recovers_split_arc_holes_and_rejects_d_shapes() {
+    use cam_core::geom::P2;
+    let cx = -6.935;
+    let cy = -1.100;
+    let r = 0.725;
+    // Uneven vertex distribution: 40 points on one half, 8 points on the other half (moves centroid by >0.25 mm!).
+    let mut pts = Vec::new();
+    for i in 0..40 {
+        let a = std::f64::consts::PI * (i as f64 / 40.0);
+        pts.push(P2::new(cx + r * a.cos(), cy + r * a.sin()));
+    }
+    for i in 0..8 {
+        let a = std::f64::consts::PI + std::f64::consts::PI * (i as f64 / 8.0);
+        pts.push(P2::new(cx + r * a.cos(), cy + r * a.sin()));
+    }
+    let hole = super::plan::circle_of(&pts).expect("unevenly tessellated circle must be recognized");
+    assert!((hole.centre.x - cx).abs() < 1e-4, "centre x off: {}", hole.centre.x);
+    assert!((hole.centre.y - cy).abs() < 1e-4, "centre y off: {}", hole.centre.y);
+    assert!((hole.diameter - 2.0 * r).abs() < 1e-4, "diameter off: {}", hole.diameter);
+
+    // D-shape: 300-degree circular arc closed by a single straight chord (no vertices on the chord).
+    let mut dshape = Vec::new();
+    for i in 0..=40 {
+        let a = (30.0_f64 + 300.0 * (i as f64 / 40.0)).to_radians();
+        dshape.push(P2::new(5.5 * a.cos(), 5.5 * a.sin()));
+    }
+    assert!(super::plan::circle_of(&dshape).is_none(), "D-shape with straight chord must be rejected");
+}
