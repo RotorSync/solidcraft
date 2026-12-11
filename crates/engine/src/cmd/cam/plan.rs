@@ -3609,7 +3609,21 @@ pub(super) fn plan_operation(
                 // frame's datum), `skim` is what stands between it and the face, and the floor is
                 // the face itself — both in the stock frame, both negative.
                 let floor = from - skim;
-                let mut req = FaceRequest::new(&id, &job_tool.tool, settings, job.blank_bounds_at(a), floor);
+                let mut face_bounds = job.blank_bounds_at(a);
+                if job.is_rotary()
+                    && let Some(stock_model) = stock
+                    && matches!(stock_model.origin(), crate::cmd::cam_stock::StockOrigin::Carried { .. })
+                    && let Some(active) = stock_model.bounds_above(floor)
+                {
+                    let min_x = face_bounds.min.x.max(active.min.x);
+                    let min_y = face_bounds.min.y.max(active.min.y);
+                    let max_x = face_bounds.max.x.min(active.max.x);
+                    let max_y = face_bounds.max.y.min(active.max.y);
+                    if max_x > min_x + 1e-3 && max_y > min_y + 1e-3 {
+                        face_bounds = cam_core::geom::Bounds { min: P2::new(min_x, min_y), max: P2::new(max_x, max_y) };
+                    }
+                }
+                let mut req = FaceRequest::new(&id, &job_tool.tool, settings, face_bounds, floor);
                 req.from = from;
                 // A facing pass cuts open air on one side: the wall is only the blank's edge, so it
                 // has no gorge for a shank to bear on.
@@ -3623,7 +3637,7 @@ pub(super) fn plan_operation(
                 // the plain raster, byte for byte.
                 if !keepouts.is_empty() {
                     let env = envelope_of(job_tool, &job.machine);
-                    let mut allowed = Region::rect(job.blank_bounds_at(a).inflate(job_tool.tool.diameter / 2.0));
+                    let mut allowed = Region::rect(face_bounds.inflate(job_tool.tool.diameter / 2.0));
                     let mut in_the_way: Vec<String> = Vec::new();
                     for k in &keepouts {
                         let Some(reach) = k.reach_over(&env, floor, from) else { continue };
@@ -3710,7 +3724,7 @@ pub(super) fn plan_operation(
                             if !(d > 1e-6) {
                                 continue;
                             }
-                            let Some(open) = crate::cmd::cam_plan::stock_open_below(job.stock.size, region, stock_model, d) else {
+                            let Some(open) = crate::cmd::cam_plan::stock_open_below(job.stock_envelope(), region, stock_model, d) else {
                                 continue;
                             };
                             if open.area().abs() < 0.15 * full_area {
@@ -3901,7 +3915,22 @@ pub(super) fn plan_operation(
                 // A profile cuts one side of its loop and leaves the other in air: there is no
                 // gorge whose wall a shank could bear on.
                 let contour_surface = match side {
-                    Side::Outside => highest_surface(stock, &outer.inflate(job_tool.tool.diameter + stock_to_leave)),
+                    Side::Outside => {
+                        let mut probe = outer.inflate(job_tool.tool.diameter + stock_to_leave);
+                        if !keepouts.is_empty() {
+                            let env = envelope_of(job_tool, &job.machine);
+                            for k in &keepouts {
+                                let Some(reach) = k.reach_over(&env, -floor, 0.0) else { continue };
+                                let blocker = Region::new(vec![k.footprint(reach + cam_keepout::PLAN_SLOP_MM)]);
+                                if let Ok(diff) = probe.difference(&blocker)
+                                    && !diff.is_empty()
+                                {
+                                    probe = diff;
+                                }
+                            }
+                        }
+                        highest_surface(stock, &probe)
+                    }
                     Side::Inside => highest_surface(stock, outer),
                 };
                 req.reach = Reach { surface: contour_surface, clearance: f64::INFINITY, ..Reach::default() };

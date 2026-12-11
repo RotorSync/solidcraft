@@ -2905,7 +2905,7 @@ fn plan_order(
     let movable: Vec<bool> = ops.iter().map(|o| o.state == "proposed").collect();
     let pass = sequence::sequence_with(
         &rows,
-        job.stock.size,
+        job.stock_envelope(),
         |stock: &mut StockModel, i| {
             let op = &ops[i];
             take_target(stock, job, body, &op.target, &op.motion, op.tool_diameter);

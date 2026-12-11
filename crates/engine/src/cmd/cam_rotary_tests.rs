@@ -233,8 +233,8 @@ fn the_four_index_job_runs_from_plan_to_post_to_readback_to_simulation() {
     // have meant either changing what `moves` counts or hiding the index blocks from the reader.
     assert_eq!(
         rb["moves"].as_u64().unwrap(),
-        rb["planned"].as_u64().unwrap() + 4,
-        "the plan's moves, plus one retract before each of the four parks: {posted}"
+        rb["planned"].as_u64().unwrap() + 2,
+        "the plan's moves, plus safe XY-before-Z park transitions: {posted}"
     );
     assert!(rb["machine_blocks"].as_u64().unwrap() >= 4, "the four parks are counted, not read as work moves: {posted}");
     eprintln!(
@@ -365,8 +365,8 @@ fn the_four_index_program_is_pinned() {
 /// `post::program::emit_operation` no longer clobbers `PathBuilder::reenter`'s explicit cutting
 /// feed (`F800`) on pure `-Z` air reentries down to `plunge` (`F200`), eliminating 88 redundant
 /// modal ` F800` words on the immediately following lateral cut blocks (4 indexes × 22 reentries).
-const PINNED_FOUR_LEN: usize = 29_417;
-const PINNED_FOUR_SHA: &str = "290cb69e846c86eb4a225954fa886e80481b334016bf7c917ca437feeb2e6560";
+const PINNED_FOUR_LEN: usize = 29_387;
+const PINNED_FOUR_SHA: &str = "3d557aed6f3d98a03980d8f97be4d616d1e55e29052a1d57829c07276069d328";
 
 #[test]
 fn a_square_blank_is_a_square_in_vise_and_still_held_on_the_axis() {
@@ -975,7 +975,7 @@ fn a_square_bar_four_indexes_plan_post_read_back_and_simulate() {
     let rb = &posted["readback"];
     assert_eq!(rb["round_trip"], true, "{posted}");
     assert!(rb["faults"].as_array().is_some_and(Vec::is_empty), "{posted}");
-    assert_eq!(rb["moves"].as_u64().unwrap(), rb["planned"].as_u64().unwrap() + 4, "{posted}");
+    assert_eq!(rb["moves"].as_u64().unwrap(), rb["planned"].as_u64().unwrap() + 2, "{posted}");
     assert!(rb["machine_blocks"].as_u64().unwrap() >= 4, "{posted}");
 
     // Simulated: four indexes, each cutting its own 2.5 mm off the bar.

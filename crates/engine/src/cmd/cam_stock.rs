@@ -598,6 +598,45 @@ impl StockModel {
     /// The **highest** surface over a region, mm in the stock frame: the material a cut into that
     /// region starts from, and therefore the worst case for its flute reach. A region with no
     /// cells inside it reads the blank's top, which is the conservative answer.
+    /// XY bounding box of stock cells standing strictly above `floor_z` (stock-frame Z, `<= 0`),
+    /// grown by one cell on each side so edge material is never missed. Returns `None` when no
+    /// cell stands above `floor_z`.
+    pub fn bounds_above(&self, floor_z: f64) -> Option<cam_core::geom::Bounds> {
+        let nx = self.field.nx;
+        let ny = self.field.ny;
+        if nx == 0 || ny == 0 {
+            return None;
+        }
+        let hw = self.field.width / 2.0;
+        let hh = self.field.height / 2.0;
+        let dx = self.field.width / nx as f64;
+        let dy = self.field.height / ny as f64;
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for iy in 0..ny {
+            let y = (iy as f64 + 0.5) * dy - hh;
+            for ix in 0..nx {
+                let z_surf = -self.field.depth[iy * nx + ix].max(0.0);
+                if z_surf > floor_z + 1e-4 {
+                    let x = (ix as f64 + 0.5) * dx - hw;
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        if !min_x.is_finite() {
+            return None;
+        }
+        Some(cam_core::geom::Bounds {
+            min: P2::new((min_x - dx).max(-hw), (min_y - dy).max(-hh)),
+            max: P2::new((max_x + dx).min(hw), (max_y + dy).min(hh)),
+        })
+    }
+
     pub fn highest_surface_in(&self, region: &Region) -> f64 {
         let Some(deepest) = self.least_depth_in(region) else { return 0.0 };
         -deepest

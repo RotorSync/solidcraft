@@ -281,6 +281,95 @@ fn grouped(rows: &[Row], order: &[usize], movable: &[bool]) -> Vec<usize> {
     let mut grouped = stream.into_iter();
     order.iter().map(|&row| if may(row) { grouped.next().unwrap_or(row) } else { row }).collect()
 }
+fn permute_indices(k: usize, out: &mut Vec<Vec<usize>>) {
+    let mut cur: Vec<usize> = (0..k).collect();
+    fn heap(n: usize, a: &mut [usize], out: &mut Vec<Vec<usize>>) {
+        if n == 1 {
+            out.push(a.to_vec());
+            return;
+        }
+        for i in 0..n {
+            heap(n - 1, a, out);
+            if n % 2 == 0 {
+                a.swap(i, n - 1);
+            } else {
+                a.swap(0, n - 1);
+            }
+        }
+    }
+    heap(k, &mut cur, out);
+}
+
+/// Candidate grouped orders: first the stable first-seen tool-group order (matching [`grouped`]),
+/// followed by alternative tool-group permutations (when there are at most 5 distinct tool groups)
+/// so a shallow small-tool feature ahead of a larger rougher never prevents a valid widest-first
+/// grouping from being found.
+fn grouped_candidates(rows: &[Row], order: &[usize], movable: &[bool]) -> Vec<Vec<usize>> {
+    let primary = grouped(rows, order, movable);
+    let may = |r: usize| movable.get(r).copied().unwrap_or(true);
+    let mut partner: Vec<Option<usize>> = vec![None; order.len()];
+    for (at, &row) in order.iter().enumerate() {
+        if let Some(anchor) = rows[row].after
+            && let Some(anchor_at) = order.iter().position(|&r| r == anchor)
+            && anchor_at < at
+            && may(row)
+            && may(anchor)
+        {
+            partner[at] = Some(anchor_at);
+        }
+    }
+    let mut groups: Vec<(i64, Vec<usize>)> = Vec::new();
+    for (at, &row) in order.iter().enumerate() {
+        if !may(row) || partner[at].is_some() {
+            continue;
+        }
+        let mut unit = vec![row];
+        unit.extend(order.iter().enumerate().filter(|(q, _)| partner[*q] == Some(at)).map(|(_, r)| *r));
+        let tool = rows[row].tool;
+        match groups.iter_mut().find(|(t, _)| *t == tool) {
+            Some((_, list)) => list.extend(unit),
+            None => groups.push((tool, unit)),
+        }
+    }
+    let mut out = vec![primary];
+    if groups.len() <= 1 || groups.len() > 5 {
+        return out;
+    }
+    let first_release_pos = order.iter().position(|&r| rows[r].release);
+    let is_post_release_deburr = |row: usize| -> bool {
+        rows[row].deburr
+            && first_release_pos.is_some_and(|rp| {
+                order.iter().position(|&r| r == row).is_some_and(|p| p > rp)
+            })
+    };
+    let mut perms = Vec::new();
+    permute_indices(groups.len(), &mut perms);
+    for perm in perms {
+        let mut stream: Vec<usize> = Vec::with_capacity(order.len());
+        let mut releasing: Vec<usize> = Vec::new();
+        let mut post_release: Vec<usize> = Vec::new();
+        for &gi in &perm {
+            for &row in &groups[gi].1 {
+                if rows[row].release {
+                    releasing.push(row);
+                } else if is_post_release_deburr(row) {
+                    post_release.push(row);
+                } else {
+                    stream.push(row);
+                }
+            }
+        }
+        stream.extend(releasing);
+        stream.extend(post_release);
+        let mut it = stream.into_iter();
+        let cand: Vec<usize> = order.iter().map(|&row| if may(row) { it.next().unwrap_or(row) } else { row }).collect();
+        if !out.contains(&cand) {
+            out.push(cand);
+        }
+    }
+    out
+}
+
 
 /// **The pass.** Hand it the rows in the order they were planned, the blank, and a way to apply
 /// one row's cut; it answers with the order the program should run and what that costs.
@@ -320,36 +409,59 @@ pub fn sequence_with(rows: &[Row], blank: [f64; 3], mut advance: impl FnMut(&mut
     if n < 3 || movable.iter().filter(|m| **m).count() < 2 {
         return order;
     }
-    let candidate = grouped(rows, &before, movable);
-    if candidate == before {
-        // Already one block per cutter: nothing to save, nothing to prove.
+    let candidates = grouped_candidates(rows, &before, movable);
+    let Some(first_candidate) = candidates.first() else {
+        return order;
+    };
+    if *first_candidate == before {
+        // Already one block per cutter (and release cut last): nothing to move.
         return order;
     }
     // What each row meets as it was planned. This is the reading every candidate order is held
     // to; it is the same model `cam.plan` measured the rows against and the same one
     // `cam.plan.accept` advances when it plans them again.
     let planned = walk(n, &before, blank, &mut advance);
-    // The candidate, compared as it runs: the first cell whose material moved is the refusal.
-    let mut stock = StockModel::blank(blank);
-    let mut last: Vec<Option<usize>> = vec![None; stock.field().depth.len()];
-    for &row in &candidate {
-        let before_cells = stock.field().depth.clone();
-        advance(&mut stock, row);
-        let cut = Cut::of(&before_cells, &stock.field().depth);
-        if let Some(refusal) = differs(rows, &planned[row], &cut, row, &stock, &last, &planned) {
-            order.refused = Some(refusal);
-            // A refusal is not a partial reorder: the caller keeps its own order.
-            order.changes_after = order.changes_before;
+    let mut first_refusal: Option<Refusal> = None;
+    for (ci, candidate) in candidates.into_iter().enumerate() {
+        if candidate == before {
+            continue;
+        }
+        let changes = tool_changes(candidate.iter().map(|&i| rows[i].tool));
+        // Primary (`ci == 0`) is always tried (e.g. moving a release cut to the end); fallback
+        // tool-group permutations are only taken when they strictly reduce tool changes.
+        if ci > 0 && changes >= order.changes_before {
+            continue;
+        }
+        // The candidate, compared as it runs: the first cell whose material moved is the refusal.
+        let mut stock = StockModel::blank(blank);
+        let mut last: Vec<Option<usize>> = vec![None; stock.field().depth.len()];
+        let mut failed: Option<Refusal> = None;
+        for &row in &candidate {
+            let before_cells = stock.field().depth.clone();
+            advance(&mut stock, row);
+            let cut = Cut::of(&before_cells, &stock.field().depth);
+            if let Some(refusal) = differs(rows, &planned[row], &cut, row, &stock, &last, &planned) {
+                failed = Some(refusal);
+                break;
+            }
+            for (cell, _, _) in &cut.cells {
+                last[*cell] = Some(row);
+            }
+        }
+        if let Some(refusal) = failed {
+            if first_refusal.is_none() {
+                first_refusal = Some(refusal);
+            }
+        } else {
+            order.after = candidate.iter().map(|&i| rows[i].id.clone()).collect();
+            order.changes_after = changes;
+            order.moved = order.after != order.before;
             return order;
         }
-        for (cell, _, _) in &cut.cells {
-            last[*cell] = Some(row);
-        }
     }
-    let after: Vec<usize> = candidate;
-    order.after = after.iter().map(|&i| rows[i].id.clone()).collect();
-    order.changes_after = tool_changes(after.iter().map(|&i| rows[i].tool));
-    order.moved = order.after != order.before;
+    order.refused = first_refusal;
+    // A refusal is not a partial reorder: the caller keeps its own order.
+    order.changes_after = order.changes_before;
     order
 }
 

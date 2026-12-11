@@ -303,6 +303,11 @@ pub struct Emitter {
     /// says `M4`. It is the document's fact, not the dialect's, so it lives on the one emitter
     /// both dialects share.
     clockwise: bool,
+    /// True immediately after a machine-coordinate park (`G53 G0 Z-3`) or an ATC `M6` tool change,
+    /// where the spindle is already at the top of machine travel while XY in the work frame is
+    /// unknown. The next `rapid_to` must traverse XY first (always naming both X and Y) before
+    /// descending Z, rather than dropping Z to `safe_z` at the park/tool-rack XY.
+    parked_high: bool,
 }
 
 impl Emitter {
@@ -318,6 +323,7 @@ impl Emitter {
             safe_z: frame.z(safe_z),
             z_lift: 0.0,
             clockwise: true,
+            parked_high: false,
         }
     }
 
@@ -364,6 +370,29 @@ impl Emitter {
     pub fn forget_position(&mut self) {
         self.cur = None;
         self.rate = None;
+        self.parked_high = false;
+    }
+
+    /// Forget XY/Z after a machine-coordinate Z-park (`G53 G0 Z-3`) or an ATC `M6` cycle that
+    /// leaves the spindle at the top of machine travel. The next `rapid_to` will traverse XY first
+    /// (always emitting both X and Y) while staying at machine park Z, and descend Z only after XY
+    /// is over the target.
+    /// Forget modal XY (and feed rate) after a tool change while keeping modal Z intact so
+    /// 3-axis programs keep their single-block approach while never omitting an X or Y word that
+    /// happened to match the previous operation's final coordinate before `M6`.
+    pub fn forget_xy(&mut self) {
+        if let Some(p) = &mut self.cur {
+            p.x = None;
+            p.y = None;
+        }
+        self.rate = None;
+        self.parked_high = false;
+    }
+
+    pub fn forget_xy_at_park(&mut self) {
+        self.cur = None;
+        self.rate = None;
+        self.parked_high = true;
     }
 
     /// The modal Z, in work coordinates, if the program has commanded one.
@@ -436,6 +465,20 @@ impl Emitter {
     /// unknown -- the move is split: lift to `safe_z`, traverse, then descend.
     pub fn rapid_to(&mut self, to: [f64; 3]) {
         let t = self.frame.point(to);
+        if self.parked_high {
+            self.parked_high = false;
+            let across = self.axis_words(Some(t[0]), Some(t[1]), None);
+            if !across.is_empty() {
+                self.push(format!("G0{across}"));
+                self.set_pos(Some(t[0]), Some(t[1]), None);
+            }
+            let down = self.axis_words(None, None, Some(t[2]));
+            if !down.is_empty() {
+                self.push(format!("G0{down}"));
+                self.set_pos(None, None, Some(t[2]));
+            }
+            return;
+        }
         let cur = self.cur;
         let xy_changed = match (cur.and_then(|p| p.x), cur.and_then(|p| p.y)) {
             (Some(px), Some(py)) => (px - t[0]).abs() > AXIS_EPS || (py - t[1]).abs() > AXIS_EPS,
@@ -476,6 +519,7 @@ impl Emitter {
 
     /// A linear feed move already in the **work** frame.
     pub fn feed_to_work(&mut self, p: [f64; 3], rate: f64) {
+        self.parked_high = false;
         let words = self.axis_words(Some(p[0]), Some(p[1]), Some(p[2]));
         let f = if self.rate.is_none_or(|r| (r - rate).abs() > RATE_EPS) {
             Some(feed(rate))
@@ -534,6 +578,7 @@ impl Emitter {
 
     /// A bare Z rapid to a **stock-frame** height, for clearance heights the planner does not own.
     pub fn rapid_z(&mut self, z: f64) {
+        self.parked_high = false;
         let z = self.frame.z(z);
         if self.z().is_none_or(|p| (p - z).abs() > AXIS_EPS) {
             self.push(format!("G0 Z{}", coord(self.air_cut_z(z))));
@@ -545,6 +590,9 @@ impl Emitter {
     /// Never descends from a higher clearance (such as `z_change` after a tool change)
     /// right before a machine-coordinate park.
     pub fn rapid_z_up(&mut self, z: f64) {
+        if self.parked_high {
+            return;
+        }
         let z = self.frame.z(z);
         if self.z().is_none_or(|p| p < z - AXIS_EPS) {
             self.push(format!("G0 Z{}", coord(self.air_cut_z(z))));

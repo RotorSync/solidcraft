@@ -744,7 +744,7 @@ pub fn round_trip(post: &Posted, rb: &Readback) -> Trip {
                             Some(b) => split_ok(b, here, target, safe),
                             // A block with no known start is the first of the program, and the
                             // emitter split it because it did not know where the tool was either.
-                            None => here[2] >= post.work_z(safe) - POS_TOL_MM,
+                            None => here[2] >= safe - POS_TOL_MM,
                         };
                         if !ok || extras > 2 {
                             trip.faults.push(format!(

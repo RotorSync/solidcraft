@@ -137,7 +137,7 @@ pub(crate) fn program(
             })?;
 
         if loaded != Some(op.tool.as_str()) {
-            tool_change(&mut em, style, tool, &mut loaded_collet)?;
+            tool_change(&mut em, style, tool, &mut loaded_collet, job.rotary.is_some())?;
             loaded = Some(op.tool.as_str());
         }
         // The line an operator `goto`s to resume this operation mid-cut: pause, jog Z up, MDI
@@ -291,7 +291,7 @@ fn index_rotation(em: &mut Emitter, style: &Style, rotary: &crate::model::Rotary
     em.push(format!("G53 G0 Z{}", coord(rotary.park_z)));
     em.push(format!("G53 G0 Y{}", coord(rotary.safe_y)));
     em.push(format!("G0 {}{}", rotary.axis, coord(a)));
-    em.forget_position();
+    em.forget_xy_at_park();
     Ok(())
 }
 
@@ -485,7 +485,7 @@ fn header(job: &Toolpath, post_name: &str, air_cut: Option<f64>, notes: &[String
 /// `issueColletChangeOnShankSizeChange`: `S` stops the machine for a manual collet swap, so it is
 /// not written for the first tool of a program (the operator fits that collet when they load the
 /// rack) nor for a run of tools on one shank.
-fn tool_change(em: &mut Emitter, style: &Style, tool: &Tool, loaded_collet: &mut Option<u32>) -> Result<(), PostError> {
+fn tool_change(em: &mut Emitter, style: &Style, tool: &Tool, loaded_collet: &mut Option<u32>, is_rotary: bool) -> Result<(), PostError> {
     let slot = tool.slot().ok_or_else(|| PostError::BadToolId(tool.id.clone()))?;
     em.rapid_z(style.z_change);
     em.spindle_off(style.dwell_word, style.dwell_s);
@@ -526,6 +526,7 @@ fn tool_change(em: &mut Emitter, style: &Style, tool: &Tool, loaded_collet: &mut
         ));
         *loaded_collet = wanted;
         em.push(format!("M6 T{slot}"));
+        if is_rotary { em.forget_xy_at_park(); } else { em.forget_xy(); }
         em.spindle_on(tool.rpm(), style.dwell_word, style.dwell_s);
         return Ok(());
     }
@@ -534,6 +535,7 @@ fn tool_change(em: &mut Emitter, style: &Style, tool: &Tool, loaded_collet: &mut
         _ => String::new(),
     };
     em.push(format!("M6 T{slot}{operand}"));
+    if is_rotary { em.forget_xy_at_park(); } else { em.forget_xy(); }
     // The spindle holds this tool's collet once the change has run; a tool whose shank is
     // unknown leaves the collet unknown, so the next change cannot claim it already matches.
     *loaded_collet = wanted;
