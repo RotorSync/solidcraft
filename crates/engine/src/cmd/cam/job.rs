@@ -731,7 +731,8 @@ pub(crate) fn job_create(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 if !keepouts.iter().any(|k| k.name.eq_ignore_ascii_case("chuck")) {
                     let half_len = size[0] / 2.0;
-                    let axis_z = -size[2] / 2.0 + r.centre[1];
+                    let env_z = size[1].max(size[2]);
+                    let axis_z = -env_z / 2.0 + r.centre[1];
                     let chuck_r = (r.max_diameter / 2.0).min(28.0);
                     keepouts.push(solidcraft_doc::cam::CamKeepOut {
                         name: "chuck".to_string(),

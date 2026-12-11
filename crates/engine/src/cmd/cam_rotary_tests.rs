@@ -1380,3 +1380,42 @@ fn circle_of_recovers_split_arc_holes_and_rejects_d_shapes() {
     }
     assert!(super::plan::circle_of(&dshape).is_none(), "D-shape with straight chord must be rejected");
 }
+
+
+/// A rectangular rotary bar (`20 × 9.45 × 30 mm`) has a different standing top (`blank_top_at`)
+/// at A0/A180 than at A90/A270, and its Z-frame depth is `stock_envelope()[2]` (20 mm), not
+/// `stock.size[2]` (9.45 mm). Multi-index `cam.plan` + `cam.verify` + `cam.post` must handle
+/// `part_offset`, `chuck_clearance`, and all 4 indexes cleanly without false stock-bottom errors.
+#[test]
+fn rotary_rect_bar_multi_index_plans_and_verifies_cleanly() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 18, "width": 12, "height": 7.6}));
+    let body = s.model.state().bodies.first().map(|b| b.name.clone()).expect("a body");
+    s.selection = vec![crate::Sel::Body { name: body }];
+    run(
+        &mut s,
+        "cam.job.create",
+        json!({
+            "machine": "carvera_c1",
+            "material": "cpvc",
+            "rotary": {"shape": "rect", "width": 20.0, "height": 9.45, "length": 30.0, "chuck_clearance": 4.5},
+            "part_offset": [3.0, 0.0, 0.0],
+            "placements": [{"a_deg": 0.0}, {"a_deg": 90.0}, {"a_deg": 270.0}, {"a_deg": 180.0}],
+            "tools": [
+                {"number": 1, "name": "Spiral O 3.175x25", "kind": "flat", "diameter": 3.175, "flutes": 1, "flute_length": 25.0, "overall_length": 42.0, "shank": 3.175, "rpm": 12000, "feed": 1030, "plunge": 300, "stepdown": 1.0, "stepover": 0.45}
+            ]
+        }),
+    );
+    for setup in 0..4 {
+        let plan = run(&mut s, "cam.plan", json!({"setup": setup}));
+        assert!(plan.get("error").is_none(), "setup {setup} cam.plan failed: {plan}");
+        let acc = run(&mut s, "cam.plan.accept", json!({}));
+        assert!(acc.get("error").is_none(), "setup {setup} cam.plan.accept failed: {acc}");
+    }
+    let ver = run(&mut s, "cam.verify", json!({}));
+    assert_eq!(ver["verdict"], "OK", "rect bar 4-index verify failed: {ver}");
+    let path = scratch("rotary-rect-bar").join("rect.nc");
+    let posted = run(&mut s, "cam.post", json!({"path": path.to_string_lossy()}));
+    assert_eq!(posted["check"]["verdict"], "OK", "post check failed: {posted}");
+    assert_eq!(posted["readback"]["round_trip"], true, "readback failed: {posted}");
+}

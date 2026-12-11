@@ -2080,7 +2080,7 @@ pub(crate) fn check_job(profile: &MachineProfile, job: &CamJob) -> machine::Chec
     }
     profile.check_clearance(job.settings.safe_z)?;
     profile.check_clearance(job.settings.retract_z)?;
-    profile.check_plan(job.deepest(), job.stock.size[2])
+    profile.check_plan(job.deepest(), job.stock_envelope()[2])
 }
 
 /// How an arc is chorded for a viewer: the middle of the circle between two angles.

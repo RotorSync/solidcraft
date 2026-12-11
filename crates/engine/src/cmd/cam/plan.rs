@@ -2702,7 +2702,7 @@ pub(super) fn plan_operation(
         // What the machine allows, in its own words: a floor below the stock's bottom names
         // `stock.size[2]`, and past the Z travel names `envelope.z_check`.
         if !pending_rest {
-            job.machine.check_depth(depth, job.stock.size[2]).map_err(|v| bad(cmd, v.to_string()))?;
+            job.machine.check_depth(depth, job.stock_envelope()[2]).map_err(|v| bad(cmd, v.to_string()))?;
         }
         depth
     };
@@ -3111,7 +3111,7 @@ pub(super) fn plan_operation(
     if derived {
         let cut_region = picked.as_ref().map_or(face_region, |s| &s.area);
         if let Some(d) = derived_depth(job_tool, spec, cut_region) {
-            job.machine.check_depth(d, job.stock.size[2]).map_err(|v| bad(cmd, format!("`{id}`: {v}")))?;
+            job.machine.check_depth(d, job.stock_envelope()[2]).map_err(|v| bad(cmd, format!("`{id}`: {v}")))?;
             floor = floor.max(d);
         }
     }
@@ -3132,7 +3132,7 @@ pub(super) fn plan_operation(
     // threshold deliberately left behind. The sentence is the placement's note, so it reaches the
     // operation's row in `cam.job`, the setup sheet and the plan — one reading, three places.
     if let Some(r) = &rest {
-        job.machine.check_depth(r.floor, job.stock.size[2]).map_err(|v| bad(cmd, format!("`{id}`: {v}")))?;
+        job.machine.check_depth(r.floor, job.stock_envelope()[2]).map_err(|v| bad(cmd, format!("`{id}`: {v}")))?;
         floor = r.floor;
         // The sentence is written before the program exists, so it is replaced once the program
         // has been measured: it quotes how far the descents travel, and only the built motion can
@@ -3626,7 +3626,7 @@ pub(super) fn plan_operation(
                     let mut allowed = Region::rect(job.blank_bounds_at(a).inflate(job_tool.tool.diameter / 2.0));
                     let mut in_the_way: Vec<String> = Vec::new();
                     for k in &keepouts {
-                        let Some(reach) = k.reach_over(&env, -skim, 0.0) else { continue };
+                        let Some(reach) = k.reach_over(&env, floor, from) else { continue };
                         // Plus the planning slop, for the same reason as `cam_keepout::clip`: the
                         // raster is built by offsetting this boundary, and the offset rounds.
                         let blocked = Region::new(vec![k.footprint(reach + cam_keepout::PLAN_SLOP_MM)]);
@@ -3696,7 +3696,7 @@ pub(super) fn plan_operation(
                     let full_area = region.area().abs();
                     // Only clip intermediate Z levels when the pocket is genuinely cutting new
                     // depth (not a repeat/spring pass whose floor is already cleared in stock).
-                    let floor_open = crate::cmd::cam_plan::stock_open_below(job.stock.size, region, stock_model, floor)
+                    let floor_open = crate::cmd::cam_plan::stock_open_below(job.stock_envelope(), region, stock_model, floor)
                         .map_or(0.0, |o| o.area().abs());
                     let start_z = if surf.is_finite() && surf < -1e-6 && surf > -floor + 1e-6 { surf } else { 0.0 };
                     if floor_open < 0.85 * full_area
@@ -4312,7 +4312,7 @@ pub(super) fn plan_operation(
                                 reach: Reach {
                                     surface: highest_surface_under(stock, holes.iter().map(|h| h.centre)),
                                     clearance: 0.0,
-                                    bottom: material_floor(part, &holes, job.stock.size[2]),
+                                    bottom: material_floor(part, &holes, job.stock_envelope()[2]),
                                 },
                             };
                             let out = cam_core::ops::orbit::plan(&req).map_err(|e| bad(cmd, e.to_string()))?;
@@ -4335,7 +4335,7 @@ pub(super) fn plan_operation(
                     req.reach = Reach {
                         surface: highest_surface_under(stock, holes.iter().map(|h| h.centre)),
                         clearance: 0.0,
-                        bottom: material_floor(part, &holes, job.stock.size[2]),
+                        bottom: material_floor(part, &holes, job.stock_envelope()[2]),
                     };
                             cam_core::ops::drill::plan(&req)
                         }
@@ -4393,7 +4393,7 @@ pub(super) fn plan_operation(
                 req.reach = Reach {
                     surface: if bore_surface.is_finite() { bore_surface } else { 0.0 },
                     clearance: shank_room(&holes, &job_tool.tool),
-                    bottom: material_floor(part, &holes, job.stock.size[2]),
+                    bottom: material_floor(part, &holes, job.stock_envelope()[2]),
                 };
                 req.material = job.material.clone();
                 req.radial_stock = stock_to_leave;
@@ -4541,7 +4541,7 @@ pub(super) fn plan_operation(
                             id: format!("loop-{ord}"),
                             rim: pts.to_vec(),
                             above: face_z,
-                            below: face_z - job.stock.size[2],
+                            below: face_z - job.stock_envelope()[2],
                             dihedral_deg: 90.0,
                             material: if hole {
                                 crate::cmd::cam_edges::Material::Outside
@@ -4828,7 +4828,7 @@ pub(super) fn plan_operation(
             // reaches past the stock or the machine's Z travel never becomes part of the job. The
             // refusal names the operation as well as the two numbers, because the row that asked
             // for the cut is the row the operator has to change.
-            job.machine.check_plan(operation.min_z(), job.stock.size[2]).map_err(|v| bad(cmd, format!("`{id}`: {v}")))?;
+            job.machine.check_plan(operation.min_z(), job.stock_envelope()[2]).map_err(|v| bad(cmd, format!("`{id}`: {v}")))?;
             // And it is checked against the region it was planned from. The planners build every
             // path by offsetting that area inwards by the cutter radius, so this is a promise they
             // keep by construction; saying it with the plan in hand is what turns "the cutter stays
@@ -5643,7 +5643,7 @@ pub(super) fn bed_hole_drills(job: &CamJob, spec: &solidcraft_doc::cam::CamOpera
                 format!("hole {} has a depth of {depth} mm: a floor is a positive number of millimetres below the top of the stock", hole.id),
             ));
         }
-        job.machine.check_depth(depth, job.stock.size[2]).map_err(|v| bad(cmd, format!("hole {}: {v}", hole.id)))?;
+        job.machine.check_depth(depth, job.stock_envelope()[2]).map_err(|v| bad(cmd, format!("hole {}: {v}", hole.id)))?;
         resolved.push(PlacedBedHole {
             id: hole.id.clone(),
             // The plate's own frame (front-left corner) into the job's (X and Y on the blank's

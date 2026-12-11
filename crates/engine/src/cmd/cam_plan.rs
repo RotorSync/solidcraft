@@ -399,7 +399,7 @@ pub struct OutlineStep {
 #[derive(Clone, Debug)]
 pub enum Target {
     /// The blank's top, across the whole blank footprint.
-    Face { skim: f64, area: f64 },
+    Face { skim: f64, floor: f64, area: f64 },
     /// The face's round holes of one size and one floor.
     Drill { loops: Vec<u64>, holes: Vec<Hole>, depth: f64, through: bool },
     /// One closed pocket of the face, by loop ordinal.
@@ -724,7 +724,7 @@ fn take_target(
     match target {
         // A facing pass skims the **whole blank**, not the machined face's boundary: the holes in
         // the face are holes in the part, and the pass goes straight over them.
-        Target::Face { skim, .. } => stock.cut_region(&Region::rect(job.stock.xy_bounds()), skim.abs()),
+        Target::Face { floor, .. } => stock.cut_region(&Region::rect(job.stock.xy_bounds()), floor.abs()),
         Target::Drill { holes, depth, .. } | Target::Bore { holes, depth, .. } => {
             for hole in holes {
                 stock.cut_disc(hole.centre, hole.diameter / 2.0, *depth);
@@ -3994,12 +3994,17 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
     };
     let safe_face_z = rotary_part_top_z.map_or(job.face_z, |top_z| job.face_z.max(top_z));
     let face_clamped_above_face = job.is_rotary() && job.face_z < safe_face_z - TOP_EPS;
+    let bar_top = if job.is_rotary() {
+        job.blank_top_at(job.setup.index_of(usize::from(site)))
+    } else {
+        0.0
+    };
     let facing_skim = {
         let seat = crate::cmd::cam::part_offset_of(job, site).get(2).copied().unwrap_or(0.0);
         let over = job.stock.size[2] - job.part_size[2] - seat;
         if job.is_rotary() {
-            let need = (-safe_face_z).max(0.0);
-            let already = (-stock.highest_surface_in(&job.region)).max(0.0);
+            let need = (bar_top - safe_face_z).max(0.0);
+            let already = (bar_top - stock.highest_surface_in(&job.region)).max(0.0);
             if need > already + TOP_EPS { need } else { 0.0 }
         } else if over > TOP_EPS {
             over
@@ -4017,6 +4022,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                     op: "face".to_string(),
                     tool: Some(tool.number),
                     skim: Some(skim),
+                    setup: site,
                     ..CamOperation::default()
                 };
                 // An operator's own choice is kept: a replan re-derives around it.
@@ -4035,7 +4041,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                         push_op(&mut ops, &mut stock, job, part_body, PlanOp {
                             alternatives,
                             spec: spec.clone(),
-                            target: Target::Face { skim, area: face_area },
+                            target: Target::Face { skim, floor: (-bar_top + skim).max(0.0), area: face_area },
                             surface: 0.0,
                             tool_source: source,
                             tool_name: mounted.name.clone(),
@@ -4403,7 +4409,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
         let mut hole_note: Option<String> = None;
         let floor = if carried {
             let left = stock.most_material_under(std::iter::once((centre, hole.diameter / 2.0)));
-            let wanted = through_depth(job.stock.size[2], floor.depth, floor.through);
+            let wanted = through_depth(job.stock_envelope()[2], floor.depth, floor.through);
             // **Never shallower than the opening's own floor.** The check reads a hole against the
             // part's underside at its rim — the layer of part material the opening has to come out
             // of — so a row that stops at the material the flip left reads short whenever part
@@ -4509,7 +4515,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                     why: no_bit_why(job, hole), ..PlanSkip::plain() });
                 continue;
             };
-            let depth = through_depth(job.stock.size[2], floor.depth, floor.through);
+            let depth = through_depth(job.stock_envelope()[2], floor.depth, floor.through);
             let centre = P2::new(hole.centre.x, hole.centre.y);
             // A stated hole — a countersink's neck — has **no loop to clear as a pocket**: the
             // design draws that bore as a cylinder face, so there is no mouth on this face for a
@@ -4596,7 +4602,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
             };
             // Too tight to pocket: bore it. Grouped with the other holes this cutter can bore, so
             // one operation covers a pattern of same-size holes.
-            let bore_depth = through_depth(job.stock.size[2], floor.depth, floor.through);
+            let bore_depth = through_depth(job.stock_envelope()[2], floor.depth, floor.through);
             let stated = index.is_none();
             let key = (mill.number, (bore_depth * 1000.0).round() as i64, (hole.diameter * 1000.0).round() as i64, "bore", stated);
             let advice = bore_advice(hole.diameter, mill);
@@ -4629,7 +4635,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
             }
             continue;
         };
-        let depth = through_depth(job.stock.size[2], floor.depth, floor.through);
+        let depth = through_depth(job.stock_envelope()[2], floor.depth, floor.through);
         let stated = index.is_none();
         let key = (bit.number, (depth * 1000.0).round() as i64, (hole.diameter * 1000.0).round() as i64, "drill", stated);
         match groups.iter_mut().find(|g| g.key == key) {
@@ -4825,7 +4831,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
             id: format!("plan-{}-drill", ops.len() + 1),
             op: "drill".to_string(),
             hole_diameter: Some((hole.diameter * 1000.0).round() / 1000.0),
-            depth: Some(through_depth(job.stock.size[2], floor.depth, floor.through)),
+            depth: Some(through_depth(job.stock_envelope()[2], floor.depth, floor.through)),
             ..CamOperation::default()
         };
         if state_of(job, &drill_spec) != "proposed" {
@@ -5576,7 +5582,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                         .then_some((-deepest_rim).min(global_floor))
                 })
                 .unwrap_or(global_floor);
-            let depth = through_depth(job.stock.size[2], floor, true);
+            let depth = through_depth(job.stock_envelope()[2], floor, true);
             let diameter = 2.0 * open.radius;
             let feature = format!(
                 "the {} opening at ({:.2}, {:.2}) — a hole right through the part",
@@ -6300,7 +6306,7 @@ fn reconcile_open_columns(
     // The part's own underside in this setup's frame — the same seat the through pass reads.
     let seat = crate::cmd::cam::part_offset_of(job, site).get(2).copied().unwrap_or(0.0);
     let floor = (job.stock.size[2] - seat).max(0.0);
-    let depth = through_depth(job.stock.size[2], floor, true);
+    let depth = through_depth(job.stock_envelope()[2], floor, true);
     // Outer boundaries and the islands inside them: a surplus place with material standing in the
     // middle of it is a ring, and the island is part, not surplus.
     let mut outer: Vec<(Vec<P2>, f64, bool)> = Vec::new();
@@ -8936,7 +8942,7 @@ fn level_holes(
         }) {
             continue;
         }
-        let Some(floor) = surface.and_then(|sf| level_floor(sf, job.stock.size[2], face_z, &hole, points)) else {
+        let Some(floor) = surface.and_then(|sf| level_floor(sf, job.stock_envelope()[2], face_z, &hole, points)) else {
             continue;
         };
         // **A hole setup A already opened is not cut again**, and a level is the easiest place to
@@ -8978,7 +8984,7 @@ fn level_holes(
             }
         }
         let mut carried_note: Option<String> = None;
-        let depth = through_depth(job.stock.size[2], floor.depth, floor.through);
+        let depth = through_depth(job.stock_envelope()[2], floor.depth, floor.through);
         // **A hole A only started is cut to the material that stands, plus the cleanup overlap.**
         // A bore that stopped inside the block leaves a skin from the other side; the row for this
         // setup must cut that skin, not the open air above it. Its depth is the material the flip
@@ -10219,7 +10225,7 @@ impl PlanOp {
         const NO_FLOOR_PHRASE: &str = "no floor of its own";
         let tool = format!("T{} ({} {})", self.spec.tool.unwrap_or_default(), dia_text(self.tool_diameter), self.tool_name);
         let sentence = match &self.target {
-            Target::Face { skim, area } => format!(
+            Target::Face { skim, area, .. } => format!(
                 "the blank's top stands above `{}`'s face {}, so a facing pass takes {:.2} mm off it with {tool} — {:.0} mm² of material over the part, before anything is cut into it",
                 plan.body, plan.face, skim, area
             ),
