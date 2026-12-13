@@ -185,7 +185,7 @@ pub fn sheet_of(
     let operations: Vec<CamSheetOpView> = view
         .operations
         .iter()
-        .filter(|o| o.setup != "b")
+        .filter(|o| job.is_rotary() || o.setup != "b")
         .enumerate()
         .map(|(i, o)| sheet_op(i as u64 + 1, o))
         .collect();
@@ -238,7 +238,7 @@ pub fn sheet_of(
     let (resume, resume_note) = resume_views(job, 0, air.as_ref().map(|a| a.lift_mm), &notes, provenance);
     // Side B is its own page and its own program: the operations that name it, in their order, and
     // the sentences that are the registration for the flip.
-    let second = (job.setup.setup_count() > 1).then(|| {
+    let second = (!job.is_rotary() && job.setup.setup_count() > 1).then(|| {
         let setups = crate::cmd::cam_flip::setup_views(job);
         let side = setups.get(1);
         let ops: Vec<CamSheetOpView> = view

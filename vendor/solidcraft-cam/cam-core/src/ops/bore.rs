@@ -142,9 +142,15 @@ pub fn plan(req: &BoreRequest<'_>) -> Result<Operation> {
         }
     }
 
-    let already_open = req.reach.surface.is_finite() && req.reach.surface <= req.depth + 1e-6;
+    let surface_open = req.reach.surface.is_finite() && req.reach.surface <= req.depth + 1e-6;
+    let already_open = surface_open && req.entry != EntryMode::Helix;
     let start_z = if already_open {
         req.depth
+    } else if surface_open {
+        // Explicit helix requested into a column already opened (e.g. opposing rotary breakthrough):
+        // start the helix ~2.5 stepdowns above target depth so the cutter spirals cleanly through any
+        // flip mismatch or plastic membrane instead of plunging straight down.
+        (req.depth + req.settings.stepdown * 2.5).min(0.0)
     } else if req.reach.surface.is_finite() && req.reach.surface < -1e-6 {
         req.reach.surface
     } else {
@@ -217,11 +223,16 @@ fn bore_one(
     }
     let allowed = region.inflate(-(tool_r + req.radial_stock));
 
+    let entry_stepdown = if already_open {
+        req.settings.stepdown
+    } else {
+        req.settings.stepdown.min((start_z - req.depth).max(1e-3))
+    };
     let entry_request = EntryRequest {
         region: &region,
         allowed: &allowed,
         tool_radius: tool_r,
-        stepdown: req.settings.stepdown.min((start_z - req.depth).max(1e-3)),
+        stepdown: entry_stepdown,
         ramp_angle_deg: req.ramp_angle_deg,
         mode: req.entry,
         allow_plunge: allows_plunge(&req.material),
@@ -232,12 +243,14 @@ fn bore_one(
     entries.push(crate::entry::EntryRecord::of(&entry_request, &entry_plan, req.depth, req.entry_limit.as_deref()));
 
     if already_open {
-        // The hole column is already cleared down to `req.depth`: reenter straight to `req.depth`
-        // for wall finish/sizing rather than helixing from Z = 0 through empty air.
-        b.reenter(entry_plan.arrival(), req.depth)?;
+        // The hole column is already cleared down to `req.depth`: descend cleanly at plunge feed
+        // (never cutting feed) to `req.depth` for wall finish/sizing.
+        b.hop_to(entry_plan.arrival())?;
+        b.feed_to(crate::geom::P3::at(entry_plan.arrival(), req.depth), req.settings.plunge)?;
     } else {
         if start_z < -1e-6 {
-            b.reenter(entry_plan.arrival(), start_z)?;
+            b.hop_to(entry_plan.arrival())?;
+            b.feed_to(crate::geom::P3::at(entry_plan.arrival(), start_z), req.settings.plunge)?;
         } else {
             b.hop_to(hole.centre)?;
         }

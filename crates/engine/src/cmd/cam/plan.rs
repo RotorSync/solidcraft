@@ -1672,24 +1672,25 @@ fn level_apron_inner(
                     if !surface.is_finite() || surface > lower_ceil {
                         continue;
                     }
-                    // Wall-safety guard: never grow overhang into a cell touching any raised wall
-                    // (8-connected), so heightfield quantization never encroaches on a standing wall.
-                    let touches_raised = (-1_isize..=1).any(|dj| {
-                        (-1_isize..=1).any(|di| {
-                            if di == 0 && dj == 0 {
-                                return false;
-                            }
-                            let (nx_i, ny_j) = (i as isize + di, j as isize + dj);
-                            nx_i >= 0
-                                && ny_j >= 0
-                                && (nx_i as usize) < nx
-                                && (ny_j as usize) < ny
-                                && raised[ny_j as usize * nx + nx_i as usize]
-                        })
-                    });
-                    if touches_raised {
-                        continue;
-                    }
+                }
+                // Wall-safety guard (both apron and open-overhang): never grow into a cell touching
+                // any raised wall (8-connected), so heightfield quantization never encroaches on a
+                // standing cylinder, boss, or pocket wall.
+                let touches_raised = (-1_isize..=1).any(|dj| {
+                    (-1_isize..=1).any(|di| {
+                        if di == 0 && dj == 0 {
+                            return false;
+                        }
+                        let (nx_i, ny_j) = (i as isize + di, j as isize + dj);
+                        nx_i >= 0
+                            && ny_j >= 0
+                            && (nx_i as usize) < nx
+                            && (ny_j as usize) < ny
+                            && raised[ny_j as usize * nx + nx_i as usize]
+                    })
+                });
+                if touches_raised {
+                    continue;
                 }
                 next[j * nx + i] = true;
                 grew_any = true;
@@ -1697,23 +1698,36 @@ fn level_apron_inner(
         }
         cur = next;
     }
-    if strictly_lower_only && !grew_any {
-        return None;
+    if !grew_any {
+        return if strictly_lower_only { None } else { Some(region.clone()) };
     }
-    // For `strictly_lower_only`, only return the grown overhang cells (+ 1-cell overlap into `mask`
-    // so Clipper unions seamlessly with `kept` without leaving a pixel seam).
-    let trace_mask = if strictly_lower_only {
-        let mut ov = vec![false; nx * ny];
-        for j in j0..j1 {
-            for i in i0..i1 {
-                let idx = j * nx + i;
-                if cur[idx] && !mask[idx] {
-                    ov[idx] = true;
-                    for (di, dj) in [(-1_isize, 0_isize), (1, 0), (0, -1), (0, 1)] {
-                        let (nx_i, ny_j) = (i as isize + di, j as isize + dj);
-                        if nx_i >= 0 && ny_j >= 0 && (nx_i as usize) < nx && (ny_j as usize) < ny {
-                            let nidx = ny_j as usize * nx + nx_i as usize;
-                            if mask[nidx] {
+    // Preserve exact B-Rep walls of `region`: trace only the grown apron cells (strictly clear of
+    // every raised wall), bridge the pixel seam by +0.02 mm, and union with the exact `region`
+    // when building a full apron (`!strictly_lower_only`). For `strictly_lower_only`, the caller
+    // already unions the returned overhang with `kept`, so include only safe (non-wall-adjacent)
+    // overlap cells into `mask`.
+    let mut ov = vec![false; nx * ny];
+    for j in j0..j1 {
+        for i in i0..i1 {
+            let idx = j * nx + i;
+            if cur[idx] && !mask[idx] {
+                ov[idx] = true;
+                for (di, dj) in [(-1_isize, 0_isize), (1, 0), (0, -1), (0, 1)] {
+                    let (nx_i, ny_j) = (i as isize + di, j as isize + dj);
+                    if nx_i >= 0 && ny_j >= 0 && (nx_i as usize) < nx && (ny_j as usize) < ny {
+                        let nidx = ny_j as usize * nx + nx_i as usize;
+                        if mask[nidx] {
+                            let n_touches_raised = (-1_isize..=1).any(|rdj| {
+                                (-1_isize..=1).any(|rdi| {
+                                    let (rx, ry) = (nx_i + rdi, ny_j + rdj);
+                                    rx >= 0
+                                        && ry >= 0
+                                        && (rx as usize) < nx
+                                        && (ry as usize) < ny
+                                        && raised[ry as usize * nx + rx as usize]
+                                })
+                            });
+                            if !n_touches_raised {
                                 ov[nidx] = true;
                             }
                         }
@@ -1721,15 +1735,22 @@ fn level_apron_inner(
                 }
             }
         }
-        ov
-    } else {
-        cur
-    };
-    let t_outline = std::time::Instant::now();
-    let out = Region::new(crate::cmd::cam_rest::outline(&trace_mask, &field));
-    if out.is_empty() {
-        return None;
     }
+    let t_outline = std::time::Instant::now();
+    let grown_reg = Region::new(crate::cmd::cam_rest::outline(&ov, &field));
+    let out = if strictly_lower_only {
+        if grown_reg.is_empty() { return None; }
+        grown_reg
+    } else if grown_reg.is_empty() {
+        region.clone()
+    } else {
+        // Tiny 0.02 mm seam overlap (still >= 0.13 mm clear of every raised wall) ensures a
+        // watertight Clipper union with `region` even on narrow shelves.
+        let bridged = grown_reg.inflate(0.02);
+        let merged = region.union(&bridged).unwrap_or_else(|_| region.clone());
+        if merged.is_empty() { return None; }
+        merged
+    };
     if std::env::var_os("SC_CAM_LEVEL_DEBUG").is_some() {
         eprintln!(
             "  level-apron dist {grow_dist:.3} lower_only={strictly_lower_only}: {} px mask in {:.0} ms, grow in {:.0} ms, outline+normalize in {:.0} ms ({} rings), area {:.0} mm2",
@@ -2352,11 +2373,26 @@ pub(crate) fn take_material(
     // the plate all over: every depth of setup B then measured from a block the facing pass
     // removed, and B's release cut written 0.5 mm too deep for the block it is standing on.
     if op == "face" {
+        let a = job.setup.index_of(usize::from(spec.setup));
+        let from = if job.is_rotary() { job.blank_top_at(a) } else { 0.0 };
         let skim = spec.skim.unwrap_or(job.allowance).abs();
-        if skim.is_finite() && skim > 0.0 {
+        let swept_depth = swept
+            .iter()
+            .filter_map(|s| match s {
+                cam_core::model::Segment::Feed { to, .. } => Some(-to[2]),
+                cam_core::model::Segment::Arc { to, .. } => Some(-to[2]),
+                cam_core::model::Segment::Rapid { .. } => None,
+            })
+            .fold(0.0_f64, f64::max);
+        let depth = if swept_depth.is_finite() && swept_depth > 0.0 {
+            swept_depth
+        } else {
+            (-from + skim).abs()
+        };
+        if depth.is_finite() && depth > 0.0 {
             // The whole blank's footprint, not the machined face's boundary: the pass goes over
             // the face's holes and past the face's edge, exactly as [`take_target`] takes it.
-            stock.cut_region(&Region::rect(job.stock.xy_bounds()), skim);
+            stock.cut_region(&Region::rect(job.stock.xy_bounds()), depth);
         }
         return;
     }
@@ -3344,7 +3380,11 @@ pub(super) fn plan_operation(
             let stepped = match standing_above(job.stock.size, region, p, -floor) {
                 Some(stand) => {
                     let cell = p.cell_mm.max(1e-3);
-                    let core = region.inflate(-cell);
+                    // A raster cell whose centre sits inside `region` near a wall has a square
+                    // footprint whose inner corner reaches up to ~1.414*cell inward from the wall.
+                    // Stripping a 1.55*cell band avoids raster-phase D-shaped bites out of flat
+                    // circular counterbores and recessed pockets while still protecting real islands.
+                    let core = region.inflate(-1.55 * cell);
                     if core.is_empty() {
                         if loop_named { None } else { Some(stand) }
                     } else {

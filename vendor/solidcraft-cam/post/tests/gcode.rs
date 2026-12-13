@@ -54,6 +54,7 @@ G0 Z10.000
 M5
 G4 S3
 G0 Z25.000
+M496.1
 M2
 ";
     assert_eq!(render_carvera(&fixture("square20.json")), expected);

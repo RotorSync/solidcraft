@@ -365,8 +365,8 @@ fn the_four_index_program_is_pinned() {
 /// `post::program::emit_operation` no longer clobbers `PathBuilder::reenter`'s explicit cutting
 /// feed (`F800`) on pure `-Z` air reentries down to `plunge` (`F200`), eliminating 88 redundant
 /// modal ` F800` words on the immediately following lateral cut blocks (4 indexes × 22 reentries).
-const PINNED_FOUR_LEN: usize = 29_387;
-const PINNED_FOUR_SHA: &str = "3d557aed6f3d98a03980d8f97be4d616d1e55e29052a1d57829c07276069d328";
+const PINNED_FOUR_LEN: usize = 29_394;
+const PINNED_FOUR_SHA: &str = "93b53e264237a7b5e15b305b986bbe1d164434cc5bb93670fad649fd7c1175ba";
 
 #[test]
 fn a_square_blank_is_a_square_in_vise_and_still_held_on_the_axis() {

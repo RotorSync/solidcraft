@@ -204,6 +204,12 @@ pub(crate) fn program(
     // and `!grbl_mode`. That is why `program_end` is a dialect field and not a constant.
     em.spindle_off(style.dwell_word, style.dwell_s);
     em.rapid_z(style.z_change);
+    if post_name == "carvera" {
+        // Present the finished part: Carvera Goto Clearance raises Z to top (-3) and parks head
+        // back-right (X-75 Y-3), leaving the bed/rotary wide open at the front door without
+        // inflating Carvera Controller 3D bounding boxes or adding extra rotary index blocks.
+        em.push("M496.1");
+    }
     em.push(style.program_end);
     let rendered = em.finish();
     if post_name == "carvera" {
@@ -563,12 +569,27 @@ fn emit_operation(
                 // ONLY a move explicitly marked `air_reentry: true` by a planner that has proven
                 // the vertical column is already cleared air may keep its faster cutting feed.
                 let nominal = resolved_feed(seg, settings, &op.id)?;
-                let rate = if !seg.air_reentry && is_plunge(em, frame, seg) {
-                    settings
-                        .plunge
-                        .filter(|p| p.is_finite() && *p > 0.0)
-                        .map(|p| p.min(nominal))
-                        .unwrap_or(nominal)
+                let rate = if !seg.air_reentry {
+                    if let Some(p) = settings.plunge.filter(|p| p.is_finite() && *p > 0.0) {
+                        if is_plunge(em, frame, seg) {
+                            p.min(nominal)
+                        } else if let Some(cur) = em.position() {
+                            let end_xy = frame.xy(seg.to);
+                            let end_z = frame.z(seg.to[2]);
+                            let dz = end_z - cur[2];
+                            if dz < -1e-6 {
+                                let dxy = (end_xy.0 - cur[0]).hypot(end_xy.1 - cur[1]);
+                                let d3 = dxy.hypot(dz);
+                                (p * d3 / (-dz)).min(nominal)
+                            } else {
+                                nominal
+                            }
+                        } else {
+                            nominal
+                        }
+                    } else {
+                        nominal
+                    }
                 } else {
                     nominal
                 };

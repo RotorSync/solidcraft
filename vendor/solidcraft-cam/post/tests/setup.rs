@@ -80,11 +80,11 @@ fn an_operations_safe_z_is_the_height_it_hops_at() {
 #[test]
 fn the_clearance_height_the_job_asks_for_is_where_the_program_parks() {
     let default = CarveraPost::new().render(&job(["", ""])).expect("renders");
-    assert!(default.ends_with("G0 Z25.000\nM2\n"), "the proven park height:\n{default}");
+    assert!(default.ends_with("G0 Z25.000\nM496.1\nM2\n"), "the proven park height:\n{default}");
     assert_eq!(default.matches("G0 Z25.000").count(), 2, "the approach and the park:\n{default}");
 
     let raised = CarveraPost::new().with_clearance_z(30.0).render(&job(["", ""])).expect("renders");
-    assert!(raised.ends_with("G0 Z30.000\nM2\n"), "a clamp at 30 mm is cleared:\n{raised}");
+    assert!(raised.ends_with("G0 Z30.000\nM496.1\nM2\n"), "a clamp at 30 mm is cleared:\n{raised}");
     assert_eq!(raised.matches("G0 Z30.000").count(), 2, "every lift uses it, not only the park:\n{raised}");
     assert!(!raised.contains("G0 Z25.000"), "nothing stays at the proven height:\n{raised}");
 }
@@ -93,7 +93,7 @@ fn the_clearance_height_the_job_asks_for_is_where_the_program_parks() {
 #[test]
 fn a_clearance_below_the_proven_height_is_raised_to_it() {
     let text = CarveraPost::new().with_clearance_z(3.0).render(&job(["", ""])).expect("renders");
-    assert!(text.ends_with("G0 Z25.000\nM2\n"), "{text}");
+    assert!(text.ends_with("G0 Z25.000\nM496.1\nM2\n"), "{text}");
 }
 
 /// GRBL's park is its own number, and the same pass-through moves it.
