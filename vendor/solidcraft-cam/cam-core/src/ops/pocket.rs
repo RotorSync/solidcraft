@@ -488,8 +488,14 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
 
     // Start stepping from the actual highest remaining stock surface over this region (`req.reach.surface`),
     // rather than cutting air from Z = 0.0 down to an already-cleared shelf or face skim.
-    let start_z = if req.reach.surface.is_finite() && req.reach.surface < -1e-6 && req.reach.surface > req.depth + 1e-6 {
-        req.reach.surface
+    let start_z = if req.reach.surface.is_finite() && req.reach.surface < -1e-6 {
+        if req.reach.surface > req.depth + 1e-6 {
+            req.reach.surface
+        } else {
+            // Surface is already at or below target depth: take a single clean finish pass at
+            // `req.depth` instead of falling back to Z=0 and cutting empty air.
+            (req.depth + settings.stepdown).min(0.0)
+        }
     } else {
         0.0
     };

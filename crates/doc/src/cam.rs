@@ -216,6 +216,15 @@ pub struct CamSetup {
     /// and may be grouped. The flag survives a save, because the decision does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub order_pinned: bool,
+    /// R10-P1-01: Operation IDs settled as declined (e.g. derived level rows dropped for a gouge),
+    /// persisted so cold document reopens deterministically exclude the same IDs instead of
+    /// resurrecting them.
+    #[serde(default, deserialize_with = "null_as_empty", skip_serializing_if = "Vec::is_empty")]
+    pub declined: Vec<String>,
+    /// R11-P1-03: Structured rebuild-decline diagnostics (depth, footprint, reason, feature)
+    /// persisted alongside `declined` so cold document reopens preserve verification context.
+    #[serde(default, deserialize_with = "null_as_empty", skip_serializing_if = "Vec::is_empty")]
+    pub rebuild_declines: Vec<CamSkip>,
 }
 
 /// A list that reads `null` as the empty list it means.
@@ -517,6 +526,11 @@ pub struct CamRotary {
     pub max_length: f64,
     /// The largest diameter the 4th axis swings, mm.
     pub max_diameter: f64,
+    /// Whether the free (`+X`) end of the blank is independently supported by a live tailstock.
+    /// Defaults to `false` (chuck-only workholding), so severing the chuck (`-X`) side blocks
+    /// follow-up machining unless a tailstock is explicitly declared.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tailstock: bool,
 }
 
 /// One no-go volume of a job, in the job's own stock frame.
@@ -1518,6 +1532,42 @@ fn is_zero_setup(v: &u8) -> bool {
     *v == 0
 }
 
+/// Stable geometric identity for a cut edge targeted by a `deburr` operation.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CamEdgeTarget {
+    /// Original ordinal edge id (`e1`, `e2`, ...) for diagnostics.
+    pub id: String,
+    /// Upper surface Z of the rim, mm.
+    pub above: f64,
+    /// Dihedral angle of the rim, degrees.
+    pub dihedral_deg: f64,
+    /// Centroid `[x, y]` of the rim, mm.
+    pub centroid: [f64; 2],
+    /// Minimum local wall drop recorded when planned, mm.
+    pub min_wall_mm: f64,
+    /// True when material is outside the loop (hole/pocket rim), false for an outer/boss rim.
+    pub is_hole: bool,
+    /// Enclosed area of the rim, mm².
+    pub area_mm2: f64,
+    /// Perimeter length of the rim, mm.
+    pub perimeter_mm: f64,
+    /// Canonical boundary loop points `[x, y]` (mm) for bounded symmetric boundary-distance checks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rim: Vec<[f64; 2]>,
+    /// Allowed dihedral window `[min, max]` and clearance policy when created by auto-deburr.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_angle_deg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_angle_deg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_wall_clearance_mm: Option<f64>,
+    /// True when the operator requested `levels: "top"` only so acceptance and rebuild enforce
+    /// the exact same top-elevation filter as proposal.
+    #[serde(default)]
+    pub top_level_only: bool,
+}
+
 /// One operation of the setup: what to cut, how deep, and the numbers it runs at when they are
 /// not the job's.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1727,6 +1777,12 @@ pub struct CamOperation {
     /// an edge that a cut no longer creates is no longer broken (the plan says so by name).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub edges: Vec<String>,
+    /// Stable geometric fingerprints for `deburr` edges (centroid, elevation, dihedral, material
+    /// side, area, perimeter, canonical rim points, and auto-deburr filter bounds). Persisted so
+    /// edits, insertions, and rebuilds never silently jump onto a different edge when ordinal
+    /// `e1`/`e2` IDs renumber.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edge_targets: Vec<CamEdgeTarget>,
     /// **The operation whose work this one finishes**, by ATC slot: for a `rest` pass, the cutter
     /// whose reach defines the leftover.
     ///
@@ -2074,6 +2130,8 @@ mod tests {
             // The order is the planner's until an operator pins it: the state of every setup
             // written before an order could be pinned.
             order_pinned: false,
+            declined: Vec::new(),
+            rebuild_declines: Vec::new(),
         }
     }
 
@@ -2386,6 +2444,7 @@ mod tests {
             safe_y: -100.0,
             max_length: 240.0,
             max_diameter: 92.0,
+            tailstock: false,
         });
         let text = serde_json::to_string(&before).expect("a setup serializes");
         assert!(text.contains("\"shape\":\"rect\""), "{text}");

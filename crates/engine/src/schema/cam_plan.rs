@@ -107,6 +107,106 @@ pub struct CamPlanParams {
     /// `cam.machinability`'s own measurement, because every level it reads comes off that surface;
     /// this is the deliberate way past it for an operator who has decided to go ahead anyway.
     pub allow_degenerate: Option<bool>,
+    /// **Opt-in automatic edge deburring**: `true` (default settings) or an object configuring
+    /// break width, dihedral angle window (`min_angle_deg`..`max_angle_deg`), elevation scope
+    /// (`"all"` or `"top"`), explicit tool slot, `allow_ball`, and floor clearance. Omitted or
+    /// `false` leaves the plan unchanged.
+    pub deburr: Option<CamAutoDeburrInput>,
+}
+
+/// Opt-in configuration for automatic edge deburring in `cam.plan`: either a plain boolean
+/// (`deburr: true`) or a structured [`CamAutoDeburrParams`] object.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum CamAutoDeburrInput {
+    Enabled(bool),
+    Config(CamAutoDeburrParams),
+}
+
+/// Detailed settings for opt-in automatic edge deburring in `cam.plan`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct CamAutoDeburrParams {
+    /// Edge break / chamfer width across the bevel face, mm (default: `0.3`).
+    pub width: Option<f64>,
+    /// Minimum dihedral angle (measured through material) to deburr, degrees (default: `60.0`).
+    pub min_angle_deg: Option<f64>,
+    /// Maximum dihedral angle (measured through material) to deburr, degrees (default: `115.0`).
+    /// Sharp ~90° edges are broken while already-chamfered ~135° bevels are skipped.
+    pub max_angle_deg: Option<f64>,
+    /// Which machined elevation levels to deburr: `"all"` (default) or `"top"`.
+    pub levels: Option<String>,
+    /// Optional explicit ATC tool slot number to use for deburring.
+    pub tool: Option<i64>,
+    /// Allow falling back to a ball-nose endmill if no chamfer/V-bit is mounted (default: `false`).
+    pub allow_ball: Option<bool>,
+    /// Minimum vertical clearance between the chamfer tip and the floor below the wall, mm
+    /// (default: `0.15`), preventing floor gouging on shallow steps.
+    pub min_wall_clearance_mm: Option<f64>,
+}
+
+/// Validated, resolved auto-deburr parameters used internally by `cam_plan`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedAutoDeburr {
+    pub width: f64,
+    pub min_angle_deg: f64,
+    pub max_angle_deg: f64,
+    pub all_levels: bool,
+    pub tool: Option<i64>,
+    pub allow_ball: bool,
+    pub min_wall_clearance_mm: f64,
+}
+
+impl CamAutoDeburrInput {
+    pub fn resolve(&self) -> Result<Option<ResolvedAutoDeburr>, String> {
+        match self {
+            CamAutoDeburrInput::Enabled(false) => Ok(None),
+            CamAutoDeburrInput::Enabled(true) => Ok(Some(ResolvedAutoDeburr {
+                width: 0.3,
+                min_angle_deg: 60.0,
+                max_angle_deg: 115.0,
+                all_levels: true,
+                tool: None,
+                allow_ball: false,
+                min_wall_clearance_mm: 0.15,
+            })),
+            CamAutoDeburrInput::Config(p) => {
+                let width = p.width.unwrap_or(0.3);
+                if !width.is_finite() || width <= 0.0 {
+                    return Err(format!("`deburr.width` must be a positive finite millimetre value, got {width}"));
+                }
+                let min_angle_deg = p.min_angle_deg.unwrap_or(60.0);
+                let max_angle_deg = p.max_angle_deg.unwrap_or(115.0);
+                if !min_angle_deg.is_finite() || !max_angle_deg.is_finite() || min_angle_deg <= 0.0 || max_angle_deg >= 180.0 || min_angle_deg > max_angle_deg {
+                    return Err(format!(
+                        "`deburr` angle window [{min_angle_deg}, {max_angle_deg}]° must satisfy 0 < min_angle_deg <= max_angle_deg < 180"
+                    ));
+                }
+                let all_levels = match p.levels.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    None | Some("all") => true,
+                    Some("top") => false,
+                    Some(other) => {
+                        return Err(format!("`deburr.levels` must be `all` or `top`, not `{other}`"));
+                    }
+                };
+                let min_wall_clearance_mm = p.min_wall_clearance_mm.unwrap_or(0.15);
+                if !min_wall_clearance_mm.is_finite() || min_wall_clearance_mm < 0.0 {
+                    return Err(format!(
+                        "`deburr.min_wall_clearance_mm` must be non-negative and finite, got {min_wall_clearance_mm}"
+                    ));
+                }
+                Ok(Some(ResolvedAutoDeburr {
+                    width,
+                    min_angle_deg,
+                    max_angle_deg,
+                    all_levels,
+                    tool: p.tool,
+                    allow_ball: p.allow_ball.unwrap_or(false),
+                    min_wall_clearance_mm,
+                }))
+            }
+        }
+    }
 }
 
 /// **The holding section a part must keep, row by row.**

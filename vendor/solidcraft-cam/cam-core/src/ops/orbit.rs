@@ -208,6 +208,14 @@ pub fn laps(tool: &Tool, mouth_diameter: f64, floor: Option<f64>, step: f64) -> 
 
 /// Plan the orbit: `laps()`' ladder, walked once per mouth, outermost lap first.
 pub fn plan(req: &OrbitRequest<'_>) -> Result<OrbitReport> {
+    plan_at_z(req, 0.0)
+}
+
+/// Plan the orbit with mouths lying on the horizontal plane `z = face_z` (stock frame).
+pub fn plan_at_z(req: &OrbitRequest<'_>, face_z: f64) -> Result<OrbitReport> {
+    if !face_z.is_finite() {
+        return Err(Error::config("countersink face Z must be finite".to_string()));
+    }
     let tool = req.tool;
     let settings = req.settings;
     if req.mouths.is_empty() {
@@ -238,7 +246,7 @@ pub fn plan(req: &OrbitRequest<'_>) -> Result<OrbitReport> {
             req.id, mouth_diameter, ladder.deepest, req.deepest
         )));
     }
-    let depth = -ladder.deepest;
+    let depth = face_z - ladder.deepest;
     check(&req.id, tool, &settings, depth, req.reach)?;
 
     let points: Vec<P2> = req.mouths.iter().map(|m| m.centre).collect();
@@ -259,16 +267,16 @@ pub fn plan(req: &OrbitRequest<'_>) -> Result<OrbitReport> {
         let Some(mouth) = req.mouths.get(i).copied() else { continue };
         let start = P2::new(mouth.centre.x + outer.radius, mouth.centre.y);
         b.hop_to(start)?;
-        b.feed_to(P3::at(start, -outer.depth), settings.plunge)?;
+        b.feed_to(P3::at(start, face_z - outer.depth), settings.plunge)?;
         for (k, lap) in ladder.laps.iter().enumerate() {
             // Onto the next lap: down the cone's own generator at this azimuth, which is a line on
             // the finished wall, never a plunge through stock.
             let here = P2::new(mouth.centre.x + lap.radius, mouth.centre.y);
             if k > 0 {
-                b.feed_to(P3::at(here, -lap.depth), settings.feed)?;
+                b.feed_to(P3::at(here, face_z - lap.depth), settings.feed)?;
             }
             let far = P2::new(mouth.centre.x - lap.radius, mouth.centre.y);
-            let z = -lap.depth;
+            let z = face_z - lap.depth;
             b.arc_to(here, far, z, mouth.centre, clockwise)?;
             b.arc_to(far, here, z, mouth.centre, clockwise)?;
             report.pass(sense, lap.length_mm);

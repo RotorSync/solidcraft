@@ -248,7 +248,7 @@ pub fn plan(req: &EngraveRequest<'_>) -> Result<EngraveReport> {
                 // Descend along this loop from `prev` to `*z`, capping ramp length to THIS loop's
                 // perimeter so small glyph loops always reach `*z` smoothly instead of stalling
                 // above `*z` and plunging vertically into solid stock.
-                let len = (-(z - prev) / req.ramp_angle_deg.to_radians().tan()).clamp(0.01, this_len);
+                let len = (-(z - prev) / req.ramp_angle_deg.to_radians().tan()).min(this_len).max(0.01_f64.min(this_len));
                 descend_along(&mut b, &pts, prev, *z, len)?;
             } else {
                 if prev > *z + 1e-9 {
@@ -426,5 +426,26 @@ mod tests {
         // The square is 10 mm across, so its right edge is at +5: the centre stops 0.15 mm short.
         assert!((hi - (5.0 - 0.15)).abs() < 1e-6, "the centre is inset by the tip radius: {hi}");
         assert!((lo - (-5.0 + 0.15)).abs() < 1e-6, "{lo}");
+    }
+
+    #[test]
+    fn engrave_tiny_loop_does_not_panic() {
+        let tool = Tool::cone("T3", 3.175, 60.0, 0.0);
+        let settings = Settings::default();
+        let tiny = vec![vec![
+            P2::new(0.0, 0.0),
+            P2::new(0.002, 0.0),
+            P2::new(0.002, 0.002),
+            P2::new(0.0, 0.002),
+        ]];
+        let reg = crate::region::Region::new(tiny);
+        let mut req = EngraveRequest::new("eg-tiny", &tool, settings, &reg);
+        req.width = Some(0.1);
+        req.entry = crate::entry::EntryMode::Ramp;
+        let res = plan(&req);
+        match res {
+            Ok(op) => assert!(!op.operation.segments.is_empty(), "if tiny loop plans it must emit valid motion"),
+            Err(e) => assert!(!e.to_string().is_empty(), "error must explain why tiny loop was refused"),
+        }
     }
 }

@@ -168,6 +168,12 @@ pub fn plan(req: &VCarveRequest<'_>) -> Result<VCarveReport> {
             req.id, req.ramp_angle_deg
         )));
     }
+    if !tool.diameter.is_finite() || tool.diameter < MIN_STEP_MM {
+        return Err(Error::config(format!(
+            "{}: tool {} diameter {} mm must be finite and at least {MIN_STEP_MM} mm",
+            req.id, tool.id, tool.diameter
+        )));
+    }
     let step = req
         .step
         .unwrap_or_else(|| settings.effective_stepover(tool))
@@ -327,7 +333,7 @@ pub fn plan(req: &VCarveRequest<'_>) -> Result<VCarveReport> {
         let flat_target = (widest - AXIS_INSET_MM).max(deepest_level);
         // Bound bottom cusp height <= 0.03 mm even for a sharp zero-tip V-bit:
         // cusp = (flat_step / 2 - tip_r) / tan <= 0.03  =>  flat_step <= 2 * (tip_r + 0.03 * tan).
-        let flat_step = (2.0 * (tip_r + 0.03 * tan)).clamp(0.04, step);
+        let flat_step = (2.0 * (tip_r + 0.03 * tan)).min(step).max(0.04_f64.min(step));
         let mut fd = deepest_level + flat_step;
         while fd < flat_target - EPS_MM && levels.len() < 100_000 {
             levels.push(fd);
@@ -618,6 +624,18 @@ mod tests {
         assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
         assert!(report.findings[0].contains("caps it"), "{}", report.findings[0]);
         assert!(report.findings[0].contains("flat instead of"), "{}", report.findings_first());
+    }
+
+    #[test]
+    fn vcarve_tiny_stepover_does_not_panic() {
+        let tool = Tool::cone("T3", 3.175, 60.0, 0.0);
+        let mut settings = Settings::default();
+        settings.stepover = 0.02;
+        let reg = crate::region::Region::rect(crate::geom::Bounds::new(P2::new(-5.0, -5.0), P2::new(5.0, 5.0)));
+        let mut req = VCarveRequest::new("vc-tiny", &tool, settings, &reg);
+        req.flat_depth = Some(0.5);
+        let res = plan(&req);
+        assert!(res.is_ok(), "tiny stepover (< 0.04) must not panic: {res:?}");
     }
 }
 

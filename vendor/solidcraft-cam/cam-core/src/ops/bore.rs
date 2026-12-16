@@ -98,15 +98,24 @@ impl<'a> BoreRequest<'a> {
     }
 }
 
-/// Coincident holes from a drawing with doubled entities are one hole, not two.
-fn dedupe(holes: &[Hole], tol: f64) -> Vec<Hole> {
+/// Coincident holes with matching diameter are deduplicated; conflicting concentric diameters
+/// at the same centre are rejected explicitly rather than silently dropping one.
+fn dedupe(id: &str, holes: &[Hole], tol: f64) -> Result<Vec<Hole>> {
     let mut out: Vec<Hole> = Vec::with_capacity(holes.len());
     for h in holes {
-        if !out.iter().any(|o| o.centre.dist(h.centre) <= tol) {
-            out.push(*h);
+        if let Some(existing) = out.iter().find(|o| o.centre.dist(h.centre) <= tol) {
+            if (existing.diameter - h.diameter).abs() > 0.05 {
+                return Err(Error::geometry(format!(
+                    "{id}: conflicting concentric bore diameters ⌀{:.3} and ⌀{:.3} at ({:.3}, {:.3}) — \
+                     split them into separate operations",
+                    existing.diameter, h.diameter, h.centre.x, h.centre.y
+                )));
+            }
+            continue;
         }
+        out.push(*h);
     }
-    out
+    Ok(out)
 }
 
 pub fn plan(req: &BoreRequest<'_>) -> Result<Operation> {
@@ -124,14 +133,22 @@ pub fn plan(req: &BoreRequest<'_>) -> Result<Operation> {
     }
 
     let tool_r = tool.diameter / 2.0;
-    let holes = dedupe(req.holes, 1e-3);
-    for h in &holes {
+    for h in req.holes {
+        if !h.centre.x.is_finite() || !h.centre.y.is_finite() {
+            return Err(Error::config(format!(
+                "{}: hole centre must be finite, got ({}, {})",
+                req.id, h.centre.x, h.centre.y
+            )));
+        }
         if !h.diameter.is_finite() || h.diameter <= 0.0 {
             return Err(Error::config(format!(
                 "{}: hole diameter must be positive, got {}",
                 req.id, h.diameter
             )));
         }
+    }
+    let holes = dedupe(&req.id, req.holes, 1e-3)?;
+    for h in &holes {
         // A cutter that does not fit in the hole cannot enter it. Saying so is better
         // than emitting a path that rubs the wall away before the first ring.
         if h.diameter <= tool.diameter + 1e-9 {
@@ -212,6 +229,12 @@ fn bore_one(
     // Where the cutter's centre goes for the finished wall, and the wall the rough
     // rings are allowed to reach.
     let wall_r = hole_r - tool_r;
+    if req.radial_stock > 1e-6 && wall_r - req.radial_stock <= 1e-6 {
+        return Err(Error::config(format!(
+            "{}: radial allowance {:.3} mm leaves no room for ⌀{:.3} cutter inside ⌀{:.3} bore at ({:.3}, {:.3})",
+            req.id, req.radial_stock, req.tool.diameter, hole.diameter, hole.centre.x, hole.centre.y
+        )));
+    }
     let rough_r = (wall_r - req.radial_stock).max(0.0);
 
     let region = crate::ops::drill::hole_region(hole.centre, hole.diameter, 1e-4);
@@ -223,88 +246,197 @@ fn bore_one(
     }
     let allowed = region.inflate(-(tool_r + req.radial_stock));
 
-    let entry_stepdown = if already_open {
-        req.settings.stepdown
-    } else {
-        req.settings.stepdown.min((start_z - req.depth).max(1e-3))
-    };
-    let entry_request = EntryRequest {
-        region: &region,
-        allowed: &allowed,
-        tool_radius: tool_r,
-        stepdown: entry_stepdown,
-        ramp_angle_deg: req.ramp_angle_deg,
-        mode: req.entry,
-        allow_plunge: allows_plunge(&req.material),
-        towards: Some(hole.centre),
-    };
-    let entry_plan = entry::plan(&entry_request)?;
-    // Recorded before the moves are cut, so the record and the path are the same decision.
-    entries.push(crate::entry::EntryRecord::of(&entry_request, &entry_plan, req.depth, req.entry_limit.as_deref()));
-
-    if already_open {
-        // The hole column is already cleared down to `req.depth`: descend cleanly at plunge feed
-        // (never cutting feed) to `req.depth` for wall finish/sizing.
-        b.hop_to(entry_plan.arrival())?;
-        b.feed_to(crate::geom::P3::at(entry_plan.arrival(), req.depth), req.settings.plunge)?;
-    } else {
-        if start_z < -1e-6 {
-            b.hop_to(entry_plan.arrival())?;
-            b.feed_to(crate::geom::P3::at(entry_plan.arrival(), start_z), req.settings.plunge)?;
-        } else {
-            b.hop_to(hole.centre)?;
-        }
-        // Descent: start from `start_z` (`req.reach.surface`, already cleared by facing or a shallower
-        // pocket) instead of cutting empty air from Z = 0.0 down to the bore's mouth.
-        match entry_plan.mode {
-            EntryMode::Helix => entry::helix(b, &entry_plan, start_z, req.depth)?,
-            EntryMode::Ramp => entry::ramp(b, &entry_plan, start_z, req.depth)?,
-            EntryMode::Plunge | EntryMode::Auto => {
-                b.feed_to(crate::geom::P3::at(entry_plan.point, req.depth), req.settings.plunge)?;
-            }
-        }
-    }
-
-    let start_r = entry_plan.helix_radius.max(0.0);
-    let radii = ring_radii(start_r, rough_r, req.settings.stepover);
-
-    // Rough rings, floor to top: at each depth the cutter steps out from the core it
-    // just made to the oversize wall, scaling feed per ring from its actual radial engagement.
-    // On small internal bores where orbit radius `r < tool_r`, internal circular curvature already
-    // multiplies peripheral flute velocity by `(r + tool_r) / r > 2x`, so never boost above nominal
-    // feed (`<= nom_feed`). Pinned operator feeds (`req.settings.pin_feed`) are never scaled.
     let tool_d = req.tool.diameter.max(1e-6);
     let nom_feed = req.settings.feed;
-    for z in levels.iter().rev().copied() {
-        let mut prev_r = start_r;
-        for &r in &radii {
-            let dr = if prev_r <= 1e-4 {
-                (2.0 * r).min(tool_d)
-            } else {
-                (r - prev_r).max(0.0).min(tool_d)
-            };
-            let ae_ratio = if dr <= 1e-4 {
-                0.35
-            } else {
-                (dr / tool_d).clamp(0.05, 1.0)
-            };
-            let raw_feed = super::engagement_feed_for(&req.settings, ae_ratio, &req.material);
-            let ring_feed = if !req.settings.pin_feed && r < tool_r {
+
+    if already_open {
+        // The hole column is already cleared down to `req.depth`: bypass entry fitting (no
+        // spurious entry-fit error or phantom helix turns) and step cleanly at plunge feed.
+        entries.push(crate::entry::EntryRecord {
+            mode: EntryMode::Plunge,
+            at: [hole.centre.x, hole.centre.y],
+            drop_mm: 0.0,
+            helix_radius: 0.0,
+            helix_pitch: 0.0,
+            angle_deg: 90.0,
+            turns: 0,
+            why: "hole already open to target depth: descended in open air at plunge feed".to_string(),
+        });
+        b.hop_to(hole.centre)?;
+        b.feed_to(crate::geom::P3::at(hole.centre, req.depth), req.settings.plunge)?;
+        if rough_r >= 1e-6 {
+            let raw_feed = super::engagement_feed_for(&req.settings, 0.35, &req.material);
+            let ring_feed = if !req.settings.pin_feed && rough_r < tool_r {
                 raw_feed.min(nom_feed)
             } else {
                 raw_feed
             };
             b.set_feed(Some(ring_feed));
-            cut_ring(b, hole.centre, r, z, clockwise)?;
-            report.pass(*sense, std::f64::consts::TAU * r.abs());
-            prev_r = r;
+            cut_ring(b, hole.centre, rough_r, req.depth, clockwise)?;
+            report.pass(*sense, std::f64::consts::TAU * rough_r.abs());
+        }
+    } else {
+        let entry_stepdown = req.settings.stepdown.min((start_z - req.depth).max(1e-3));
+        let entry_request = EntryRequest {
+            region: &region,
+            allowed: &allowed,
+            tool_radius: tool_r,
+            stepdown: entry_stepdown,
+            ramp_angle_deg: req.ramp_angle_deg,
+            mode: req.entry,
+            allow_plunge: allows_plunge(&req.material),
+            towards: Some(hole.centre),
+        };
+        let entry_plan = entry::plan(&entry_request)?;
+        // Recorded before the moves are cut, so the record and the path are the same decision:
+        // a Helix spans the full bore drop `start_z - req.depth`, whereas Ramp/Plunge descend one
+        // `entry_stepdown` level at a time so their reported ramp angle matches the executed slope.
+        let record_drop = if entry_plan.mode == EntryMode::Ramp {
+            entry_stepdown
+        } else {
+            (start_z - req.depth).max(0.0)
+        };
+        entries.push(crate::entry::EntryRecord::of(&entry_request, &entry_plan, record_drop, req.entry_limit.as_deref()));
+
+        let start_r = entry_plan.helix_radius.max(0.0);
+        let radii = ring_radii(&req.id, start_r, rough_r, req.settings.stepover)?;
+        let expand_radii: Vec<f64> = radii.iter().copied().filter(|&r| r > start_r + 1e-6).collect();
+        let safe_pilot_xy = if entry_plan.point.dist(hole.centre) <= tool_r {
+            hole.centre
+        } else {
+            entry_plan.point
+        };
+
+        if entry_plan.mode == EntryMode::Helix {
+            // Helical pilot clears the full central cylinder from `start_z` down to `req.depth`
+            // at the exact planned ramp angle; then expand outer rings TOP-DOWN inside that pilot.
+            if start_z < -1e-6 {
+                b.hop_to(entry_plan.arrival())?;
+                b.feed_to(crate::geom::P3::at(entry_plan.arrival(), start_z), req.settings.plunge)?;
+            } else {
+                b.hop_to(hole.centre)?;
+            }
+            entry::helix(b, &entry_plan, start_z, req.depth)?;
+
+            if expand_radii.is_empty() {
+                if rough_r >= 1e-6 {
+                    let raw_feed = super::engagement_feed_for(&req.settings, 0.35, &req.material);
+                    let ring_feed = if !req.settings.pin_feed && rough_r < tool_r {
+                        raw_feed.min(nom_feed)
+                    } else {
+                        raw_feed
+                    };
+                    b.set_feed(Some(ring_feed));
+                    cut_ring(b, hole.centre, rough_r, req.depth, clockwise)?;
+                    report.pass(*sense, std::f64::consts::TAU * rough_r.abs());
+                }
+            } else {
+                let top_z = levels[0];
+                if (top_z - req.depth).abs() > 1e-6 {
+                    b.set_feed(None);
+                    b.feed(crate::geom::P3::at(safe_pilot_xy, req.depth))?;
+                    b.feed(crate::geom::P3::at(safe_pilot_xy, top_z))?;
+                }
+                for (li, z) in levels.iter().copied().enumerate() {
+                    if li > 0 {
+                        b.set_feed(None);
+                        let prev_z = levels[li - 1];
+                        b.feed(crate::geom::P3::at(safe_pilot_xy, prev_z))?;
+                        b.feed_to(crate::geom::P3::at(safe_pilot_xy, z), req.settings.plunge)?;
+                    }
+                    let mut prev_r = start_r;
+                    let is_bottom = (z - req.depth).abs() <= 1e-6;
+                    if is_bottom && start_r >= 1e-6 {
+                        let raw_feed = super::engagement_feed_for(&req.settings, 0.35, &req.material);
+                        let ring_feed = if !req.settings.pin_feed && start_r < tool_r {
+                            raw_feed.min(nom_feed)
+                        } else {
+                            raw_feed
+                        };
+                        b.set_feed(Some(ring_feed));
+                        cut_ring(b, hole.centre, start_r, z, clockwise)?;
+                        report.pass(*sense, std::f64::consts::TAU * start_r.abs());
+                    }
+                    for &r in &expand_radii {
+                        let dr = if prev_r <= 1e-4 {
+                            (2.0 * r).min(tool_d)
+                        } else {
+                            (r - prev_r).max(0.0).min(tool_d)
+                        };
+                        let ae_ratio = if dr <= 1e-4 { 0.35 } else { (dr / tool_d).clamp(0.05, 1.0) };
+                        let raw_feed = super::engagement_feed_for(&req.settings, ae_ratio, &req.material);
+                        let ring_feed = if !req.settings.pin_feed && r < tool_r {
+                            raw_feed.min(nom_feed)
+                        } else {
+                            raw_feed
+                        };
+                        b.set_feed(Some(ring_feed));
+                        cut_ring(b, hole.centre, r, z, clockwise)?;
+                        report.pass(*sense, std::f64::consts::TAU * r.abs());
+                        prev_r = r;
+                    }
+                }
+            }
+        } else {
+            // Ramp or Plunge entry: descend strictly ONE stepdown level at a time (`prev_z -> z`)
+            // so ramps always honour the planned `ramp_angle_deg` and never leave an uncut wedge
+            // beneath a multi-level ramp before expanding rings at `z`.
+            b.hop_to(entry_plan.arrival())?;
+            if start_z < -1e-6 {
+                b.feed_to(crate::geom::P3::at(entry_plan.arrival(), start_z), req.settings.plunge)?;
+            }
+            let mut prev_z = start_z;
+            for z in levels.iter().copied() {
+                b.set_feed(None);
+                match entry_plan.mode {
+                    EntryMode::Ramp => {
+                        b.feed(crate::geom::P3::at(entry_plan.arrival(), prev_z))?;
+                        entry::ramp(b, &entry_plan, prev_z, z)?;
+                    }
+                    EntryMode::Plunge | EntryMode::Auto | EntryMode::Helix => {
+                        b.feed(crate::geom::P3::at(entry_plan.point, prev_z))?;
+                        b.feed_to(crate::geom::P3::at(entry_plan.point, z), req.settings.plunge)?;
+                    }
+                }
+                let mut prev_r = 0.0_f64;
+                for &r in &radii {
+                    let dr = if prev_r <= 1e-4 {
+                        (2.0 * r).min(tool_d)
+                    } else {
+                        (r - prev_r).max(0.0).min(tool_d)
+                    };
+                    let ae_ratio = if dr <= 1e-4 { 0.35 } else { (dr / tool_d).clamp(0.05, 1.0) };
+                    let raw_feed = super::engagement_feed_for(&req.settings, ae_ratio, &req.material);
+                    let ring_feed = if !req.settings.pin_feed && r < tool_r {
+                        raw_feed.min(nom_feed)
+                    } else {
+                        raw_feed
+                    };
+                    b.set_feed(Some(ring_feed));
+                    cut_ring(b, hole.centre, r, z, clockwise)?;
+                    report.pass(*sense, std::f64::consts::TAU * r.abs());
+                    prev_r = r;
+                }
+                prev_z = z;
+            }
         }
     }
 
     if req.finish && req.radial_stock > 0.0 && wall_r > 0.0 {
-        // Light radial finishing allowance: never derate below nominal feed.
+        // Light radial finishing allowance, top-down: return to cleared bore centre before lifting
+        // or stepping between Z levels so the cutter never drags vertically across the finish wall.
         b.set_feed(None);
-        for z in levels.iter().rev().copied() {
+        let cur_z = b.position().map_or(req.depth, |p| p.z);
+        let top_z = levels[0];
+        if (top_z - cur_z).abs() > 1e-6 {
+            b.feed(crate::geom::P3::at(hole.centre, cur_z))?;
+            b.feed(crate::geom::P3::at(hole.centre, top_z))?;
+        }
+        for (li, z) in levels.iter().copied().enumerate() {
+            if li > 0 {
+                b.feed(crate::geom::P3::at(hole.centre, levels[li - 1]))?;
+                b.feed_to(crate::geom::P3::at(hole.centre, z), req.settings.plunge)?;
+            }
             cut_ring(b, hole.centre, wall_r, z, clockwise)?;
             report.pass(*sense, std::f64::consts::TAU * wall_r);
         }
@@ -316,9 +448,9 @@ fn bore_one(
 }
 
 /// Radii to step through, from the core the entry cleared out to the wall.
-fn ring_radii(start: f64, wall: f64, stepover: f64) -> Vec<f64> {
+fn ring_radii(id: &str, start: f64, wall: f64, stepover: f64) -> Result<Vec<f64>> {
     if wall <= start + 1e-9 {
-        return vec![wall.max(0.0)];
+        return Ok(vec![wall.max(0.0)]);
     }
     let step = stepover.max(1e-3);
     let mut out = Vec::new();
@@ -329,11 +461,13 @@ fn ring_radii(start: f64, wall: f64, stepover: f64) -> Vec<f64> {
         r += step;
         guard += 1;
         if guard > 100_000 {
-            break;
+            return Err(Error::geometry(format!(
+                "{id}: bore expansion from r={start:.3} to r={wall:.3} at stepover {step:.4} mm exceeds 100,000 radial passes"
+            )));
         }
     }
     out.push(wall);
-    out
+    Ok(out)
 }
 
 /// One full circle at `radius`, cut at constant `z`.
@@ -605,12 +739,12 @@ mod tests {
 
     #[test]
     fn ring_radii_step_out_and_finish_on_the_wall() {
-        let r = ring_radii(2.0, 6.0, 2.0);
+        let r = ring_radii("test", 2.0, 6.0, 2.0).unwrap();
         assert_eq!(r.first().copied(), Some(2.0));
         assert_eq!(r.last().copied(), Some(6.0));
         assert!((r.len() as f64 - 3.0).abs() < 1e-9, "{r:?}");
         // A wall inside the core is one ring at the wall, never a negative radius.
-        assert_eq!(ring_radii(5.0, 2.0, 1.0), vec![2.0]);
+        assert_eq!(ring_radii("test", 5.0, 2.0, 1.0).unwrap(), vec![2.0]);
     }
 
     #[test]
@@ -696,5 +830,99 @@ mod tests {
             full.feed_length()
         );
         assert!((shelf.min_z() - (-10.0)).abs() < 1e-6, "still reaches floor -10.0: {}", shelf.min_z());
+    }
+
+    #[test]
+    fn bore_roughing_is_top_down_and_records_actual_drop() {
+        let tool = mill();
+        let mut settings = Settings::default();
+        settings.stepdown = 2.0;
+        settings.stepover = 1.5;
+        let hs = vec![Hole::new(P2::new(0.0, 0.0), 12.0)];
+        let mut req = BoreRequest::new("b-topdown", &tool, settings, &hs, -10.0);
+        req.reach.surface = -2.0;
+        req.material = "aluminum".to_string();
+        let op = plan(&req).expect("bore plans");
+
+        // Entry record drop must match actual drop (start_z - depth = 8.0 mm), not raw depth 10.0 mm.
+        assert_eq!(op.entries.len(), 1);
+        assert!(
+            (op.entries[0].drop_mm - 8.0).abs() < 1e-6,
+            "expected actual drop 8.0 mm, got {}",
+            op.entries[0].drop_mm
+        );
+
+        // Collect Z heights of outer roughing moves (radius > 3.5 mm from hole centre): they must
+        // visit Z levels monotonically top-down (non-increasing Z), never bottom-up!
+        let mut outer_zs: Vec<f64> = Vec::new();
+        for seg in &op.segments {
+            let to = match seg {
+                Segment::Feed { to, .. } | Segment::Arc { to, .. } => *to,
+                Segment::Rapid { .. } => continue,
+            };
+            let r = to[0].hypot(to[1]);
+            if r > 3.5 {
+                if outer_zs.last().is_none_or(|&prev| (prev - to[2]).abs() > 1e-4) {
+                    outer_zs.push(to[2]);
+                }
+            }
+        }
+        assert!(outer_zs.len() >= 3, "expected multiple Z expansion levels, got {outer_zs:?}");
+        for w in outer_zs.windows(2) {
+            assert!(
+                w[1] <= w[0] + 1e-6,
+                "bore roughing must step TOP-DOWN, not bottom-up: visited {outer_zs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bore_ramp_entry_descends_one_stepdown_at_a_time_within_ramp_angle() {
+        let tool = mill();
+        let mut settings = Settings::default();
+        settings.stepdown = 1.0;
+        settings.stepover = 1.5;
+        let hs = vec![Hole::new(P2::new(0.0, 0.0), 16.0)];
+        let mut req = BoreRequest::new("b-ramp", &tool, settings, &hs, -6.0);
+        req.entry = EntryMode::Ramp;
+        req.ramp_angle_deg = 10.0;
+        req.material = "aluminum".to_string();
+        let op = plan(&req).expect("ramp bore plans");
+        let mut prev = [0.0_f64; 3];
+        let mut has_prev = false;
+        let mut saw_ramp = false;
+        for seg in &op.segments {
+            match *seg {
+                Segment::Rapid { to } => {
+                    prev = to;
+                    has_prev = true;
+                }
+                Segment::Feed { to, .. } | Segment::Arc { to, .. } => {
+                    if has_prev {
+                        let dxy = (to[0] - prev[0]).hypot(to[1] - prev[1]);
+                        let dz = prev[2] - to[2];
+                        if dxy > 1e-3 && dz > 1e-3 {
+                            saw_ramp = true;
+                            let deg = (dz / dxy).atan().to_degrees();
+                            assert!(
+                                deg <= req.ramp_angle_deg + 1.5,
+                                "ramp bore move exceeded requested {}° angle: got {deg:.1}° (dxy={dxy:.3}, dz={dz:.3})",
+                                req.ramp_angle_deg
+                            );
+                        }
+                    }
+                    prev = to;
+                    has_prev = true;
+                }
+            }
+        }
+        assert!(saw_ramp, "expected angled ramp descent moves in ramp bore");
+        assert_eq!(op.entries.len(), 1);
+        assert!(
+            op.entries[0].angle_deg <= req.ramp_angle_deg + 1.5,
+            "EntryRecord angle must match per-level ramp ({}°), got {:.1}°",
+            req.ramp_angle_deg,
+            op.entries[0].angle_deg
+        );
     }
 }

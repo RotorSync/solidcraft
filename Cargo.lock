@@ -6395,6 +6395,7 @@ dependencies = [
  "png",
  "post",
  "quick-xml",
+ "rayon",
  "resvg",
  "rustc-demangle",
  "rustls",

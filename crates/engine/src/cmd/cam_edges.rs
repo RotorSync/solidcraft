@@ -139,6 +139,17 @@ pub struct CutEdge {
     pub prior_cutter_radius: Option<f64>,
     /// Holding-tab bridges left by earlier contour operations on the same setup.
     pub tab_keepouts: Vec<cam_core::ops::deburr::TabKeepout>,
+    /// True when the walked boundary chain closed back onto its starting lattice vertex; false
+    /// for open edge chains (such as one side of a straight groove).
+    pub closed: bool,
+    /// Minimum local wall height `(low - high)` across every segment of this rim, mm. Unlike
+    /// `above - below` (which is length-weighted), this bounds the shallowest spot on the rim so
+    /// auto-deburr cannot gouge a shallow floor along a variable-depth edge.
+    pub min_wall_mm: f64,
+    /// Highest (shallowest) local floor Z (`-s.low`) anywhere along this rim, mm in stock frame.
+    /// Checking `commanded_tip_z - clearance >= max_floor_z` prevents floor penetration even when
+    /// the upper surface varies slightly across segments of the rim.
+    pub max_floor_z: f64,
 }
 
 impl CutEdge {
@@ -176,7 +187,7 @@ struct Seg {
 /// without cutting that material, and it is marked [`CutEdge::reachable`] `false` rather than
 /// planned into a collision.
 pub fn edges(field: &Field, clear_mm: f64) -> Vec<CutEdge> {
-    let segs = boundary_segments(field);
+    let segs = boundary_segments(field, true);
     let mut loops = chain(&segs, field);
     // Stable names: by the top-left corner of each rim, so two runs over one field agree and an
     // operation that adds a rim at the end does not renumber the ones before it.
@@ -187,12 +198,44 @@ pub fn edges(field: &Field, clear_mm: f64) -> Vec<CutEdge> {
     });
     let mut out = Vec::with_capacity(loops.len());
     let cell = field.cell_size()[0].max(1e-9);
-    for (n, (rim, seg_indices)) in loops.into_iter().enumerate() {
+    for (n, (rim, seg_indices, closed)) in loops.into_iter().enumerate() {
         // The walked line is a staircase of cell steps; the line it stands for is not. Simplifying
         // it first means the length, the rims the planner hands a break and the corners a bevel is
         // measured round are the cut's own line rather than the field's resolution.
         let rim = simplify(&rim, cell * 0.75);
-        let Some(edge) = describe(field, rim, &seg_indices, &segs, clear_mm, n + 1) else { continue };
+        let Some(edge) = describe(field, rim, &seg_indices, &segs, clear_mm, n + 1, closed) else { continue };
+        out.push(edge);
+    }
+    out
+}
+
+/// A conservative second boundary walk for automatic CAD-backed rim recovery only.
+/// Every surviving segment must independently read as a sharp wall (`segment_slope >= 3.0`),
+/// and every vertex in the cycle must have degree 2 (no ambiguous branches or bridged gaps).
+pub(crate) fn sharp_cycles(field: &Field, clear_mm: f64) -> Vec<CutEdge> {
+    let mut segs = boundary_segments(field, false);
+    segs.retain(|s| segment_slope(field, s) >= 3.0);
+
+    let mut degree = std::collections::HashMap::<(i32, i32), usize>::new();
+    for s in &segs {
+        *degree.entry(s.a).or_default() += 1;
+        *degree.entry(s.b).or_default() += 1;
+    }
+
+    let mut out = Vec::new();
+    for (rim, members, closed) in chain(&segs, field) {
+        if !closed || rim.len() < 4 {
+            continue;
+        }
+        if !members.iter().all(|&k| {
+            segs.get(k).is_some_and(|s| degree.get(&s.a) == Some(&2) && degree.get(&s.b) == Some(&2))
+        }) {
+            continue;
+        }
+        let Some(mut edge) = describe(field, rim, &members, &segs, clear_mm, out.len() + 1, true) else {
+            continue;
+        };
+        edge.id = format!("recovered-{}", out.len() + 1);
         out.push(edge);
     }
     out
@@ -268,7 +311,7 @@ fn same_rim(a: &CutEdge, b: &CutEdge, tol: f64) -> bool {
 
 /// Every cell boundary in the field across which the surface steps down, and only where the step
 /// is a crease.
-fn boundary_segments(field: &Field) -> Vec<Seg> {
+fn boundary_segments(field: &Field, require_crease: bool) -> Vec<Seg> {
     let mut out = Vec::new();
     if field.nx < 2 || field.ny < 2 {
         return out;
@@ -287,7 +330,7 @@ fn boundary_segments(field: &Field) -> Vec<Seg> {
                 continue;
             }
             let (hi_cell, lo_cell, dir) = if a < b { ((i, j), (i + 1, j), (1, 0)) } else { ((i + 1, j), (i, j), (-1, 0)) };
-            if !creases_here(field, hi_cell, lo_cell, dir, step) {
+            if require_crease && !creases_here(field, hi_cell, lo_cell, dir, step) {
                 continue;
             }
             #[allow(clippy::cast_possible_wrap)]
@@ -314,7 +357,7 @@ fn boundary_segments(field: &Field) -> Vec<Seg> {
                 continue;
             }
             let (hi_cell, lo_cell, dir) = if a < b { ((i, j), (i, j + 1), (0, 1)) } else { ((i, j + 1), (i, j), (0, -1)) };
-            if !creases_here(field, hi_cell, lo_cell, dir, step) {
+            if require_crease && !creases_here(field, hi_cell, lo_cell, dir, step) {
                 continue;
             }
             #[allow(clippy::cast_possible_wrap)]
@@ -370,7 +413,7 @@ fn creases_here(field: &Field, hi: (usize, usize), lo: (usize, usize), dir: (i32
 /// boundary passes through it), so the walk is a chain. Where four meet — two rims touching
 /// diagonally — the walk takes whichever is unvisited, which closes both loops without merging
 /// them into a figure-eight.
-fn chain(segs: &[Seg], field: &Field) -> Vec<(Vec<P2>, Vec<usize>)> {
+fn chain(segs: &[Seg], field: &Field) -> Vec<(Vec<P2>, Vec<usize>, bool)> {
     let mut at: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
     for (k, s) in segs.iter().enumerate() {
         at.entry(s.a).or_default().push(k);
@@ -388,17 +431,38 @@ fn chain(segs: &[Seg], field: &Field) -> Vec<(Vec<P2>, Vec<usize>)> {
             continue;
         }
         used[start] = true;
+        let chain_high = segs[start].high;
         let mut points: Vec<(i32, i32)> = vec![segs[start].a, segs[start].b];
         let mut members: Vec<usize> = vec![start];
         let mut here = segs[start].b;
+        let mut closed = false;
         loop {
-            let next = at.get(&here).and_then(|list| list.iter().copied().find(|k| !used[*k]));
+            // At a T-junction or step/tab corner where multiple crease heights meet one vertex,
+            // stay on the same upper surface (`high`) so a closed top rim is never split by a
+            // lower holding-tab or step wall touching the same X/Y boundary.
+            let next = at.get(&here).and_then(|list| {
+                list.iter()
+                    .copied()
+                    .filter(|k| !used[*k])
+                    .min_by(|&a, &b| {
+                        let da = (segs[a].high - chain_high).abs();
+                        let db = (segs[b].high - chain_high).abs();
+                        let same_a = da <= MIN_STEP_MM * 2.5;
+                        let same_b = db <= MIN_STEP_MM * 2.5;
+                        same_b
+                            .cmp(&same_a)
+                            .then_with(|| da.total_cmp(&db))
+                            .then_with(|| a.cmp(&b))
+                    })
+                    .filter(|&k| (segs[k].high - chain_high).abs() <= MIN_STEP_MM * 4.0)
+            });
             let Some(k) = next else { break };
             used[k] = true;
             members.push(k);
             let s = segs[k];
             here = if s.a == here { s.b } else { s.a };
             if here == points[0] {
+                closed = true;
                 break;
             }
             points.push(here);
@@ -407,7 +471,7 @@ fn chain(segs: &[Seg], field: &Field) -> Vec<(Vec<P2>, Vec<usize>)> {
             }
         }
         if points.len() >= 4 {
-            loops.push((points.into_iter().map(xy).collect::<Vec<P2>>(), members));
+            loops.push((points.into_iter().map(xy).collect::<Vec<P2>>(), members, closed));
         }
     }
     loops
@@ -415,7 +479,7 @@ fn chain(segs: &[Seg], field: &Field) -> Vec<(Vec<P2>, Vec<usize>)> {
 
 /// Everything a [`CutEdge`] says about one walked loop: its two surfaces, the angle between them,
 /// which side the material is on, and whether a cutter can reach it.
-fn describe(field: &Field, rim: Vec<P2>, members: &[usize], segs: &[Seg], clear_mm: f64, number: usize) -> Option<CutEdge> {
+fn describe(field: &Field, rim: Vec<P2>, members: &[usize], segs: &[Seg], clear_mm: f64, number: usize, closed: bool) -> Option<CutEdge> {
     let [cw, ch] = field.cell_size();
     // The walked segments' own lengths, used to weight the two surfaces: a rim with a long flat
     // side and a short sloped one has the flat side's height as its height, not the mean of the
@@ -423,6 +487,8 @@ fn describe(field: &Field, rim: Vec<P2>, members: &[usize], segs: &[Seg], clear_
     let mut span = 0.0;
     let mut weighted_high = 0.0;
     let mut weighted_low = 0.0;
+    let mut min_wall_mm = f64::INFINITY;
+    let mut max_floor_z = f64::NEG_INFINITY;
     let mut longest: Option<(f64, usize)> = None;
     for k in members {
         let s = *segs.get(*k)?;
@@ -430,6 +496,8 @@ fn describe(field: &Field, rim: Vec<P2>, members: &[usize], segs: &[Seg], clear_
         span += len;
         weighted_high += s.high * len;
         weighted_low += s.low * len;
+        min_wall_mm = min_wall_mm.min((s.low - s.high).max(0.0));
+        max_floor_z = max_floor_z.max(-s.low);
         if longest.is_none_or(|(l, _)| len > l) {
             longest = Some((len, *k));
         }
@@ -498,6 +566,9 @@ fn describe(field: &Field, rim: Vec<P2>, members: &[usize], segs: &[Seg], clear_
         exact: false,
         prior_cutter_radius: None,
         tab_keepouts: Vec::new(),
+        closed,
+        min_wall_mm: if min_wall_mm.is_finite() { min_wall_mm } else { (low - high).max(0.0) },
+        max_floor_z: if max_floor_z.is_finite() { max_floor_z } else { -low },
     })
 }
 
@@ -534,7 +605,35 @@ fn segment_slope(field: &Field, s: &Seg) -> f64 {
     };
     let first = ((s.low - s.high) / across).max(0.0);
     let second = next.map_or(0.0, |d| ((d - s.low) / across).max(0.0));
-    first.max(second).max(wall_gradient(field, s.low_cell.0, s.low_cell.1))
+    // Check whether both sides of this boundary are flat plateaus (a single-cell vertical drop
+    // such as a shallow 0.3 mm pocket step), which is a true 90° vertical wall rather than a bevel.
+    let hi_i = s.low_cell.0 as i32 - s.dir.0;
+    let hi_j = s.low_cell.1 as i32 - s.dir.1;
+    let prev_hi_i = hi_i - s.dir.0;
+    let prev_hi_j = hi_j - s.dir.1;
+    let prev_hi = if prev_hi_i < 0 || prev_hi_j < 0 || prev_hi_i >= field.nx as i32 || prev_hi_j >= field.ny as i32 {
+        None
+    } else {
+        Some(field.depth[prev_hi_j as usize * field.nx + prev_hi_i as usize])
+    };
+    let flat_hi = prev_hi.is_none_or(|d| (d - s.high).abs() <= MIN_STEP_MM);
+    let flat_lo = next.is_some_and(|d| (d - s.low).abs() <= MIN_STEP_MM);
+    if flat_hi && flat_lo && (s.low - s.high) > MIN_STEP_MM {
+        return f64::INFINITY;
+    }
+    // If a shallow bevel ledge (`first <= 2.0`) sits above a steep vertical wall (`second > first * 3.0`),
+    // keep the bevel's own slope rather than letting the wall below mask the chamfer as 90°.
+    let effective_second = if first > 0.15 && first <= 2.0 && second > first * 3.0 {
+        0.0
+    } else {
+        second
+    };
+    let grad = if effective_second == 0.0 && second > first * 3.0 {
+        first
+    } else {
+        wall_gradient(field, s.low_cell.0, s.low_cell.1)
+    };
+    first.max(effective_second).max(grad)
 }
 
 /// The steepest rise over run around one cell, from central differences over the depth field.

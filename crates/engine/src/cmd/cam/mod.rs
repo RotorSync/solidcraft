@@ -104,7 +104,6 @@ pub(crate) const MIN_CUT_MM: f64 = 1e-3;
 /// a stock in two cells cannot (a 1e12 mm cell over a 160 mm blank is a 2 x 2 field).
 pub(crate) const MIN_CELLS_PER_SIDE: usize = 4;
 /// Default facing skim, mm, used when the job has no allowance left to take off.
-const DEFAULT_SKIM: f64 = 0.5;
 /// How finely an arc is broken into straight moves, mm, for `cam.path` and the simulator: the
 /// field is swept along the same chords the viewer is shown, so what an agent checks is what it
 /// watched. The G-code is still the post's, which emits the real arc.
@@ -278,6 +277,9 @@ pub struct CamJob {
     /// and the simulator plays them as standing — and the next plan from the document writes the
     /// real list.
     pub rebuild_declines: Vec<solidcraft_doc::cam::CamSkip>,
+    /// Typed set of derived-level operation IDs declined during settlement, independent of
+    /// operator-facing skip diagnostics so `skips_spent` never erases active exclusions.
+    pub declined_ids: std::collections::BTreeSet<String>,
     /// Per-session cache of `run_verify` results keyed by document state, operation signatures,
     /// setup, cell size, stock envelope, limit, and air-cut lift. Avoids repeating multi-minute
     /// heightfield verifications when `cam.verify`, `cam.setup.sheet`, and `cam.gcode.export` run
@@ -535,6 +537,9 @@ pub struct OpPlacement {
     /// the boundary geometry (`contour::tab_keepouts_for`). Consumed by downstream `deburr` ops
     /// and `cam.verify`'s tab-protection check.
     pub tab_keepouts: Vec<cam_core::ops::deburr::TabKeepout>,
+    /// R15-P0-06: Authoritative resolved compensation side (`Inside` or `Outside`) for a `contour`
+    /// operation so coverage checks and analytic stock replay never guess an omitted `side`.
+    pub contour_side: Option<cam_core::ops::contour::Side>,
     /// **What a `rest` pass decided**, when this operation is one: where it read the leftover, what
     /// stands there, what it cuts, what it ignores and why, and how its own moves measure against
     /// the stock it read. `None` on every other operation, and on a rest pass planned before the
@@ -1144,6 +1149,7 @@ impl CamJob {
     ///
     /// The other setup's list is untouched: a skip is a statement about **one program**, and a
     /// two-sided job planning side B must not erase what side A's program still cannot cut.
+    #[allow(dead_code)]
     pub(crate) fn set_skips(&mut self, setup: u8, list: Vec<solidcraft_doc::cam::CamSkip>) {
         self.setup.skipped.retain(|s| s.setup != setup);
         self.setup.skipped.extend(list);
@@ -1151,6 +1157,13 @@ impl CamJob {
         // unpublishable: those rows are in the new plan's hands now, and a list that still carried
         // them would name material twice — once as dropped and once as cut or declined anew.
         self.rebuild_declines.retain(|s| s.setup != setup);
+    }
+
+    /// R10-P1-04: Replace only the proposal's own `setup.skipped` entries for `setup` AFTER
+    /// post-accept settlement, preserving freshly generated `self.rebuild_declines` records.
+    pub(crate) fn set_plan_skips(&mut self, setup: u8, list: Vec<solidcraft_doc::cam::CamSkip>) {
+        self.setup.skipped.retain(|s| s.setup != setup);
+        self.setup.skipped.extend(list);
     }
 
     /// The features a plan named as ones it could not cut for one setup's program, in the order
@@ -2027,11 +2040,11 @@ pub const COMMANDS: &[CommandSpec] = &[
 mod checks;
 pub(crate) mod accept;
 mod face;
-mod job;
+pub(crate) mod job;
 mod machinability;
 mod ops;
 pub(crate) mod order;
-mod plan;
+pub(crate) mod plan;
 pub(crate) mod post;
 mod section;
 pub(crate) mod sequence;

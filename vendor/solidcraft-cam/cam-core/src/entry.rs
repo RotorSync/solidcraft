@@ -89,6 +89,12 @@ pub struct EntryRequest<'a> {
 
 /// Decide how to enter. Returns an error rather than silently plunging when nothing fits.
 pub fn plan(req: &EntryRequest<'_>) -> Result<EntryPlan> {
+    if !req.stepdown.is_finite() || req.stepdown < 0.001 {
+        return Err(Error::config(format!(
+            "entry stepdown must be finite and at least 0.001 mm, got {}",
+            req.stepdown
+        )));
+    }
     let (point, clearance) = req.region.max_inscribed_point().ok_or_else(|| {
         Error::geometry("cant find an entry point: the region is empty".to_string())
     })?;
@@ -384,6 +390,18 @@ pub fn free_run(region: &Region, p: P2, dir: P2, max: f64) -> f64 {
     max
 }
 
+/// Effective `(actual_pitch_mm_per_rev, descending_turns)` shared by both [`helix`] motion
+/// emission and [`EntryRecord::of`] so actual axial drop per revolution never exceeds small
+/// stepdowns and always matches reported telemetry.
+pub(crate) fn effective_helix_turns(helix_pitch: f64, drop: f64) -> (f64, f64) {
+    let req_pitch = helix_pitch.max(0.001);
+    if drop <= 1e-9 {
+        return (req_pitch, 0.0);
+    }
+    let turns = (drop / req_pitch).ceil().max(1.0);
+    (drop / turns, turns)
+}
+
 /// Cut a helical entry from `z_start` down to `z_depth`, then clean the floor with one
 /// flat turn.
 ///
@@ -407,8 +425,14 @@ pub fn helix(
     if drop <= 1e-9 {
         return Ok(());
     }
-    let pitch = plan.helix_pitch.max(0.05);
-    let turns = (drop / pitch).ceil().max(1.0);
+    let (_actual_pitch, turns) = effective_helix_turns(plan.helix_pitch, drop);
+    if turns > 5000.0 {
+        return Err(Error::geometry(format!(
+            "helix entry requires {turns:.0} turns for a {drop:.3} mm drop at pitch {:.4} mm — \
+             increase stepdown or ramp angle",
+            plan.helix_pitch
+        )));
+    }
     let per_turn = ((std::f64::consts::TAU * r) / HELIX_CHORD_MM).ceil().max(8.0);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let per_turn = per_turn as usize;
@@ -518,8 +542,7 @@ impl EntryRecord {
         match plan.mode {
             EntryMode::Helix => {
                 let r = plan.helix_radius;
-                let pitch = plan.helix_pitch.max(0.001);
-                let turns = (drop / pitch).ceil().max(1.0);
+                let (pitch, turns) = effective_helix_turns(plan.helix_pitch, drop);
                 let angle = helix_angle_deg(r, pitch);
                 record.helix_radius = r;
                 record.helix_pitch = pitch;
@@ -795,5 +818,69 @@ mod tests {
             }
         }
         assert!((b.position().map(|p| p.z).unwrap_or(0.0) + 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn helix_pitch_below_005_matches_emitted_revolutions() {
+        let region = crate::ops::drill::hole_region(P2::ORIGIN, 10.0, 1e-4);
+        let allowed = region.inflate(-1.5);
+        let req = EntryRequest {
+            region: &region,
+            allowed: &allowed,
+            tool_radius: 1.5,
+            stepdown: 0.020,
+            ramp_angle_deg: 10.0,
+            mode: EntryMode::Helix,
+            allow_plunge: false,
+            towards: None,
+        };
+        let ep = plan(&req).expect("helix fits");
+        assert!(ep.helix_pitch <= 0.020 + 1e-9, "pitch={}", ep.helix_pitch);
+        let rec = EntryRecord::of(&req, &ep, 1.0, None);
+        assert_eq!(rec.turns, 50, "1.0 mm / 0.020 mm = 50 turns, got {}", rec.turns);
+        assert!((rec.helix_pitch - 0.020).abs() <= 1e-6, "rec pitch={}", rec.helix_pitch);
+
+        let mut settings = crate::Settings::default();
+        settings.stepdown = 0.020;
+        let mut b = PathBuilder::new(settings, -1.0);
+        b.retract().unwrap();
+        b.hop_to(ep.point + P2::new(ep.helix_radius, 0.0)).unwrap();
+        helix(&mut b, &ep, 0.0, -1.0).unwrap();
+        let segs = b.into_segments();
+        let mut prev_ang: Option<f64> = None;
+        let mut prev_z = 0.0_f64;
+        let mut cum_ang = 0.0_f64;
+        for seg in &segs {
+            if let crate::model::Segment::Feed { to, .. } = seg {
+                if to[2] < prev_z - 1e-9 {
+                    let ang = (to[1] - ep.point.y).atan2(to[0] - ep.point.x);
+                    if let Some(pa) = prev_ang {
+                        let mut da = ang - pa;
+                        while da <= -std::f64::consts::PI { da += std::f64::consts::TAU; }
+                        while da > std::f64::consts::PI { da -= std::f64::consts::TAU; }
+                        let dz = prev_z - to[2];
+                        if da.abs() > 1e-6 {
+                            let implied_pitch = dz * (std::f64::consts::TAU / da.abs());
+                            assert!(
+                                implied_pitch <= 0.0201,
+                                "actual helix pitch {implied_pitch:.4} exceeds 0.020 mm stepdown!"
+                            );
+                        }
+                        cum_ang += da.abs();
+                    }
+                    prev_ang = Some(ang);
+                    prev_z = to[2];
+                } else if (to[2] - 0.0).abs() < 1e-9 {
+                    prev_ang = Some((to[1] - ep.point.y).atan2(to[0] - ep.point.x));
+                    prev_z = to[2];
+                }
+            }
+        }
+        let actual_turns = cum_ang / std::f64::consts::TAU;
+        assert!(
+            (actual_turns - rec.turns as f64).abs() <= 0.5,
+            "emitted turns ({actual_turns:.2}) must match EntryRecord ({})",
+            rec.turns
+        );
     }
 }

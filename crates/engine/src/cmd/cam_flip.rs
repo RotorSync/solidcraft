@@ -2457,26 +2457,33 @@ pub(crate) fn setup_views(job: &crate::cmd::cam::CamJob) -> Vec<CamSetupView> {
                         .rotary
                         .as_ref()
                         .map_or_else(|| PostRotary::default().park_z, |m| m.park_z);
+                    let check_cmd = job
+                        .machine
+                        .rotary
+                        .as_ref()
+                        .map(|m| m.check.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("check_4th");
+                    let enable_cmd = job
+                        .machine
+                        .rotary
+                        .as_ref()
+                        .map(|m| m.enable.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("enable_4th");
+                    let disable_cmd = job
+                        .machine
+                        .rotary
+                        .as_ref()
+                        .map(|m| m.disable.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("disable_4th");
                     if index == 0 {
                         out.push(format!(
                             "mount the blank in the 4th axis: its centre on the rotary centreline, its chuck end at X0, and {:.2} mm of it reaching toward the tailstock",
                             job.stock.size[0]
                         ));
-                        // `check_4th` is not a read-out. The firmware drives A +380° and then −380°
-                        // at the axis's fast rate to prove the endstop, then homes A
-                        // (`Endstops::check_4th`, carvera-fw-official
-                        // src/modules/tools/endstops/Endstops.cpp:793-850). Over a blank that is
-                        // already mounted, with the cutter where the last program left it, that is
-                        // a full turn each way into whatever is in the swing — so the step says so
-                        // before it tells the operator to run it, and says it before `enable_4th`.
-                        //
-                        // The height it names is the machine's, not a number written here: it is
-                        // the profile's `park_z`, the same one the program's park uses, so an
-                        // operator who moved the firmware's clearance sees the height they moved it
-                        // to rather than the one this sheet remembers. It is the firmware's
-                        // `coordinate.z_clearance` — a few mm *below* the top of travel, which is
-                        // what the words now say.
-                        out.push(format!("run `check_4th` at the console, then `enable_4th` — the program does not switch the module on for you; `check_4th` drives A up to a full turn each way to prove its endstop and re-homes the axis, so raise Z to the park height first (`G53 G0 Z{park_z:.0}`, the firmware's own `coordinate.z_clearance`, a few mm below the top of travel) and clear the swing before you run it"));
+                        out.push(format!("run `{check_cmd}` at the console, then `{enable_cmd}` — the program does not switch the module on for you; `{check_cmd}` drives A up to a full turn each way to prove its endstop and re-homes the axis, so raise Z to the park height first (`G53 G0 Z{park_z:.0}`, the firmware's own `coordinate.z_clearance`, a few mm below the top of travel) and clear the swing before you run it"));
                         out.push(format!("zero X on the chuck face and Y and Z on the centreline (the probe's `rotary` routine finds it); the program's A{:.0} is this mounting", a));
                         // The chuck is steel at the blank's mouth and nothing in the job models it:
                         // a facing pass runs to the cutter's own radius past X0. The check can only
@@ -2501,11 +2508,11 @@ pub(crate) fn setup_views(job: &crate::cmd::cam::CamJob) -> Vec<CamSetupView> {
                                 char::from(b'a' + u8::try_from(later).unwrap_or(0).min(25))
                             ));
                         }
-                        out.push("after the last index, `disable_4th` before taking the blank out".to_string());
+                        out.push(format!("after the last index, `{disable_cmd}` before taking the blank out"));
                     } else {
                         out.push(format!("index the 4th axis to A{a:.0}: the program lifts Z to the park height, parks Y and turns A for you"));
                         if index + 1 == setup.setup_count() {
-                            out.push("after the last index, `disable_4th` before taking the blank out".to_string());
+                            out.push(format!("after the last index, `{disable_cmd}` before taking the blank out"));
                         }
                     }
                 } else if placement.flip {

@@ -41,13 +41,20 @@ pub(super) fn order(s: &mut Session, p: &Value) -> Result<Value> {
             ),
         ));
     }
-    // The positions this setup's rows already hold, in the order the program runs them. Grouping
-    // permutes **within those slots**: the other setup's program is not this call's to move.
+    // R8-P0-01: Look up saved specifications strictly by operation ID (never by positional index
+    // into `job.setup.operations`, which may differ from `job.operations` due to declined rows or
+    // interleaved multi-setup document order).
+    let spec_by_id: std::collections::HashMap<&str, &solidcraft_doc::cam::CamOperation> = job
+        .setup
+        .operations
+        .iter()
+        .map(|spec| (spec.id.as_str(), spec))
+        .collect();
     let slots: Vec<usize> = job
         .operations
         .iter()
         .enumerate()
-        .filter(|(i, _)| job.setup.operations.get(*i).is_some_and(|spec| spec.setup == setup))
+        .filter(|(_, op)| spec_by_id.get(op.id.as_str()).is_some_and(|spec| spec.setup == setup))
         .map(|(i, _)| i)
         .collect();
     if slots.len() < 2 {
@@ -60,55 +67,88 @@ pub(super) fn order(s: &mut Session, p: &Value) -> Result<Value> {
             ),
         ));
     }
+    let blank_z = job.stock_envelope()[2];
     let rows: Vec<Row> = slots
         .iter()
         .map(|pos| {
-            let spec = job.setup.operations.get(*pos);
+            let op = &job.operations[*pos];
+            let spec = spec_by_id.get(op.id.as_str()).copied();
+            let tool = job
+                .placement
+                .get(op.id.as_str())
+                .map(|p| p.tool)
+                .or_else(|| spec.and_then(|s| s.tool))
+                .unwrap_or(job.tool_number);
+            let motion_depth = op
+                .segments
+                .iter()
+                .filter_map(|seg| match seg {
+                    cam_core::model::Segment::Feed { to, .. } | cam_core::model::Segment::Arc { to, .. } => Some(-to[2]),
+                    cam_core::model::Segment::Rapid { .. } => None,
+                })
+                .fold(0.0_f64, f64::max);
+            let eff_depth = spec.and_then(|s| s.depth).or((motion_depth > 1e-6).then_some(motion_depth));
             Row {
-                id: job.operations[*pos].id.clone(),
-                tool: spec.and_then(|spec| spec.tool).unwrap_or_default(),
-                // A finishing pass names the rough it was planned from; on a job that was accepted from
-                // a plan the link is on the row, so the pair is judged and moved together here too.
+                id: op.id.clone(),
+                tool,
                 after: spec
                     .and_then(|spec| spec.after.as_ref())
                     .and_then(|anchor| slots.iter().position(|other| &job.operations[*other].id == anchor)),
-                // **The parting cut is last**, whatever its cutter's block would say: the same rule
-                // `cam.plan` applies, read here from the operation the program holds.
-                release: spec
-                    .is_some_and(|spec| sequence::release_cut(&spec.op, spec.side.as_deref(), spec.depth, spec.tabs.is_some(), job.stock.size[2])),
+                release: spec.is_some_and(|spec| {
+                    let resolved_side = if spec.op.trim().eq_ignore_ascii_case("contour") {
+                        match job
+                            .placement
+                            .get(spec.id.as_str())
+                            .and_then(|p| p.contour_side)
+                            .or_else(|| super::plan::effective_contour_side(job, spec))
+                        {
+                            Some(cam_core::ops::contour::Side::Outside) => Some("outside"),
+                            Some(cam_core::ops::contour::Side::Inside) => Some("inside"),
+                            None => spec.side.as_deref(),
+                        }
+                    } else {
+                        spec.side.as_deref()
+                    };
+                    sequence::release_cut(&spec.op, resolved_side, eff_depth, spec.tabs.is_some(), blank_z)
+                }),
                 deburr: spec.is_some_and(|spec| spec.op.trim().eq_ignore_ascii_case("deburr")),
             }
         })
         .collect();
     let pinned = job.setup.order_pinned;
-    // The reading. `advance` is the motion each row really makes — the same sweep the simulator
-    // and `cam.verify` run — so the pass judges the program rather than a second description of it.
     let radii: Vec<f64> = rows.iter().map(|r| job.tools.iter().find(|t| t.number == r.tool).map_or(0.0, |t| t.tool.diameter / 2.0)).collect();
-    // The shape each row cuts with: a V-bit removes its cone, not a disc of its waist, and the
-    // order is judged against what the program really takes off.
     let tips: Vec<crate::cmd::cam_field::Tip> = rows
         .iter()
         .map(|r| job.tools.iter().find(|t| t.number == r.tool).map_or(crate::cmd::cam_field::Tip::Flat, |t| crate::cmd::cam_field::Tip::of(&t.tool)))
         .collect();
     let segments: Vec<&[cam_core::model::Segment]> = slots.iter().map(|pos| job.operations[*pos].segments.as_slice()).collect();
-    let pass = sequence::sequence(&rows, job.stock.size, |stock: &mut StockModel, i| {
+    let pass = sequence::sequence(&rows, job.stock_envelope(), |stock: &mut StockModel, i| {
         stock.cut_operation(segments[i], radii[i], tips[i]);
     });
     let apply = q.apply.unwrap_or(false);
     let force = q.force.unwrap_or(false);
     let advice = q.advice.unwrap_or(false);
-    // **A hand-made order is not quietly rearranged**, and a pinned job hears nothing about a
-    // cheaper order unless it asks: `may` is false, `view_of` is told the order is the operator's.
     let may = !pinned || force;
     let mut applied = false;
     if apply && may && pass.moved {
-        let Some(job) = s.cam.as_mut() else {
-            return Err(bad(CMD, "the job went away while it was being reordered"));
-        };
-        apply_order(job, &slots, &pass);
-        // The planner's order is the job's now, so the pin is spent: what had to be respected was
-        // the operator's hand, and he has just asked for this.
-        job.setup.order_pinned = false;
+        let orig = job.clone();
+        let mut next_setup = orig.setup.clone();
+        if !apply_order_to_setup(&mut next_setup, &pass) {
+            return Err(bad(CMD, "could not map reordered operation IDs back to saved specifications"));
+        }
+        // The planner's order is the job's now, so the pin is spent.
+        next_setup.order_pinned = false;
+        let machine = orig.machine.clone();
+        let mut rebuilt = super::job::plan_setup_over(s, &next_setup, Some(&orig), 0, Some(machine), CMD)?;
+        rebuilt.next_id = orig.next_id;
+        super::job::invalidate_from_setup(&mut rebuilt, setup);
+        s.cam = Some(rebuilt);
+        if let Err(e) = super::job::settle_rebuilt(s) {
+            s.cam = Some(orig);
+            super::job::job_changed(s);
+            return Err(e);
+        }
+        super::job::job_changed(s);
         applied = true;
         write_setup(s);
     }
@@ -127,24 +167,35 @@ pub(super) fn order(s: &mut Session, p: &Value) -> Result<Value> {
     to_value(reply)
 }
 
-/// Write the permutation into the job: the operations, the setup's own list and each operation's
-/// place in the program move together, so no reader can see one order and post another.
-fn apply_order(job: &mut CamJob, slots: &[usize], pass: &sequence::Order) {
-    let mut order: Vec<usize> = Vec::with_capacity(slots.len());
+/// Permute the saved specifications referenced by `pass.after` strictly by operation ID within the
+/// exact document slots those IDs already occupy, preserving declined specs and other setups.
+fn apply_order_to_setup(setup: &mut solidcraft_doc::cam::CamSetup, pass: &sequence::Order) -> bool {
+    let target_ids: std::collections::HashSet<&str> = pass.after.iter().map(String::as_str).collect();
+    let doc_slots: Vec<usize> = setup
+        .operations
+        .iter()
+        .enumerate()
+        .filter(|(_, spec)| target_ids.contains(spec.id.as_str()))
+        .map(|(i, _)| i)
+        .collect();
+    if doc_slots.len() != pass.after.len() {
+        return false;
+    }
+    let by_id: std::collections::HashMap<String, solidcraft_doc::cam::CamOperation> = doc_slots
+        .iter()
+        .map(|&idx| (setup.operations[idx].id.clone(), setup.operations[idx].clone()))
+        .collect();
+    let mut ordered: Vec<solidcraft_doc::cam::CamOperation> = Vec::with_capacity(pass.after.len());
     for id in &pass.after {
-        match slots.iter().position(|pos| job.operations.get(*pos).is_some_and(|o| &o.id == id)) {
-            Some(i) => order.push(i),
-            // Unreachable for the id list the pass was handed; leaving the job alone is the safe
-            // answer rather than writing half a permutation.
-            None => return,
-        }
+        let Some(spec) = by_id.get(id) else {
+            return false;
+        };
+        ordered.push(spec.clone());
     }
-    let operations: Vec<Operation> = slots.iter().map(|p| job.operations[*p].clone()).collect();
-    let specs: Vec<solidcraft_doc::cam::CamOperation> = slots.iter().map(|p| job.setup.operations[*p].clone()).collect();
-    for (slot, src) in slots.iter().zip(order.iter()) {
-        job.operations[*slot] = operations[*src].clone();
-        job.setup.operations[*slot] = specs[*src].clone();
+    for (slot, spec) in doc_slots.into_iter().zip(ordered.into_iter()) {
+        setup.operations[slot] = spec;
     }
+    true
 }
 
 /// The pass as a reply: the counts either way, and the sentence the panel and the setup sheet print.

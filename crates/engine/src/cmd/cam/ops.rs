@@ -300,26 +300,87 @@ fn commit(
     next_id: usize,
     cmd: &'static str,
 ) -> Result<()> {
+    let orig = s
+        .cam
+        .as_ref()
+        .ok_or_else(|| EngineError::Other("the CAM job went away while the operation was planned".to_string()))?
+        .clone();
+    let added_setup = spec.setup;
+    let affects_later_setup = orig.setup.operations.iter().any(|o| o.setup > added_setup);
+    if index < orig.operations.len() || affects_later_setup {
+        let mut next_setup = orig.setup.clone();
+        let spec_idx = if index < orig.operations.len() {
+            let target_id = orig.operations[index].id.clone();
+            let pos = orig
+                .setup
+                .operations
+                .iter()
+                .position(|o| o.id == target_id)
+                .ok_or_else(|| bad(cmd, format!("cannot locate saved specification for `{target_id}`")))?;
+            next_setup.operations.insert(pos, spec);
+            pos
+        } else {
+            let pos = next_setup.operations.len();
+            next_setup.operations.push(spec);
+            pos
+        };
+        let machine = orig.machine.clone();
+        let mut rebuilt = super::job::plan_setup_over(s, &next_setup, Some(&orig), spec_idx, Some(machine), cmd)?;
+        rebuilt.next_id = next_id;
+        super::job::invalidate_from_setup(&mut rebuilt, added_setup);
+        s.cam = Some(rebuilt);
+        if let Err(e) = super::job::settle_rebuilt(s) {
+            s.cam = Some(orig);
+            job_changed(s);
+            return Err(e);
+        }
+        job_changed(s);
+        write_setup(s);
+        return Ok(());
+    }
+    // Fast-path append onto the highest setup: replay carried stock and enforce release barriers.
+    if orig.is_rotary() {
+        let (_, detached) = super::job::replay_rotary_prefix_checked(
+            s,
+            &orig,
+            &orig.setup.operations,
+            added_setup,
+            true,
+            true,
+            cmd,
+        );
+        if let Some(rel_id) = detached {
+            return Err(bad(
+                cmd,
+                format!(
+                    "`{}` cannot be added on setup {} after tabless release cut `{rel_id}` detached the part from the blank",
+                    spec.id,
+                    super::view::setup_name(&orig, usize::from(added_setup)),
+                ),
+            ));
+        }
+    } else if let Some(rel_id) = super::job::check_flat_prefix_detached(s, &orig, added_setup, cmd)? {
+        return Err(bad(
+            cmd,
+            format!(
+                "`{}` cannot be added on setup {} after `{rel_id}` detached the part from the blank",
+                spec.id,
+                super::view::setup_name(&orig, usize::from(added_setup)),
+            ),
+        ));
+    }
     let Some(job) = s.cam.as_mut() else {
         return Err(EngineError::Other("the CAM job went away while the operation was planned".to_string()));
     };
-    // **A program cannot swap in a hand-loaded cutter mid-run.** An add is not a replan, so the
-    // order this row would make is checked here, against the operations the job already holds and
-    // before anything is written: a refusal leaves the job exactly as it was.
     if let Some(hand) = job.tools.iter().find(|t| t.hand_loaded) {
         let rotary = job.is_rotary();
         let mut runs: Vec<(String, String)> = Vec::new();
-        for (i, op) in job.operations.iter().enumerate() {
-            if i == index {
-                runs.push((operation.id.clone(), operation.tool.clone()));
-            }
+        for op in &job.operations {
             if rotary || job.setup_of(&op.id) == spec.setup {
                 runs.push((op.id.clone(), op.tool.clone()));
             }
         }
-        if index >= job.operations.len() {
-            runs.push((operation.id.clone(), operation.tool.clone()));
-        }
+        runs.push((operation.id.clone(), operation.tool.clone()));
         let refs: Vec<(&str, &str)> = runs.iter().map(|(id, tool)| (id.as_str(), tool.as_str())).collect();
         let which = if rotary || job.setup.setup_count() > 1 {
             format!("setup {}", super::view::setup_name(job, usize::from(spec.setup)))
@@ -329,18 +390,11 @@ fn commit(
         super::job::hand_loaded_in_order(hand.number, &which, &refs, cmd)?;
     }
     job.placement.insert(operation.id.clone(), placement);
-    job.operations.insert(index, operation);
-    // Which setup's program just gained it, before the record is moved into the job.
-    let added_setup = spec.setup;
-    job.setup.operations.insert(index, spec);
-    // The number the job named it with is spent now, and only now.
+    job.operations.push(operation);
+    job.setup.operations.push(spec);
     job.next_id = next_id;
-    // The program gained an operation, so the plan's list of features it could not cut is no
-    // longer a statement about it — that setup's list, and only that one.
-    skips_spent(job, added_setup);
-    // And so is every acceptance about that program: the place it named may have moved, or the
-    // leftover may be gone, and a decision about the program that was is not one about this one.
-    accepts_spent(job, added_setup);
+    super::job::invalidate_from_setup(job, added_setup);
+    job_changed(s);
     write_setup(s);
     Ok(())
 }
@@ -361,40 +415,62 @@ pub(super) fn add_many(s: &mut Session, list: &[CamAddParams], cmd: &'static str
         let name = q.id.clone().unwrap_or_else(|| q.op.clone());
         resolve_sketch_region(s, q.region.as_ref().and_then(|r| r.sketch), &name, cmd)?;
     }
-    let Some(job) = s.cam.as_ref() else {
+    let Some(orig_job) = s.cam.as_ref() else {
         return Err(EngineError::Other("there is no CAM job yet: run `cam.job.create` first, with the face to machine selected".to_string()));
     };
-    let mut taken: BTreeMap<String, String> = job.setup.operations.iter().map(|o| (o.id.clone(), o.op.clone())).collect();
-    let mut next_id = job.next_id;
-    let mut len = job.operations.len();
-    let mut planned = Vec::with_capacity(list.len());
+    // Stage onto a cloned working job so each operation in the batch sees the exact material,
+    // placements, and tab keepouts created by earlier operations in the same batch, and roll back
+    // atomically (leaving `s.cam` untouched) if any operation fails.
+    let orig = orig_job.clone();
+    let mut staged = orig.clone();
+    let mut taken: BTreeMap<String, String> = staged.setup.operations.iter().map(|o| (o.id.clone(), o.op.clone())).collect();
+    let mut next_id = staged.next_id;
+    let mut setups: Vec<u8> = Vec::with_capacity(list.len());
+    let mut earliest_spec_pos: usize = orig.setup.operations.len();
     for (i, q) in list.iter().enumerate() {
-        let (index, operation, placement, spec) = prepare_add(s, job, q.clone(), &taken, &mut next_id, len, cmd).map_err(|e| match e {
-            // The refusal names the operation, because a list has more than one: the caller
-            // has to know which entry of `ops` was the one that could not be planned.
+        let cur_len = staged.operations.len();
+        let (index, operation, placement, spec) = prepare_add(s, &staged, q.clone(), &taken, &mut next_id, cur_len, cmd).map_err(|e| match e {
             EngineError::BadParams { msg, .. } => bad(cmd, format!("ops[{i}] could not be planned, so none of the {} was added: {msg}", list.len())),
             other => other,
         })?;
+        let at = index.min(staged.operations.len());
+        // P1-02: Map built insertion position to `setup.operations` by operation ID (never drift
+        // across declined specs!).
+        let spec_at = if at < staged.operations.len() {
+            let target_id = staged.operations[at].id.as_str();
+            staged
+                .setup
+                .operations
+                .iter()
+                .position(|o| o.id == target_id)
+                .ok_or_else(|| bad(cmd, format!("cannot locate saved specification for `{target_id}`")))?
+        } else {
+            staged.setup.operations.len()
+        };
+        earliest_spec_pos = earliest_spec_pos.min(spec_at);
         taken.insert(spec.id.clone(), spec.op.clone());
-        planned.push((index, operation, placement, spec));
-        len += 1;
-    }
-    let Some(job) = s.cam.as_mut() else {
-        return Err(EngineError::Other("the CAM job went away while the operations were planned".to_string()));
-    };
-    let mut setups: Vec<u8> = Vec::with_capacity(planned.len());
-    for (index, operation, placement, spec) in planned {
-        let at = index.min(job.operations.len());
         setups.push(spec.setup);
-        job.placement.insert(operation.id.clone(), placement);
-        job.operations.insert(at, operation);
-        job.setup.operations.insert(at, spec);
+        staged.placement.insert(operation.id.clone(), placement);
+        staged.operations.insert(at, operation);
+        staged.setup.operations.insert(spec_at, spec);
     }
-    job.next_id = next_id;
-    for setup in setups {
-        skips_spent(job, setup);
-        accepts_spent(job, setup);
+    // R4-P0-01: Run authoritative program-order `plan_setup_over` UNCONDITIONALLY on every batch
+    // (including append-only batches!) so release barriers, opposing-side thinning, rotary
+    // cross-index detachment, and hand-loaded order are enforced identically across all paths.
+    let setup_snapshot = staged.setup.clone();
+    let machine = orig.machine.clone();
+    let mut final_job = super::job::plan_setup_over(s, &setup_snapshot, Some(&orig), earliest_spec_pos, Some(machine), cmd)?;
+    final_job.next_id = next_id;
+    if let Some(min_setup) = setups.iter().copied().min() {
+        super::job::invalidate_from_setup(&mut final_job, min_setup);
     }
+    s.cam = Some(final_job);
+    if let Err(e) = super::job::settle_rebuilt(s) {
+        s.cam = Some(orig);
+        job_changed(s);
+        return Err(e);
+    }
+    job_changed(s);
     write_setup(s);
     Ok(())
 }
@@ -751,6 +827,7 @@ pub(super) fn prepare_add(
         // The rims a `deburr` breaks, by the ids `cam.edges` reports. Empty is the default: every
         // reachable top rim of the stock this row is planned against.
         edges: q.edges.clone().unwrap_or_default(),
+        edge_targets: Vec::new(),
         // **What a rest pass finishes and what it refuses to chase.** The cutter whose reach defines
         // the leftover, where that leftover is read from, and the `ignore_below` threshold. All three
         // are absent on every other operation, and on a rest pass that names none the reference is
@@ -816,6 +893,12 @@ pub(super) fn prepare_spec(
         let body = body_for_setup(s, job, spec.setup, cmd)?;
         Some(operation_area_on(&body, job, spec.face, cmd)?)
     };
+    let rotary_top_z = if job.is_rotary() && spec.op.trim().eq_ignore_ascii_case("face") {
+        let body = body_for_setup(s, job, spec.setup, cmd)?;
+        super::plan::rotary_part_top_z(&body, job)
+    } else {
+        None
+    };
     // The part's own surface, read only for the operations held to it: a contour takes one depth
     // for the whole loop and is judged against the surface under it, a level clear has to leave the
     // ground standing above its floor, and the three surface passes are *planned* on it. Reading it
@@ -827,25 +910,60 @@ pub(super) fn prepare_spec(
         Some(i) => usize::try_from(i).unwrap_or(usize::MAX),
         None => len,
     };
-    let mut stock = StockModel::blank_of(job, job.setup.index_of(usize::from(spec.setup)));
-    for prior in job.setup.operations.iter().take(index.min(len)) {
-        if let Some(place) = job.placement.get(&prior.id) {
-            let swept = job.operations.iter().find(|o| o.id == prior.id).map_or(&[][..], |o| o.segments.as_slice());
-            take_material(&mut stock, job, prior, place, None, swept);
+    // R7-P0-01: Build the execution-order prefix strictly preceding the insertion point:
+    // all operations on earlier setups (`< spec.setup`), plus same-setup operations before `index`.
+    let prior_specs: Vec<solidcraft_doc::cam::CamOperation> = {
+        let same_setup_stop_id = if index < job.operations.len() {
+            Some(job.operations[index].id.as_str())
+        } else {
+            None
+        };
+        let mut out = Vec::new();
+        let mut reached_stop = false;
+        for &i in &super::job::execution_order(&job.setup.operations) {
+            let o = &job.setup.operations[i];
+            if o.setup > spec.setup {
+                continue;
+            }
+            if same_setup_stop_id == Some(o.id.as_str()) {
+                reached_stop = true;
+            }
+            if o.setup < spec.setup || !reached_stop {
+                out.push(o.clone());
+            }
         }
-    }
+        out
+    };
+    let prior_slice = prior_specs.as_slice();
+    let stock = if job.is_rotary() {
+        // Authoritative execution-order prefix replay (never credits future setups > spec.setup).
+        super::job::replay_rotary_prefix(s, job, prior_slice, spec.setup, true, cmd)
+    } else {
+        let mut st = if spec.setup == 0 {
+            StockModel::blank_of(job, job.setup.index_of(0))
+        } else {
+            super::job::start_stock(s, job, spec.setup, cmd)?
+        };
+        for prior in prior_slice.iter().filter(|o| o.setup == spec.setup) {
+            if let Some(place) = job.placement.get(&prior.id) {
+                let swept = job.operations.iter().find(|o| o.id == prior.id).map_or(&[][..], |o| o.segments.as_slice());
+                take_material(&mut st, job, prior, place, None, swept);
+            }
+        }
+        st
+    };
     // **The region this row really takes**, from the same reader `cam.plan` measures with: on a
     // level, its face region with the hole mouths filled in (`cleared_elsewhere`), so a row added
     // by hand cuts the mouths its neighbours do.
     let cleared = cleared_elsewhere(s, job, &spec, elsewhere.as_ref(), Some(&stock), cmd);
-    let (operation, placement) = match plan_operation(job, &spec, elsewhere.as_ref(), cleared.as_ref(), part.as_ref(), Some(&stock), cmd) {
+    let (operation, placement) = match plan_operation(job, &spec, elsewhere.as_ref(), cleared.as_ref(), part.as_ref(), Some(&stock), rotary_top_z, cmd) {
         Ok(v) => v,
         // The clipped region is a proposal the planner may decline (a sliver, a passage the cutter
         // cannot enter where the face let it ride in). The feature the row was drawn for is the
         // unclipped reading, so a clip that will not plan is dropped rather than the row.
         Err(first) => {
             let full = cleared_elsewhere(s, job, &spec, elsewhere.as_ref(), None, cmd);
-            match plan_operation(job, &spec, elsewhere.as_ref(), full.as_ref(), part.as_ref(), Some(&stock), cmd) {
+            match plan_operation(job, &spec, elsewhere.as_ref(), full.as_ref(), part.as_ref(), Some(&stock), rotary_top_z, cmd) {
                 Ok(v) => v,
                 Err(_) => return Err(first),
             }
@@ -895,20 +1013,50 @@ pub(super) fn toolpath_remove(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "cam.toolpath.remove";
     let q: CamRemoveParams = parse(CMD, p)?;
     ensure_cam(s)?;
-    {
-        let Some(job) = s.cam.as_mut() else {
+    let (orig, next_setup, removed_setup, resume_at, has_downstream) = {
+        let Some(job) = s.cam.as_ref() else {
             return Err(EngineError::Other("there is no CAM job to remove an operation from".to_string()));
         };
         let position = operation_position(job, q.id.as_deref(), q.index, CMD, "drop")?;
-        let removed_setup = job.setup.operations[position].setup;
-        let removed = job.operations.remove(position);
-        job.placement.remove(&removed.id);
-        job.setup.operations.remove(position);
-        // Dropping an operation can leave a feature the plan had already covered uncovered
-        // again, so the list it named is spent — that setup's, which is the program that changed.
-        skips_spent(job, removed_setup);
-        accepts_spent(job, removed_setup);
+        let removed_id = job.operations[position].id.clone();
+        let spec_pos = job
+            .setup
+            .operations
+            .iter()
+            .position(|o| o.id == removed_id)
+            .ok_or_else(|| bad(CMD, format!("saved specification for `{removed_id}` not found")))?;
+        let removed_setup = job.setup.operations.get(spec_pos).map_or(0, |o| o.setup);
+        let mut next_setup = job.setup.clone();
+        if spec_pos < next_setup.operations.len() {
+            next_setup.operations.remove(spec_pos);
+        }
+        let has_downstream = spec_pos < next_setup.operations.len()
+            || next_setup.operations.iter().any(|o| o.setup > removed_setup);
+        (job.clone(), next_setup, removed_setup, spec_pos, has_downstream)
+    };
+    let prev_cam = orig.clone();
+    let mut updated = if has_downstream {
+        let machine = orig.machine.clone();
+        let mut rebuilt = super::job::plan_setup_over(s, &next_setup, Some(&orig), resume_at, Some(machine), CMD)?;
+        rebuilt.next_id = orig.next_id;
+        rebuilt
+    } else {
+        let mut trimmed = orig;
+        let position = operation_position(&trimmed, q.id.as_deref(), q.index, CMD, "drop")?;
+        let removed = trimmed.operations.remove(position);
+        trimmed.placement.remove(&removed.id);
+        trimmed.setup = next_setup;
+        trimmed
+    };
+    super::job::invalidate_from_setup(&mut updated, removed_setup);
+    s.cam = Some(updated);
+    if has_downstream
+        && let Err(e) = super::job::settle_rebuilt(s)
+    {
+        s.cam = Some(prev_cam);
+        return Err(e);
     }
+    job_changed(s);
     write_setup(s);
     job_value(s)
 }
@@ -920,16 +1068,11 @@ pub(super) fn toolpath_move(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "cam.toolpath.move";
     let q: CamMoveParams = parse(CMD, p)?;
     ensure_cam(s)?;
-    let mut replan_setup: Option<solidcraft_doc::cam::CamSetup> = None;
-    {
-        let Some(job) = s.cam.as_mut() else {
+    let move_plan = {
+        let Some(job) = s.cam.as_ref() else {
             return Err(EngineError::Other("there is no CAM job to move an operation in".to_string()));
         };
         let from = operation_position(job, q.id.as_deref(), q.index, CMD, "move")?;
-        // `to` is a position in the program's order, so it has to be one: a caller that means the
-        // end says the last index it can see in `cam.job`. A number past it is refused rather than
-        // folded onto the end — an order that lands where it was not asked to is an order the
-        // caller cannot read back, and 1e12 is not "last", it is a bug.
         let last = job.operations.len().saturating_sub(1);
         let to = match usize::try_from(q.to) {
             Ok(t) if t <= last => t,
@@ -940,42 +1083,49 @@ pub(super) fn toolpath_move(s: &mut Session, p: &Value) -> Result<Value> {
                 ));
             }
         };
-        if from != to {
-            let operation = job.operations.remove(from);
-            job.operations.insert(to, operation);
-            let spec = job.setup.operations.remove(from);
-            let moved_is_deburr = spec.op == "deburr";
-            let moved_setup = spec.setup;
-            job.setup.operations.insert(to, spec);
-            // **A move is a decision.** The operator put that row where he wants it, and the run
-            // order is now his: `cam.order` and `cam.plan` read this flag and leave the order
-            // alone, saying what they would have done only when asked. A planner that quietly
-            // re-sorted a hand-made order would be overruling the one person who can see the
-            // machine.
-            job.setup.order_pinned = true;
-            // Finding 9.2: when moving a cutting op ahead of a downstream `deburr`, or moving a
-            // `deburr` later behind cutting ops on the same setup, replan so the `deburr` picks
-            // up updated `prior_cutter_radius` and `tab_keepouts` automatically. Moving a `deburr`
-            // *earlier* keeps the in-place move so `cam.verify` catches `deburr_no_edge`.
-            let affects_deburr = if moved_is_deburr {
-                to > from
-            } else {
-                job.setup
-                    .operations
-                    .iter()
-                    .skip(to + 1)
-                    .any(|o| o.setup == moved_setup && o.op == "deburr")
-            };
-            if affects_deburr {
-                replan_setup = Some(job.setup.clone());
-            }
+        if from == to {
+            None
+        } else {
+            let moved_id = job.operations[from].id.clone();
+            let spec_from = job
+                .setup
+                .operations
+                .iter()
+                .position(|o| o.id == moved_id)
+                .ok_or_else(|| bad(CMD, format!("saved specification for `{moved_id}` not found")))?;
+            let target_id = job.operations[to].id.clone();
+            let spec_to = job
+                .setup
+                .operations
+                .iter()
+                .position(|o| o.id == target_id)
+                .ok_or_else(|| bad(CMD, format!("saved specification for `{target_id}` not found")))?;
+            let mut next_setup = job.setup.clone();
+            let spec = next_setup.operations.remove(spec_from);
+            let ins = spec_to.min(next_setup.operations.len());
+            next_setup.operations.insert(ins, spec);
+            next_setup.order_pinned = true;
+            let earliest = spec_from.min(ins);
+            let min_setup = next_setup
+                .operations
+                .get(earliest..)
+                .and_then(|sl| sl.iter().map(|o| o.setup).min())
+                .unwrap_or(0);
+            Some((job.clone(), next_setup, earliest, min_setup))
         }
-    }
-    if let Some(setup) = replan_setup {
-        if let Ok(planned) = plan_setup(s, &setup, None, CMD) {
-            s.cam = Some(planned);
-            job_changed(s);
+    };
+    if let Some((orig, next_setup, earliest, min_setup)) = move_plan {
+        let prev_cam = orig.clone();
+        let machine = orig.machine.clone();
+        let mut rebuilt = super::job::plan_setup_over(s, &next_setup, Some(&orig), earliest, Some(machine), CMD)?;
+        rebuilt.next_id = orig.next_id;
+        super::job::invalidate_from_setup(&mut rebuilt, min_setup);
+        s.cam = Some(rebuilt);
+        if let Err(e) = super::job::settle_rebuilt(s) {
+            s.cam = Some(prev_cam);
+            return Err(e);
         }
+        job_changed(s);
     }
     write_setup(s);
     job_value(s)
@@ -1059,13 +1209,19 @@ pub(super) fn tools_set(s: &mut Session, p: &Value) -> Result<Value> {
     let mut setup = job.setup.clone();
     setup.tool = resolved.first().cloned().ok_or_else(|| bad(CMD, "tools is an empty list"))?;
     setup.tools = resolved;
-    // A different rack is a different program, on every setup it cuts: the plan's list of features
-    // it could not cut was worked out against the cutters that were mounted, not these.
-    setup.skipped.clear();
+    // A different rack is a different program, on every setup it cuts: skips, per-place
+    // acceptances, and residual readings from the previous rack are all spent.
+    super::job::invalidate_setup_doc(&mut setup, 0);
     // Planned before anything is written: a refused rack leaves the job alone, so a mistyped
     // speed cannot empty the panel's toolpaths on its way to an error message.
-    let job = plan_setup(s, &setup, None, CMD)?;
+    let prev_cam = s.cam.clone();
+    let job = plan_setup_over(s, &setup, prev_cam.as_ref(), 0, None, CMD)?;
     s.cam = Some(job);
+    if let Err(e) = super::job::settle_rebuilt(s) {
+        s.cam = prev_cam;
+        job_changed(s);
+        return Err(e);
+    }
     job_changed(s);
     write_setup(s);
     job_value(s)
@@ -1196,10 +1352,17 @@ pub(super) fn toolpath_set(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-        // A refresh moves numbers, not geometry: the plan is remade on the same paths, so the list
-        // of features an earlier plan named uncovered stands.
-        let planned = plan_setup(s, &setup, None, CMD)?;
+        // R9-P1-03: Refreshing cut numbers changes program parameters across all setups, so prior
+        // skips, per-place acceptances, and residual readings are invalidated consistently.
+        super::job::invalidate_setup_doc(&mut setup, 0);
+        let prev_cam = s.cam.clone();
+        let planned = plan_setup_over(s, &setup, prev_cam.as_ref(), 0, None, CMD)?;
         s.cam = Some(planned);
+        if let Err(e) = super::job::settle_rebuilt(s) {
+            s.cam = prev_cam;
+            job_changed(s);
+            return Err(e);
+        }
         job_changed(s);
         write_setup(s);
         let mut reply = job_value(s)?;
@@ -1216,7 +1379,14 @@ pub(super) fn toolpath_set(s: &mut Session, p: &Value) -> Result<Value> {
         }
         return Ok(reply);
     }
-    let position = operation_position(job, q.id.as_deref(), q.index, CMD, "re-tool")?;
+    let op_position = operation_position(job, q.id.as_deref(), q.index, CMD, "re-tool")?;
+    let target_op_id = job.operations[op_position].id.clone();
+    let position = job
+        .setup
+        .operations
+        .iter()
+        .position(|o| o.id == target_op_id)
+        .ok_or_else(|| bad(CMD, format!("saved specification for `{target_op_id}` not found")))?;
     if q.tool.is_none()
         && q.region.is_none()
         && !q.clear_region
@@ -1286,6 +1456,16 @@ pub(super) fn toolpath_set(s: &mut Session, p: &Value) -> Result<Value> {
         // how many there are, and the width and height are millimetres of material it leaves.
         if t.count == 0 {
             return Err(bad(CMD, "`tabs.count` is how many tabs the pass leaves standing, so it is at least 1 — or use `clear_tabs` to leave none"));
+        }
+        if t.count > cam_core::ops::contour::MAX_TABS as u64 {
+            return Err(bad(
+                CMD,
+                format!(
+                    "`tabs.count` ({}) exceeds the maximum supported tab count ({})",
+                    t.count,
+                    cam_core::ops::contour::MAX_TABS
+                ),
+            ));
         }
         if !t.width.is_finite() || t.width <= 0.0 {
             return Err(bad(
@@ -1468,7 +1648,7 @@ pub(super) fn toolpath_set(s: &mut Session, p: &Value) -> Result<Value> {
     // uncut may now be covered, and one it covered may not be any more. Only this operation's own
     // setup is affected — the other side's program is untouched.
     let aim_setup = setup.operations[position].setup;
-    setup.skipped.retain(|s| s.setup != aim_setup);
+    super::job::invalidate_setup_doc(&mut setup, aim_setup);
     // **Only the edited operation and the ones after it are planned again.** This command changes one
     // slot — or one region, one lead, one coolant word — of one operation, so every row before it in
     // the run order meets exactly the material it met the first time, and its motion is already
@@ -1479,9 +1659,14 @@ pub(super) fn toolpath_set(s: &mut Session, p: &Value) -> Result<Value> {
     // twelve-minute walk of ninety-three operations for one cutter and a walk that starts at the
     // operation he touched — his report, "changing one operation's bit took over 10 minutes because
     // it re-planned everything" (see [`plan_setup_over`]).
-    let kept = s.cam.as_ref();
-    let planned = plan_setup_over(s, &setup, kept, position, None, CMD)?;
+    let prev_cam = s.cam.clone();
+    let planned = plan_setup_over(s, &setup, prev_cam.as_ref(), position, None, CMD)?;
     s.cam = Some(planned);
+    if let Err(e) = super::job::settle_rebuilt(s) {
+        s.cam = prev_cam;
+        job_changed(s);
+        return Err(e);
+    }
     job_changed(s);
     write_setup(s);
     let mut reply = job_value(s)?;

@@ -155,12 +155,20 @@ pub fn plan(req: &FaceRequest<'_>) -> Result<Operation> {
                 let pa = *start + *dir * t0;
                 let pb = *start + *dir * t1;
                 if first_pass {
-                    // Arrive at the first pass, then ramp down along it. On the first level
-                    // `cut_to` is 0 (the stock top), on later levels it is the floor of the pass
-                    // above, whose column at this XY has already been cut.
-                    b.reenter(pa, cut_to)?;
+                    // Arrive at the first pass, then ramp down along it. On a keep-out clipped
+                    // first layer `pa` may sit over raw stock rather than outside the overhang, so
+                    // air-reenter to 0.5 mm above `cut_to` and kiss the top at plunge feed.
+                    if (cut_to - req.from).abs() <= 1e-6 && req.region.is_some() {
+                        let approach = (cut_to + 0.5).min(settings.safe_z);
+                        b.reenter(pa, approach)?;
+                        if cut_to < approach - 1e-9 {
+                            b.feed_to(P3::at(pa, cut_to), settings.plunge)?;
+                        }
+                    } else {
+                        b.reenter(pa, cut_to)?;
+                    }
                     let drop = cut_to - *z;
-                    let run = ramp.min(t1 - t0).max(0.01);
+                    let run = ramp.min(t1 - t0);
                     if drop > 1e-9 {
                         for i in 1..=8 {
                             #[allow(clippy::cast_precision_loss)]
@@ -168,10 +176,9 @@ pub fn plan(req: &FaceRequest<'_>) -> Result<Operation> {
                             b.feed(P3::at(pa + *dir * (run * t), cut_to - drop * t))?;
                         }
                     }
-                    // The ramp is shorter than the pass on every face of any length; when a
-                    // keep-out has cut the first span back to less than the ramp, the tool is
-                    // already at the far end of it and does not go back for a second pass.
-                    if req.region.is_none() || run < t1 - t0 - 1e-9 {
+                    // Always return to `pa` at final layer depth `*z` whenever a ramp occurred so
+                    // the ramped entry wedge is cleaned completely even on a clipped short span.
+                    if drop > 1e-9 {
                         b.feed(P3::at(pa, *z))?;
                     }
                     first_pass = false;
@@ -185,11 +192,17 @@ pub fn plan(req: &FaceRequest<'_>) -> Result<Operation> {
                         Some(region) => b.xy().is_some_and(|p| region.segment_inside(p, pa, 0.5)),
                     };
                     if !link_cut {
-                        // Crossing a keepout/island gap: only the column down to `cut_to` is
-                        // cleared air, NOT `*z`. Descend rapidly through cleared air to `cut_to`
-                        // (`air_reentry = true`), then plunge into the uncut span at `settings.plunge`
-                        // (`air_reentry = false`, never cutting feed).
-                        b.reenter(pa, cut_to)?;
+                        // Crossing a keepout/island gap: on the raw-stock first layer, stop 0.5 mm
+                        // above `cut_to` during air re-entry and kiss `cut_to` at plunge feed too.
+                        if (cut_to - req.from).abs() <= 1e-6 && req.region.is_some() {
+                            let approach = (cut_to + 0.5).min(settings.safe_z);
+                            b.reenter(pa, approach)?;
+                            if cut_to < approach - 1e-9 {
+                                b.feed_to(P3::at(pa, cut_to), settings.plunge)?;
+                            }
+                        } else {
+                            b.reenter(pa, cut_to)?;
+                        }
                         b.plunge_to(*z)?;
                     } else {
                         b.feed(P3::at(pa, *z))?;

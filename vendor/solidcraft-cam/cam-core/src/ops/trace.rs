@@ -276,11 +276,14 @@ pub fn plan(req: &TraceRequest<'_>) -> Result<Operation> {
             )));
         }
     }
-    let start_z = if req.reach.surface.is_finite()
-        && req.reach.surface < -1e-6
-        && req.reach.surface > req.depth + 1e-6
-    {
-        req.reach.surface
+    let start_z = if req.reach.surface.is_finite() && req.reach.surface < -1e-6 {
+        if req.reach.surface > req.depth + 1e-6 {
+            req.reach.surface
+        } else {
+            // Surface is already at or below target depth: take a single clean finish pass at
+            // `req.depth` instead of falling back to Z=0 and cutting empty air.
+            (req.depth + settings.stepdown).min(0.0)
+        }
     } else {
         0.0
     };
@@ -402,9 +405,24 @@ pub fn plan(req: &TraceRequest<'_>) -> Result<Operation> {
 /// The caller's path as the cutter's centre runs it: every piece offset by the cutter's radius plus
 /// the stock left standing, on the side asked for. The pieces are held to meeting each other,
 /// because a trace is one path and a gap in it would be a rapid through the part.
+/// Intersect two infinite lines `(a0 -> a1)` and `(b0 -> b1)`; returns `(t_a, t_b, point)` or `None` if parallel.
+fn line_line_intersect(a0: P2, a1: P2, b0: P2, b1: P2) -> Option<(f64, f64, P2)> {
+    let da = a1 - a0;
+    let db = b1 - b0;
+    let det = da.x * db.y - da.y * db.x;
+    if det.abs() <= 1e-12 {
+        return None;
+    }
+    let rhs = b0 - a0;
+    let ta = (rhs.x * db.y - rhs.y * db.x) / det;
+    let tb = (rhs.x * da.y - rhs.y * da.x) / det;
+    Some((ta, tb, P2::new(a0.x + ta * da.x, a0.y + ta * da.y)))
+}
+
 fn offset_path(req: &TraceRequest<'_>) -> Result<Vec<Prim>> {
     let d = req.tool.radius() + req.radial_stock;
-    let mut out: Vec<Prim> = Vec::with_capacity(req.path.len());
+    let mut norm: Vec<Prim> = Vec::with_capacity(req.path.len());
+    let mut raw: Vec<Prim> = Vec::with_capacity(req.path.len());
     for (i, prim) in req.path.iter().enumerate() {
         if prim.is_degenerate() {
             return Err(Error::geometry(format!(
@@ -413,8 +431,9 @@ fn offset_path(req: &TraceRequest<'_>) -> Result<Vec<Prim>> {
                 i + 1
             )));
         }
-        if let Some(prev) = i.checked_sub(1).and_then(|j| req.path.get(j)) {
-            let gap = prev.end().dist(prim.start());
+        let mut p_norm = *prim;
+        if let Some(prev) = norm.last() {
+            let gap = prev.end().dist(p_norm.start());
             if gap > 1e-3 {
                 return Err(Error::geometry(format!(
                     "{}: piece {} starts {gap:.3} mm from where piece {i} ended — a trace is one path, \
@@ -423,8 +442,167 @@ fn offset_path(req: &TraceRequest<'_>) -> Result<Vec<Prim>> {
                     i + 1
                 )));
             }
+            // Snap sub-micron endpoint jitter onto `prev.end()` so corner centres agree identically.
+            if gap > 1e-9 {
+                if let Prim::Line { b, .. } = p_norm {
+                    p_norm = Prim::Line { a: prev.end(), b };
+                    if p_norm.is_degenerate() {
+                        return Err(Error::geometry(format!(
+                            "{}: piece {} collapses to zero length after endpoint normalization",
+                            req.id,
+                            i + 1
+                        )));
+                    }
+                }
+            }
         }
-        out.push(offset_prim(prim, req.side, d)?);
+        norm.push(p_norm);
+        raw.push(offset_prim(&p_norm, req.side, d)?);
+    }
+    if req.side == TraceSide::On || raw.len() < 2 {
+        return Ok(raw);
+    }
+    let input_closed = req
+        .path
+        .first()
+        .zip(req.path.last())
+        .is_some_and(|(f, l)| f.start().dist(l.end()) <= 1e-3);
+
+    // Join one offset corner `(prev, next)` using the original primitives' turn sense at `corner`:
+    // - Inside turns NEVER synthesize a fake circular arc: line-line intersections must lie inside
+    //   both segments, and short/collapsed or unsupported inside corners are refused explicitly.
+    // - Outside turns emit a true circular connector around `corner` of radius `d` in the exterior
+    //   turn direction.
+    let join_corner = |prev: &mut Prim,
+                       next: &mut Prim,
+                       orig_prev: &Prim,
+                       orig_next: &Prim,
+                       corner: P2|
+     -> Result<Option<Prim>> {
+        if prev.end().dist(next.start()) <= 1e-4 {
+            return Ok(None);
+        }
+        let t1 = orig_prev.tangent_at(1.0).unit();
+        let t2 = orig_next.tangent_at(0.0).unit();
+        let cross = t1.x * t2.y - t1.y * t2.x;
+        let dot = t1.x * t2.x + t1.y * t2.y;
+        let is_inside = match req.side {
+            TraceSide::Left => cross > 1e-6,
+            TraceSide::Right => cross < -1e-6,
+            TraceSide::On => false,
+        };
+        let is_outside = match req.side {
+            TraceSide::Left => cross < -1e-6 || (cross.abs() <= 1e-6 && dot < 0.0),
+            TraceSide::Right => cross > 1e-6 || (cross.abs() <= 1e-6 && dot < 0.0),
+            TraceSide::On => false,
+        };
+        if is_inside {
+            if let (Prim::Line { a: a0, b: a1 }, Prim::Line { a: b0, b: b1 }) = (*prev, *next) {
+                if let Some((ta, tb, ix)) = line_line_intersect(a0, a1, b0, b1) {
+                    if ta > 1e-6 && ta <= 1.0 + 1e-9 && tb >= -1e-9 && tb < 1.0 - 1e-6 {
+                        *prev = Prim::Line { a: a0, b: ix };
+                        *next = Prim::Line { a: ix, b: b1 };
+                        return Ok(None);
+                    }
+                }
+                return Err(Error::geometry(format!(
+                    "{}: inside corner at ({:.3}, {:.3}) is too tight for offset {:.3} mm — adjacent segment collapses",
+                    req.id, corner.x, corner.y, d
+                )));
+            }
+            return Err(Error::geometry(format!(
+                "{}: inside arc/line corner at ({:.3}, {:.3}) cannot be safely trimmed for offset {:.3} mm",
+                req.id, corner.x, corner.y, d
+            )));
+        }
+        if is_outside && d > 1e-4 {
+            let prev_end = prev.end();
+            let next_start = next.start();
+            let r1 = prev_end.dist(corner);
+            let r2 = next_start.dist(corner);
+            if (r1 - d).abs() <= 1e-2 && (r2 - d).abs() <= 1e-2 {
+                let a1 = (prev_end.y - corner.y).atan2(prev_end.x - corner.x);
+                let a2 = (next_start.y - corner.y).atan2(next_start.x - corner.x);
+                // Normalize signed difference to (-PI, PI] first, then verify its sign agrees with
+                // the exterior turn (preventing tiny endpoint jitter from wrapping into a 359.9° arc!).
+                let mut sweep = a2 - a1;
+                while sweep <= -std::f64::consts::PI {
+                    sweep += std::f64::consts::TAU;
+                }
+                while sweep > std::f64::consts::PI {
+                    sweep -= std::f64::consts::TAU;
+                }
+                if (sweep.abs() - std::f64::consts::PI).abs() <= 1e-4 {
+                    sweep = match req.side {
+                        TraceSide::Left => -std::f64::consts::PI,
+                        TraceSide::Right => std::f64::consts::PI,
+                        TraceSide::On => 0.0,
+                    };
+                }
+                let wrong_sign = match req.side {
+                    TraceSide::Left => sweep > 1e-5,
+                    TraceSide::Right => sweep < -1e-5,
+                    TraceSide::On => false,
+                };
+                if wrong_sign {
+                    return Ok(Some(Prim::line(prev_end, next_start)));
+                }
+                if sweep.abs() > 1e-5 {
+                    return Ok(Some(Prim::Arc(Arc::new(corner, d, a1, sweep))));
+                }
+            }
+        }
+        Ok(Some(Prim::line(prev.end(), next.start())))
+    };
+
+    let mut out: Vec<Prim> = Vec::with_capacity(raw.len() * 2);
+    out.push(raw[0]);
+    for i in 1..raw.len() {
+        let corner = norm[i].start();
+        let mut next = raw[i];
+        let conn = {
+            let prev = out.last_mut().expect("non-empty out");
+            join_corner(prev, &mut next, &norm[i - 1], &norm[i], corner)?
+        };
+        if out.last().is_some_and(Prim::is_degenerate) {
+            return Err(Error::geometry(format!(
+                "{}: offset {:.3} mm collapses segment before ({:.3}, {:.3})",
+                req.id, d, corner.x, corner.y
+            )));
+        }
+        if let Some(c) = conn {
+            if !c.is_degenerate() {
+                out.push(c);
+            }
+        }
+        if next.is_degenerate() {
+            return Err(Error::geometry(format!(
+                "{}: offset {:.3} mm collapses segment after ({:.3}, {:.3})",
+                req.id, d, corner.x, corner.y
+            )));
+        }
+        out.push(next);
+    }
+    if input_closed && out.len() >= 2 {
+        let corner = norm[0].start();
+        let last_orig = norm.last().expect("non-empty path");
+        let first_orig = &norm[0];
+        let mut last = out.pop().expect("non-empty out");
+        let mut first = out.remove(0);
+        let conn = join_corner(&mut last, &mut first, last_orig, first_orig, corner)?;
+        if first.is_degenerate() || last.is_degenerate() {
+            return Err(Error::geometry(format!(
+                "{}: closing corner at ({:.3}, {:.3}) collapses under offset {:.3} mm",
+                req.id, corner.x, corner.y, d
+            )));
+        }
+        out.insert(0, first);
+        out.push(last);
+        if let Some(c) = conn {
+            if !c.is_degenerate() {
+                out.push(c);
+            }
+        }
     }
     Ok(out)
 }
@@ -843,5 +1021,122 @@ mod tests {
             vec![3, 3, 3],
             "the clearance moves scale with the pass count: {above:?}"
         );
+    }
+
+    #[test]
+    fn trace_surface_already_at_depth_skips_air_passes() {
+        let tool = Tool::new("T1", crate::tool::ToolType::Flat, 3.175);
+        let mut settings = Settings::default();
+        settings.stepdown = 0.5;
+        let path = vec![Prim::Line {
+            a: P2::new(0.0, 0.0),
+            b: P2::new(20.0, 0.0),
+        }];
+        let mut req = TraceRequest::new("t-air", &tool, settings, &path, -10.0);
+        req.reach.surface = -10.0;
+        let op = plan(&req).expect("trace plans");
+        // Compare against an uncut trace (surface = 0.0): skipping the 19 air layers above -9.5 mm
+        // must cut feed length by > 80% and keep every horizontal cut at Z <= -9.5 mm.
+        let mut full_req = TraceRequest::new("t-full", &tool, settings, &path, -10.0);
+        full_req.reach.surface = 0.0;
+        let full = plan(&full_req).expect("full trace plans");
+        assert!(
+            op.feed_length() < full.feed_length() * 0.25,
+            "surface already at -10 mm must skip air passes: op={:.1} mm vs full={:.1} mm",
+            op.feed_length(),
+            full.feed_length()
+        );
+        for seg in &op.segments {
+            if let crate::model::Segment::Feed { to, .. } = seg {
+                assert!(
+                    to[2] <= -9.5 + 1e-6,
+                    "no air cutting above -9.5 mm expected, saw z={:.3}",
+                    to[2]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trace_offset_corner_has_continuous_join_without_diagonal_shortcut() {
+        // (0,0) -> (10,0) -> (10,10) offset left by 1.0 mm (tool diameter 2.0):
+        // inside corner must trim cleanly to (9, 1) rather than jumping diagonally (10,1) -> (9,10)!
+        let tool = Tool::new("T1", crate::tool::ToolType::Flat, 2.0);
+        let settings = Settings::default();
+        let path = vec![
+            Prim::line(P2::new(0.0, 0.0), P2::new(10.0, 0.0)),
+            Prim::line(P2::new(10.0, 0.0), P2::new(10.0, 10.0)),
+        ];
+        let mut req = TraceRequest::new("t-corner", &tool, settings, &path, -1.0);
+        req.side = TraceSide::Left;
+        req.entry = crate::entry::EntryMode::Plunge;
+        let op = plan(&req).expect("offset trace plans");
+        let pts: Vec<[f64; 2]> = op
+            .segments
+            .iter()
+            .filter_map(|s| match s {
+                crate::model::Segment::Feed { to, .. } if (to[2] - (-1.0)).abs() < 1e-4 => Some([to[0], to[1]]),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            pts.iter().any(|p| (p[0] - 9.0).abs() < 1e-3 && (p[1] - 1.0).abs() < 1e-3),
+            "inside offset corner must meet at exact intersection (9, 1): {pts:?}"
+        );
+        assert!(
+            !pts.iter().any(|p| (p[0] - 10.0).abs() < 1e-3 && (p[1] - 1.0).abs() < 1e-3),
+            "must not overshoot to (10, 1) and jump diagonally: {pts:?}"
+        );
+    }
+
+    #[test]
+    fn closed_offset_square_joins_final_seam() {
+        let tool = Tool::new("T1", crate::tool::ToolType::Flat, 2.0);
+        let path = [
+            Prim::line(P2::new(0.0, 0.0), P2::new(10.0, 0.0)),
+            Prim::line(P2::new(10.0, 0.0), P2::new(10.0, 10.0)),
+            Prim::line(P2::new(10.0, 10.0), P2::new(0.0, 10.0)),
+            Prim::line(P2::new(0.0, 10.0), P2::new(0.0, 0.0)),
+        ];
+        let mut req = TraceRequest::new("sq-closed", &tool, Settings::default(), &path, -1.0);
+        req.side = TraceSide::Left;
+        req.overlap = 0.5;
+        let off = offset_path(&req).expect("closed square offset succeeds");
+        assert_eq!(off.len(), 4);
+        let start = off.first().unwrap().start();
+        let end = off.last().unwrap().end();
+        assert!(start.dist(end) <= 1e-6, "closing seam must be closed: start={start:?}, end={end:?}");
+        assert!(start.dist(P2::new(1.0, 1.0)) <= 1e-6, "expected (1,1), got {start:?}");
+        plan(&req).expect("closed offset trace with overlap plans cleanly");
+    }
+
+    #[test]
+    fn short_inside_offset_corner_refused() {
+        let tool = Tool::new("T1", crate::tool::ToolType::Flat, 2.0);
+        let path = [
+            Prim::line(P2::new(0.0, 0.0), P2::new(0.5, 0.0)),
+            Prim::line(P2::new(0.5, 0.0), P2::new(0.5, 10.0)),
+        ];
+        let mut req = TraceRequest::new("short-in", &tool, Settings::default(), &path, -1.0);
+        req.side = TraceSide::Left;
+        let err = plan(&req).expect_err("0.5 mm leg with 1.0 mm inside offset must be refused");
+        assert!(err.to_string().contains("too tight"), "{err}");
+    }
+
+    #[test]
+    fn near_tangent_jitter_outside_join_never_wraps_full_circle() {
+        let tool = Tool::new("T1", crate::tool::ToolType::Flat, 2.0);
+        let path = [
+            Prim::line(P2::new(-10.0, 0.0), P2::new(0.0, 0.0)),
+            Prim::line(P2::new(-0.0009, 0.0), P2::new(9.9991, -0.002)),
+        ];
+        let mut req = TraceRequest::new("jitter-join", &tool, Settings::default(), &path, -1.0);
+        req.side = TraceSide::Left;
+        let off = offset_path(&req).expect("near-tangent jitter offset succeeds");
+        for prim in &off {
+            if let Prim::Arc(a) = prim {
+                assert!(a.sweep.abs() < 0.1, "near-tangent arc must not wrap full circle, got sweep={}", a.sweep);
+            }
+        }
     }
 }

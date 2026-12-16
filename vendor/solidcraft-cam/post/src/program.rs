@@ -123,6 +123,9 @@ pub(crate) fn program(
     }
 
     let mut loaded: Option<&str> = None;
+    // Track the spindle speed actually commanded on the machine so returning from an overridden
+    // speed back to the tool's nominal RPM on the same tool re-emits `M3 S<nominal>`.
+    let mut last_rpm: Option<f64> = None;
     // The collet the spindle holds, once a tool has told us: `(S index)`. `None` is "not
     // known", and an unknown collet never produces an `S` operand — the post does not guess.
     let mut loaded_collet: Option<u32> = None;
@@ -137,8 +140,16 @@ pub(crate) fn program(
             })?;
 
         if loaded != Some(op.tool.as_str()) {
+            if tool.hand_loaded && loaded.is_some() {
+                return Err(PostError::BadToolId(format!(
+                    "{} is hand-loaded (emits no M6) and cannot run after {}",
+                    tool.id,
+                    loaded.unwrap_or("")
+                )));
+            }
             tool_change(&mut em, style, tool, &mut loaded_collet, job.rotary.is_some())?;
             loaded = Some(op.tool.as_str());
+            last_rpm = Some(tool.rpm());
         }
         // The line an operator `goto`s to resume this operation mid-cut: pause, jog Z up, MDI
         // `goto N`, resume. It is written for **every** operation — not only where a tool changes —
@@ -151,16 +162,13 @@ pub(crate) fn program(
             resume_prefix(&op.id, &op.kind, &op.tool),
             tool.describe_at(op.spindle_rpm(tool))
         ));
-        // A speed of its own: an operation that runs the cutter faster or slower than the tool
-        // is described as running needs an `M3` of its own, and nothing else in the file changes
-        // it. Absent (`None`) is the tool's speed, which the tool change has already started, so
-        // a document that says nothing writes nothing. The number comes from the same place the
-        // banner above quotes ([`Operation::spindle_rpm`]), so the header and the word cannot
-        // disagree about the speed this cut runs at.
+        // A speed of its own: compare against `last_rpm` (what the spindle is actually turning at),
+        // not `tool.rpm()`, so `nominal -> override -> nominal` on the same tool restores nominal RPM.
         let rpm = op.spindle_rpm(tool);
-        if (rpm - tool.rpm()).abs() > 1e-9 {
+        if last_rpm.is_none_or(|prev| (rpm - prev).abs() > 1e-9) {
             em.comment(&format!("{} spindle {} rpm", op.id, trim_num(rpm)));
             em.spindle_on(rpm, style.dwell_word, style.dwell_s);
+            last_rpm = Some(rpm);
         }
 
         // The 4th axis turns here, between two setups: the reference post's safe moves, not a bare
@@ -185,10 +193,27 @@ pub(crate) fn program(
         // forgotten position: a block may not carry motion, which is what `cam.toolpath.add`
         // settled before the operation joined the job.
         for line in &op.before {
+            let (stops, changes) = classify_spindle_words(line);
+            if stops || changes {
+                let reason = if stops {
+                    "spindle-stop"
+                } else {
+                    "spindle-state override (M3/M4/S)"
+                };
+                return Err(PostError::ForbiddenGcode(format!(
+                    "operation `{}` has a {reason} (`{line}`) in its `before` block immediately ahead of cutting motion — \
+                     set the operation's `rpm` instead of overriding spindle state in raw `before` G-code",
+                    op.id
+                )));
+            }
             em.push(line.clone());
         }
         emit_operation(&mut em, frame, op, style)?;
         for line in &op.after {
+            let (_, changes) = classify_spindle_words(line);
+            if changes {
+                last_rpm = None;
+            }
             em.push(line.clone());
         }
         if let Some(off) = op.coolant.off() {
@@ -256,18 +281,98 @@ fn validate_carvera_output(gcode: &str, is_rotary: bool) -> Result<(), PostError
                 idx + 1
             )));
         }
-        for tok in trimmed.split_whitespace() {
-            let up = tok.to_ascii_uppercase();
-            if matches!(up.as_str(), "M0" | "M00" | "M1" | "M01" | "M25" | "PAUSE") {
-                return Err(PostError::ForbiddenGcode(format!(
-                    "line {} contains interactive operator pause `{tok}` (`{raw}`): Carvera programs \
-                     must not emit M0/M1/M25/PAUSE (use automatic M112 guards only)",
-                    idx + 1
-                )));
+        if trimmed.split_whitespace().any(|t| t.eq_ignore_ascii_case("PAUSE")) {
+            return Err(PostError::ForbiddenGcode(format!(
+                "line {} contains interactive operator pause `PAUSE` (`{raw}`): Carvera programs \
+                 must not emit M0/M1/M25/PAUSE (use automatic M112 guards only)",
+                idx + 1
+            )));
+        }
+        for (letter, num_str, num_val) in parse_gcode_words(trimmed) {
+            if letter == b'M' {
+                if let Some(m) = num_val {
+                    if (m - 0.0).abs() < 1e-9 || (m - 1.0).abs() < 1e-9 || (m - 25.0).abs() < 1e-9 {
+                        return Err(PostError::ForbiddenGcode(format!(
+                            "line {} contains interactive operator pause `M{num_str}` (`{raw}`): Carvera programs \
+                             must not emit M0/M1/M25/PAUSE (use automatic M112 guards only)",
+                            idx + 1
+                        )));
+                    }
+                }
             }
         }
     }
     Ok(())
+}
+
+/// Strip `(...)` and `;...` comments and tokenize G-code words `(UPPER_LETTER, raw_num, Option<f64>)`,
+/// handling compact blocks (`N10M5`, `N10M0`, `M4S6000`), optional whitespace (`M 5`), and decimals (`M5.0`).
+fn parse_gcode_words(raw: &str) -> Vec<(u8, String, Option<f64>)> {
+    let mut depth = 0usize;
+    let mut code = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ';' if depth == 0 => break,
+            _ if depth == 0 => code.push(ch),
+            _ => {}
+        }
+    }
+    let bytes = code.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i].to_ascii_uppercase();
+        if b.is_ascii_alphabetic() {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_digit() || bytes[i] == b'.' || bytes[i] == b'-' || bytes[i] == b'+')
+            {
+                i += 1;
+            }
+            let num_str = code[start..i].to_string();
+            let val = if num_str.is_empty() { None } else { num_str.parse::<f64>().ok() };
+            out.push((b, num_str, val));
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Returns `(stops_spindle, changes_spindle_state)` for one raw G-code line.
+fn classify_spindle_words(raw: &str) -> (bool, bool) {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("M118")
+        || trimmed.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("M118 "))
+    {
+        return (false, false);
+    }
+    let mut stops = false;
+    let mut changes = false;
+    for (letter, _s, val) in parse_gcode_words(raw) {
+        if letter == b'M' {
+            if let Some(m) = val {
+                if (m - 5.0).abs() < 1e-9 {
+                    stops = true;
+                    changes = true;
+                } else if (m - 3.0).abs() < 1e-9 || (m - 4.0).abs() < 1e-9 {
+                    changes = true;
+                }
+            }
+        } else if letter == b'S' && val.is_some() {
+            changes = true;
+            if val.is_some_and(|s| s <= 0.0) {
+                stops = true;
+            }
+        }
+    }
+    (stops, changes)
 }
 
 /// Turn the 4th axis to `a` degrees, with the reference post's safe moves.
@@ -318,6 +423,44 @@ fn index_rotation(em: &mut Emitter, style: &Style, rotary: &crate::model::Rotary
 /// `provenance` is the file's identity ([`crate::Provenance`]): the app version, the build, the
 /// job and its revision, the export time and the role. `None` writes no block and every program
 /// rendered without one stays byte-identical.
+fn push_comment_wrapped(out: &mut Vec<String>, text: &str, max_bytes: usize) {
+    let single = comment(text);
+    if single.len() <= max_bytes {
+        out.push(single);
+        return;
+    }
+    let budget = max_bytes.saturating_sub(4).max(16);
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        let sep = usize::from(!cur.is_empty());
+        if cur.len() + sep + word.len() <= budget {
+            if !cur.is_empty() {
+                cur.push(' ');
+            }
+            cur.push_str(word);
+        } else {
+            if !cur.is_empty() {
+                out.push(comment(&cur));
+                cur.clear();
+            }
+            if word.len() <= budget {
+                cur.push_str(word);
+            } else {
+                for ch in word.chars() {
+                    if cur.len() + ch.len_utf8() > budget && !cur.is_empty() {
+                        out.push(comment(&cur));
+                        cur.clear();
+                    }
+                    cur.push(ch);
+                }
+            }
+        }
+    }
+    if !cur.is_empty() {
+        out.push(comment(&cur));
+    }
+}
+
 fn header(job: &Toolpath, post_name: &str, air_cut: Option<f64>, notes: &[String], provenance: Option<&Provenance>) -> Vec<String> {
     let stock = &job.stock;
     let schema = if job.schema.is_empty() {
@@ -386,27 +529,84 @@ fn header(job: &Toolpath, post_name: &str, air_cut: Option<f64>, notes: &[String
                 indexes.push(a);
             }
         }
+        // Keep every header comment <= 120 bytes so Carvera's 128-byte G-code line buffer never truncates it.
         let listed = indexes.iter().map(|a| format!("{}{}", rotary.axis, trim_num(*a))).collect::<Vec<_>>().join(" ");
-        let mut line = format!(
-            "4th axis :: {} about X, {} index(es) [{}], safe Y {}; the {} words below turn the part \
-             -- the controller draws this file as 4-AXIS",
+        let line1 = format!(
+            "4th axis :: {} about X, {} index(es) [{}], safe Y {}; {} words turn part -- 4-AXIS",
             rotary.axis,
             indexes.len(),
             listed,
             coord(rotary.safe_y),
             rotary.axis
         );
-        // The program turns the axis but never switches the module on, and the sheet that says to
-        // is a separate page that can be left behind. The file travels to the machine on its own, so
-        // it carries the step it deliberately leaves out -- in a comment, where nothing runs it. A
-        // document that names no macros (every document written before this existed) writes exactly
-        // the line it always did.
-        if let (Some(check), Some(enable)) = (&rotary.check, &rotary.enable) {
-            line.push_str(&format!(
-                "; the program does not switch the module on -- run {check}, then {enable}, at the console before this file"
-            ));
+        if comment(&line1).len() <= 120 {
+            out.push(comment(&line1));
+        } else {
+            out.push(comment(&format!(
+                "4th axis :: {} about X, {} index(es), safe Y {}; {} words turn part -- 4-AXIS",
+                rotary.axis,
+                indexes.len(),
+                coord(rotary.safe_y),
+                rotary.axis
+            )));
+            let mut chunk = String::new();
+            for tok in listed.split_whitespace() {
+                let candidate = if chunk.is_empty() {
+                    format!("4th axis indexes :: [{tok}]")
+                } else {
+                    format!("4th axis indexes :: [{chunk} {tok}]")
+                };
+                if comment(&candidate).len() > 120 && !chunk.is_empty() {
+                    out.push(comment(&format!("4th axis indexes :: [{chunk}]")));
+                    chunk = tok.to_string();
+                } else {
+                    if !chunk.is_empty() {
+                        chunk.push(' ');
+                    }
+                    chunk.push_str(tok);
+                }
+            }
+            if !chunk.is_empty() {
+                out.push(comment(&format!("4th axis indexes :: [{chunk}]")));
+            }
         }
-        out.push(comment(&line));
+        // The program turns the axis but never switches the module on; emit this on its own
+        // <= 120-byte comment line so it stays intact inside the controller line buffer.
+        if let (Some(check), Some(enable)) = (&rotary.check, &rotary.enable) {
+            let macro_line = format!(
+                "4th axis :: does not switch the module on -- run {check}, then {enable}, at console first"
+            );
+            if comment(&macro_line).len() <= 120 {
+                out.push(comment(&macro_line));
+            } else {
+                out.push(comment("4th axis :: does not switch the module on -- run macros at console first"));
+                let both = format!("4th axis :: run {check}, then {enable}");
+                if comment(&both).len() <= 120 {
+                    out.push(comment(&both));
+                } else {
+                    for (label, name) in [("check", check.as_str()), ("enable", enable.as_str())] {
+                        let line = format!("4th axis :: {label} macro: {name}");
+                        if comment(&line).len() <= 120 {
+                            out.push(comment(&line));
+                        } else {
+                            let prefix = format!("4th axis :: {label}: ");
+                            let budget = 116usize.saturating_sub(prefix.len()).max(8);
+                            let mut cur = String::new();
+                            for ch in name.chars() {
+                                if cur.len() + ch.len_utf8() > budget && !cur.is_empty() {
+                                    out.push(comment(&format!("{prefix}{cur}")));
+                                    cur.clear();
+                                }
+                                cur.push(ch);
+                            }
+                            if !cur.is_empty() {
+                                out.push(comment(&format!("{prefix}{cur}")));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     // Where zero is, in the operator's words, whenever the job picked it: a program whose X0 Y0 Z0
     // is a hole's axis or a face has to say so on its own first page, because there is no `G54`
@@ -465,21 +665,38 @@ fn header(job: &Toolpath, post_name: &str, air_cut: Option<f64>, notes: &[String
     // hand-loaded tool adds no line and stays byte-identical.
     for t in job.tools.iter().filter(|t| t.hand_loaded) {
         let slot = t.slot().map_or_else(|| t.id.clone(), |n| format!("T{n}"));
-        out.push(comment(&format!(
-            "hand-loaded {slot}: fitted by hand before the run, no M6 and no tool-length measurement — the Z zero you set is this cutter's length, so set it with this tool in the spindle"
-        )));
+        push_comment_wrapped(
+            &mut out,
+            &format!(
+                "hand-loaded {slot}: fitted by hand before the run, no M6 and no tool-length measurement -- the Z zero you set is this cutter's length, so set it with this tool in the spindle"
+            ),
+            120,
+        );
     }
-    // **The cutters the rack never fetches.** A number outside the ATC is a manual change the
-    // firmware stops for; the header has to say so before the operator presses start, because the
-    // stop is a change he makes with his hands, not one the changer makes for him.
     for t in job.tools.iter().filter(|t| t.manual_change && !t.hand_loaded) {
         let slot = t.slot().map_or_else(|| t.id.clone(), |n| format!("T{n}"));
-        out.push(comment(&format!(
-            "manual change {slot} ({}): outside the ATC rack — the program stops at its M6 for you to fit this cutter by hand, not a pocket fetch",
-            t.rack()
-        )));
+        push_comment_wrapped(
+            &mut out,
+            &format!(
+                "manual change {slot} ({}): outside the ATC rack -- the program stops at its M6 for you to fit this cutter by hand, not a pocket fetch",
+                t.rack()
+            ),
+            120,
+        );
     }
-    out
+    // Ensure every emitted header comment respects the 120-byte Carvera line budget while keeping
+    // any comment already <= 120 bytes byte-identical.
+    let mut bounded: Vec<String> = Vec::with_capacity(out.len());
+    for line in out {
+        if line.len() <= 120 {
+            bounded.push(line);
+        } else if let Some(inner) = line.strip_prefix("( ").and_then(|s| s.strip_suffix(" )")) {
+            push_comment_wrapped(&mut bounded, inner, 120);
+        } else {
+            bounded.push(line);
+        }
+    }
+    bounded
 }
 
 /// Lift, stop, change, start. `post.py:130-144`, and note `M6 T<n>` on one line: the

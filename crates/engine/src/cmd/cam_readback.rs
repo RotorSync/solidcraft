@@ -771,9 +771,25 @@ pub fn round_trip(post: &Posted, rb: &Readback) -> Trip {
                 }
                 "feed" if stale => trip.carried.push(None),
                 "feed" => {
-                    let plunge =
-                        course.is_some_and(|p| target[2] < p[2] - 1e-6 && (target[0] - p[0]).abs() <= 1e-6 && (target[1] - p[1]).abs() <= 1e-6);
-                    let want = expected_rate(seg, settings, plunge);
+                    let mut want = expected_rate(seg, settings);
+                    if !seg.air_reentry
+                        && let Some(start) = course
+                        && let Some(p) = settings.plunge.filter(|p| p.is_finite() && *p > 0.0)
+                    {
+                        let a = post.frame.point(start);
+                        let b = post.frame.point(target);
+                        let dz = b[2] - a[2];
+                        if dz < -1e-6 {
+                            let dx = b[0] - a[0];
+                            let dy = b[1] - a[1];
+                            let limit = if dx.abs() <= 1e-6 && dy.abs() <= 1e-6 {
+                                p
+                            } else {
+                                p * dx.hypot(dy).hypot(dz) / (-dz)
+                            };
+                            want = Some(want.map_or(limit, |n| n.min(limit)));
+                        }
+                    }
                     // Pair by endpoint before comparing: the cursor may be a block ahead of the
                     // plan (see [`pair_by_endpoint`]). `true` means this move wrote no block at
                     // all, which is a fault and is already said.
@@ -836,7 +852,7 @@ pub fn round_trip(post: &Posted, rb: &Readback) -> Trip {
                             // chord-mode post is held to, so a straight move is still a fault.
                             if !matches!(m.kind, Kind::Arc { .. }) {
                                 let start = course.unwrap_or([0.0; 3]);
-                                let rate = expected_rate(seg, settings, false);
+                                let rate = expected_rate(seg, settings);
                                 if let Ok(Some(k)) = chord_chain(post, rb, &mut at, &mut op_of, oi, start, target, arc.center, arc.clockwise, rate) {
                                     tool_held(&rb.moves[k], slot.as_ref(), &op.id, &mut trip);
                                     trip.carried.push(Some(k));
@@ -879,7 +895,7 @@ pub fn round_trip(post: &Posted, rb: &Readback) -> Trip {
                                     if matches!(m.kind, Kind::Rapid) { "`G0`" } else { "`G1`" }
                                 )),
                             }
-                            if let (Some(want), Some(got)) = (expected_rate(seg, settings, false), m.feed)
+                            if let (Some(want), Some(got)) = (expected_rate(seg, settings), m.feed)
                                 && (want - got).abs() > RATE_TOL_MM_MIN
                             {
                                 bad.push(format!("the plan's arc {} runs at F{} mm/min", trip.segments, trim_num(want)));
@@ -896,7 +912,7 @@ pub fn round_trip(post: &Posted, rb: &Readback) -> Trip {
                         }
                         ArcMode::Chord => {
                             let start = course.unwrap_or([0.0; 3]);
-                            let rate = expected_rate(seg, settings, false);
+                            let rate = expected_rate(seg, settings);
                             match chord_chain(post, rb, &mut at, &mut op_of, oi, start, target, arc.center, arc.clockwise, rate) {
                                 Ok(last) => {
                                     if let Some(k) = last {
@@ -1106,20 +1122,11 @@ fn split_ok(before: [f64; 3], here: [f64; 3], target: [f64; 3], safe: f64) -> bo
     lifted || across
 }
 
-/// The rate a feed or arc segment runs at: its own, else the operation's; any pure `-Z` descent
-/// not explicitly marked `air_reentry` is a plunge and clamped to the operation's plunge rate
+/// The nominal feed rate a feed or arc segment runs at: its own, else the operation's.
+/// Descending feeds additionally clamp their vertical component to `settings.plunge`
 /// (`post::program::emit_operation`).
-fn expected_rate(seg: &cam_post::model::Segment, settings: &Settings, plunge: bool) -> Option<f64> {
-    let nominal = seg.feed.or(settings.feed);
-    if !seg.air_reentry && plunge {
-        settings
-            .plunge
-            .filter(|p| p.is_finite() && *p > 0.0)
-            .map(|p| nominal.map_or(p, |n| p.min(n)))
-            .or(nominal)
-    } else {
-        nominal
-    }
+fn expected_rate(seg: &cam_post::model::Segment, settings: &Settings) -> Option<f64> {
+    seg.feed.or(settings.feed)
 }
 
 fn slot_of(tool: &str) -> Option<i64> {

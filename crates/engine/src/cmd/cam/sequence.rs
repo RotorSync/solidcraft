@@ -256,11 +256,14 @@ fn grouped(rows: &[Row], order: &[usize], movable: &[bool]) -> Vec<usize> {
     // edge deburr after the outer contour) stays in `post_release` strictly after `releasing` so
     // tool grouping can never hoist it ahead of the cut that creates its edge.
     let first_release_pos = order.iter().position(|&r| rows[r].release);
+    let last_non_deburr_pos = order.iter().rposition(|&r| !rows[r].deburr);
     let is_post_release_deburr = |row: usize| -> bool {
         rows[row].deburr
-            && first_release_pos.is_some_and(|rp| {
+            && (first_release_pos.is_some_and(|rp| {
                 order.iter().position(|&r| r == row).is_some_and(|p| p > rp)
-            })
+            }) || last_non_deburr_pos.is_some_and(|lp| {
+                order.iter().position(|&r| r == row).is_some_and(|p| p > lp)
+            }))
     };
     let mut stream: Vec<usize> = Vec::with_capacity(order.len());
     let mut releasing: Vec<usize> = Vec::new();
@@ -336,11 +339,14 @@ fn grouped_candidates(rows: &[Row], order: &[usize], movable: &[bool]) -> Vec<Ve
         return out;
     }
     let first_release_pos = order.iter().position(|&r| rows[r].release);
+    let last_non_deburr_pos = order.iter().rposition(|&r| !rows[r].deburr);
     let is_post_release_deburr = |row: usize| -> bool {
         rows[row].deburr
-            && first_release_pos.is_some_and(|rp| {
+            && (first_release_pos.is_some_and(|rp| {
                 order.iter().position(|&r| r == row).is_some_and(|p| p > rp)
-            })
+            }) || last_non_deburr_pos.is_some_and(|lp| {
+                order.iter().position(|&r| r == row).is_some_and(|p| p > lp)
+            }))
     };
     let mut perms = Vec::new();
     permute_indices(groups.len(), &mut perms);

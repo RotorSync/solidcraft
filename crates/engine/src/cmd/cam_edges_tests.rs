@@ -156,11 +156,13 @@ fn a_cone_groove_reads_its_own_slope_and_not_a_square_corner() {
             serde_json::to_string(&rim.rim.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>()).unwrap_or_default()
         );
     }
-    assert!(e.len() >= 2, "a groove has a rim on each side: {e:#?}");
-    // The two **sides** of the groove are the 45° walls, and each is one long rim: those are the
-    // lines a chamfer pass would follow, and they must read the wall's own angle.
+    // With height-consistent junction walking in `chain()`, the mouth of a 30 mm × 2 mm 90°
+    // V-groove closes into one clean ~66 mm stadium rim (rather than fracturing at the ends)
+    // and reads its exact 135° dihedral angle.
+    assert!(!e.is_empty(), "a groove must produce its top mouth rim: {e:#?}");
     let walls: Vec<_> = e.iter().filter(|r| r.length > 20.0).collect();
-    assert_eq!(walls.len(), 2, "the groove has two long walls: {e:#?}");
+    assert!(!walls.is_empty(), "the groove must have a long rim along its walls: {e:#?}");
+    assert!(walls.iter().any(|r| r.closed), "the groove mouth closes cleanly: {walls:#?}");
     for rim in &walls {
         assert!(
             (rim.dihedral_deg - 135.0).abs() <= 6.0,
@@ -291,4 +293,49 @@ fn a_pass_that_deepens_a_rim_is_the_pass_named_for_it() {
     assert!((rim.below + bore_depth).abs() < tol, "the rim stands on the deeper pass's floor: {rim:#?}");
     assert!((rim.below + mouth_depth).abs() > tol, "and not on the shallow pass's: {rim:#?}");
     assert_eq!(rim.created_by.as_deref(), Some("bore"), "the pass that left this arris is the deeper one: {rim:#?}");
+}
+
+#[test]
+fn sharp_cycle_recovers_a_missing_crease_without_bridging() {
+    let mut f = blank();
+    let nx = f.nx;
+    for j in 60..100 {
+        for i in 60..100 {
+            f.depth[j * nx + i] = 3.0;
+        }
+    }
+    f.depth[80 * nx + 57] = 0.10;
+    f.depth[80 * nx + 62] = 3.10;
+
+    let ordinary = edges(&f, 1.0);
+    assert!(ordinary.iter().any(|e| !e.closed), "{ordinary:#?}");
+
+    let recovered = crate::cmd::cam_edges::sharp_cycles(&f, 1.0);
+    let rim = recovered
+        .iter()
+        .find(|e| e.closed && (e.length - 40.0).abs() < 0.01)
+        .expect("the 10 x 10 mm square must recover");
+
+    assert_eq!(rim.material, Material::Outside);
+    assert!((rim.dihedral_deg - 90.0).abs() < 0.01);
+    assert!((rim.min_wall_mm - 3.0).abs() < 0.01);
+    assert!((rim.max_floor_z + 3.0).abs() < 0.01);
+}
+
+#[test]
+fn sharp_cycle_does_not_bridge_a_masked_boundary() {
+    let mut f = blank();
+    let nx = f.nx;
+    for j in 60..100 {
+        for i in 60..100 {
+            f.depth[j * nx + i] = 3.0;
+        }
+    }
+    f.material[80 * nx + 60] = 0;
+
+    let recovered = crate::cmd::cam_edges::sharp_cycles(&f, 1.0);
+    assert!(
+        !recovered.iter().any(|e| e.closed && (e.length - 40.0).abs() < 0.01),
+        "{recovered:#?}"
+    );
 }

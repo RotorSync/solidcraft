@@ -74,7 +74,8 @@ pub(crate) fn resume_points(
     notes: &[String],
     provenance: Option<&cam_post::Provenance>,
 ) -> Vec<ResumePoint> {
-    let Ok(document) = document_of(job, Some(setup)) else {
+    let target_setup = if job.is_rotary() { None } else { Some(setup) };
+    let Ok(document) = document_of(job, target_setup) else {
         return Vec::new();
     };
     let post_name = job.machine.post.trim().to_ascii_lowercase();
@@ -175,11 +176,13 @@ pub(super) fn rotary_report(
         let turned: Vec<[[f64; 3]; 3]> = triangles.iter().map(|t| t.map(|p| rotate_about_x(p, 0.0, axis_z, a))).collect();
         let (target, note) = cam_verify::Target::build(&turned, stock, cell_mm)?;
         // A rotary program is read against the same maps its passes were planned on.
-        let target = target.planned_at(job.finest_surface_cell().unwrap_or(cell_mm));
+        let mut target = target.planned_at(job.finest_surface_cell().unwrap_or(cell_mm));
         if let Some(note) = note {
             limits.push(note);
         }
         let program = cam_verify::program_of_setup_at_lift(job, setup, lift);
+        let local_order: Vec<String> = program.ops.iter().map(|o| o.id.clone()).collect();
+        intend_cone_ops(&mut target, job, &local_order, limits);
         // The machine under the work is the 4th axis, not a table: a chuck and a tailstock, checked
         // by `rotary_checks`, not a bed the blank rests on.
         //
@@ -841,9 +844,14 @@ pub(super) struct VerifyCacheKey {
     limit: usize,
     setup: Option<u8>,
     lift_bits: u64,
+    measure_deburr: bool,
 }
 
 pub(crate) fn run_verify(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: usize, setup: Option<u8>, lift: f64) -> Result<CamVerifyResult> {
+    run_verify_ex(s, cell_mm, stock, limit, setup, lift, true)
+}
+
+pub(crate) fn run_verify_ex(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: usize, setup: Option<u8>, lift: f64, measure_deburr: bool) -> Result<CamVerifyResult> {
     const CMD: &str = "cam.verify";
     let started = std::time::Instant::now();
     let Some(job) = s.cam.as_ref() else {
@@ -867,6 +875,7 @@ pub(crate) fn run_verify(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, lim
         limit,
         setup,
         lift_bits: lift.to_bits(),
+        measure_deburr,
     };
     if let Ok(cache) = job.verify_cache.lock()
         && let Some((_, hit)) = cache.iter().find(|(k, _)| *k == cache_key)
@@ -891,7 +900,7 @@ pub(crate) fn run_verify(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, lim
     let have_spindle: bool;
     let plate: [f64; 2];
     let target_cell: Option<f64>;
-    let triangles: usize;
+    let mut triangles: usize;
     let mut report = if every_setup {
         limits.push(format!(
             "the whole job is checked one setup at a time: this is {count} programs written in {count} frames, and a side's cuts judged \
@@ -957,6 +966,7 @@ pub(crate) fn run_verify(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, lim
                 Ok(report) => report,
                 Err(why) => {
                     unknown.push(why);
+                    triangles = 0;
                     cam_verify::verify_on_with(&program, stock, cell_mm, None, limit, &bench, lift <= 0.0)
                 }
             }
@@ -1014,11 +1024,13 @@ pub(crate) fn run_verify(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, lim
             // thing in this workspace whose whole result a height field can hold — a band of material
             // taken off along a rim — so the check measures it rather than trusting the plan: the width
             // of the break at each rim, and the length of rim that is still a square corner.
-            let (edge_findings, edge_limits) = deburr_measured(job, stock, cell_mm, start.as_ref(), setup, &op_ids);
-            if !edge_findings.is_empty() {
-                report.splice(edge_findings);
+            if measure_deburr {
+                let (edge_findings, edge_limits) = deburr_measured(job, stock, cell_mm, start.as_ref(), setup, &op_ids);
+                if !edge_findings.is_empty() {
+                    report.splice(edge_findings);
+                }
+                limits.extend(edge_limits);
             }
-            limits.extend(edge_limits);
         }
         // **The one thing the map cannot hold, said out loud.** An undercut is material under a
         // void: the target keeps one top per column, so no pass can be planned to remove it and the
@@ -1251,6 +1263,7 @@ pub(crate) fn run_verify(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, lim
         // A deburr that left the arris standing is unfinished in the same way — the edge is still
         // sharp, the pass is still to be run — so it reads with the other unfinished work.
         "edge_left",
+        "deburr_no_edge",
         "spindle",
         "collision",
         "rapid_into_material",
@@ -1270,7 +1283,16 @@ pub(crate) fn run_verify(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, lim
         FAILURES
             .iter()
             .find(|k| report.findings.iter().any(|f| f.severity == "failure" && f.kind == **k))
-            .map_or_else(|| if unknown.is_empty() { "OK".to_string() } else { "UNKNOWN".to_string() }, |k| k.to_ascii_uppercase())
+            .map(|k| k.to_ascii_uppercase())
+            .or_else(|| {
+                report
+                    .findings
+                    .iter()
+                    .find(|f| f.severity == "failure")
+                    .map(|f| f.kind.to_ascii_uppercase())
+            })
+            .or_else(|| (report.failures > 0).then(|| "FAILURE".to_string()))
+            .unwrap_or_else(|| if unknown.is_empty() { "OK".to_string() } else { "UNKNOWN".to_string() })
     };
     // **The two counts the gate reads, folded into one population with the list.**
     //
@@ -2357,14 +2379,27 @@ pub(super) fn deburr_measured(
     // asked the check to be made at.
     let (moves, _, _, _, op_starts) = sim::timed_moves_of_with_starts(job, only);
     let start = base.cloned().unwrap_or_else(|| Field::at_cell(stock, cell_mm));
-    let frame = cam_field::build(&moves, &start, f64::INFINITY);
-    let field = &frame.grid;
+    let mut cur_grid = start.clone();
+    let mut cur_t = 0.0_f64;
+    let mut before_grids: Vec<Field> = Vec::with_capacity(planned.len());
+    for (_, id, _, _, _, _) in &planned {
+        let t_before = op_starts.get(id).copied().unwrap_or(0.0);
+        if t_before < cur_t {
+            before_grids.push(cam_field::build(&moves, &start, t_before).grid);
+        } else {
+            if t_before > cur_t {
+                cam_field::advance(&moves, &mut cur_grid, cur_t, t_before);
+                cur_t = t_before;
+            }
+            before_grids.push(cur_grid.clone());
+        }
+    }
+    cam_field::advance(&moves, &mut cur_grid, cur_t, f64::INFINITY);
+    let field = &cur_grid;
     let cell = field.cell_size()[0].max(1e-6);
-    for (index, id, width, depth, tip_depth, tool) in planned {
+    for ((index, id, width, depth, tip_depth, tool), before_grid) in planned.into_iter().zip(before_grids.into_iter()) {
         let Some(place) = job.placement.get(&id) else { continue };
         let top_leg = width / 2.0;
-        let t_before = op_starts.get(&id).copied().unwrap_or(0.0);
-        let before = cam_field::build(&moves, &start, t_before);
         let mut legs: Vec<(String, f64)> = Vec::new();
         for e in &place.edges {
             if e.rim.len() < 3 {
@@ -2425,7 +2460,7 @@ pub(super) fn deburr_measured(
                 // Verify that this rim was actually a cut edge on the stock *before* this deburr ran:
                 // if both sides of the rim are still uncut solid stock at `e.above`, the chamfer bit
                 // is cutting a V-groove into a flat face instead of breaking a cut arris.
-                let (groove, first_groove) = edge_uncut_length(&before.grid, &eval_edge, top_leg, depth, cell);
+                let (groove, first_groove) = edge_uncut_length(&before_grid, &eval_edge, top_leg, depth, cell);
                 let groove_threshold = 0.5_f64.max(eval_edge.length * 0.10);
                 if groove > groove_threshold {
                     let at = first_groove.unwrap_or([0.0, 0.0, e.above]);

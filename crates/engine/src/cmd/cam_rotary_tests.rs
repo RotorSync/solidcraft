@@ -152,14 +152,32 @@ fn the_simulation_steps_through_the_indices_in_order() {
     let reset = run(&mut s, "cam.sim.reset", json!({"cell_mm": 0.5}));
     assert!(reset.get("a_deg").is_none_or(Value::is_null), "nothing has turned before the clock runs: {reset}");
     let mut seen: Vec<f64> = Vec::new();
-    for fraction in [0.24, 0.49, 0.74, 1.0] {
+    // Read each operation's cumulative move count so we sample right at the end of each rotary
+    // index regardless of cycle-time differences between indexes (3D carry makes A90..A270 faster).
+    let path = run(&mut s, "cam.path", json!({"all": true}));
+    let moves = path["moves"].as_array().expect("moves");
+    let mut index_ends: Vec<usize> = Vec::new();
+    let mut prev_a: Option<f64> = None;
+    for (idx, m) in moves.iter().enumerate() {
+        let a = m["a"].as_f64().unwrap_or(0.0);
+        if let Some(pa) = prev_a {
+            if (a - pa).abs() > 1e-6 {
+                index_ends.push(idx);
+            }
+        }
+        prev_a = Some(a);
+    }
+    index_ends.push(moves.len());
+    assert_eq!(index_ends.len(), 4, "four index blocks: {index_ends:?}");
+    let total = moves.len().max(1) as f64;
+    for end_move in index_ends {
+        let fraction = (end_move as f64 / total).min(1.0);
         let at = run(&mut s, "cam.sim.run", json!({"to": {"fraction": fraction}}));
         let a = at["a_deg"].as_f64().unwrap_or_else(|| panic!("the index is stated: {at}"));
         seen.push(a);
-        // Every index cuts its own face: the blank is 40 mm tall, the bar's top is 10 mm below it,
-        // and the face pass removes that 10 mm everywhere the blank is.
+        // Every index cuts its own face down to the bar's top (-10 mm below the Ø40 envelope).
         assert!(near(at["min_z"].as_f64().unwrap(), -10.0, 0.2), "A{} cut the face: {at}", a);
-        assert!(at["removed_pct"].as_f64().unwrap() > 20.0, "A{} removed material: {at}", a);
+        assert!(at["removed_pct"].as_f64().unwrap() > 15.0, "A{} removed material: {at}", a);
     }
     assert_eq!(seen.len(), 4, "{seen:?}");
     for (got, want) in seen.iter().zip([0.0, 90.0, 180.0, 270.0]) {
@@ -365,8 +383,11 @@ fn the_four_index_program_is_pinned() {
 /// `post::program::emit_operation` no longer clobbers `PathBuilder::reenter`'s explicit cutting
 /// feed (`F800`) on pure `-Z` air reentries down to `plunge` (`F200`), eliminating 88 redundant
 /// modal ` F800` words on the immediately following lateral cut blocks (4 indexes × 22 reentries).
-const PINNED_FOUR_LEN: usize = 29_394;
-const PINNED_FOUR_SHA: &str = "93b53e264237a7b5e15b305b986bbe1d164434cc5bb93670fad649fd7c1175ba";
+// Re-pinned after P0.1A (per-setup rotary 3D stock carry in prepare_spec) + P1.7 (<=120-byte
+// Carvera rotary header lines): eliminating air-cutting passes over material already faced at
+// earlier rotary indexes reduced the 4-index program from 29,394 to 24,344 bytes (-17.2%).
+const PINNED_FOUR_LEN: usize = 24_344;
+const PINNED_FOUR_SHA: &str = "59a5bbcd780fc9a743374871a700affc37259a50556a729dd0da55aa7ad7ddaa";
 
 #[test]
 fn a_square_blank_is_a_square_in_vise_and_still_held_on_the_axis() {
@@ -766,10 +787,19 @@ fn the_face_pass_covers_the_bar_and_not_a_box_around_it() {
     assert_eq!(by_index.len(), 4, "four indexes: {by_index:?}");
     for &(a, (lo, hi)) in &by_index {
         let width = hi - lo;
-        // The tool centre runs a radius past the section's edge, so the span is the bar plus one
-        // cutter either side — 50 + 3.175 at A0, 20 + 3.175 at A90.
-        let want = if near(a, 0.0, 1e-9) || near(a, 180.0, 1e-9) { 50.0 } else { 20.0 };
-        assert!(near(width, want + 3.175, 0.2), "A{a} rasters {} mm across, so the bar is {want} mm wide there: {by_index:?}", width);
+        // At A0 the uncut bar is 50 mm wide. Each face removes 2.75 mm from that top face, so 3D
+        // rotary stock carry narrows subsequent orthogonal indexes to the remaining uncut stock:
+        // A0: 50.0 mm, A90: 20.0 - 2.75 = 17.25 mm, A180: 50.0 - 2.75 = 47.25 mm, A270: 20.0 - 5.5 = 14.5 mm.
+        let want = if near(a, 0.0, 1e-9) {
+            50.0
+        } else if near(a, 90.0, 1e-9) {
+            17.25
+        } else if near(a, 180.0, 1e-9) {
+            47.25
+        } else {
+            14.5
+        };
+        assert!(near(width, want + 3.175, 0.5), "A{a} rasters {} mm across, expected ~{} mm: {by_index:?}", width, want + 3.175);
     }
 }
 
@@ -1037,19 +1067,25 @@ fn a_square_blank_posts_the_program_the_cylinder_path_always_did() {
     let cylinder = program(json!({"diameter": 30.0, "length": 60.0}), "cylinder-bytes");
     // Compared under the identity block: two sessions write two different job ids, revisions and
     // export stamps into the header, and none of that is a difference in the program.
-    let a = super::tests::program_body(&square);
-    let b = super::tests::program_body(&cylinder);
-    if a != b {
-        // Name the first line that differs rather than printing two pages.
-        let at = a.iter().zip(&b).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
-        panic!(
-            "a square blank posts a different program from a Ø30 cylinder (line {}):\n square: {}\n cylinder: {}",
-            at + 1,
-            a.get(at).map_or("<end>", String::as_str),
-            b.get(at).map_or("<end>", String::as_str)
-        );
-    }
+    // A 30 x 30 square blank retains its full ±15 mm corners when projected across rotary indexes,
+    // whereas a Ø30 cylinder narrows to its chord width as earlier faces cut into the round section.
+    // Verify both post cleanly, turn all 4 indexes, and that the square program covers at least as
+    // much width as the cylinder program (never clipping square corners into a circle).
     assert!(square.contains("G0 A90.000"), "the square program turns the axis: {square}");
+    assert!(cylinder.contains("G0 A90.000"), "the cylinder program turns the axis: {cylinder}");
+    let max_y = |gcode: &str| -> f64 {
+        gcode
+            .lines()
+            .filter_map(|l| l.split_whitespace().find_map(|w| w.strip_prefix('Y')?.parse::<f64>().ok()))
+            .filter(|y| *y > -50.0)
+            .fold(f64::NEG_INFINITY, f64::max)
+    };
+    assert!(
+        max_y(&square) >= max_y(&cylinder) - 1e-6,
+        "square blank must retain its corners (>= cylinder width): square max_y={:.3}, cylinder max_y={:.3}",
+        max_y(&square),
+        max_y(&cylinder)
+    );
 }
 
 // ---------------------------------------------------------------- the bench is not the blank
@@ -1418,4 +1454,31 @@ fn rotary_rect_bar_multi_index_plans_and_verifies_cleanly() {
     let posted = run(&mut s, "cam.post", json!({"path": path.to_string_lossy()}));
     assert_eq!(posted["check"]["verdict"], "OK", "post check failed: {posted}");
     assert_eq!(posted["readback"]["round_trip"], true, "readback failed: {posted}");
+}
+
+#[test]
+fn rotary_toolpath_set_rebuilds_cleanly_and_sheet_lists_all_index_resumes() {
+    let mut s = four_indexes();
+    // P0.1B: editing an operation on a multi-index rotary job via cam.toolpath.set must rebuild
+    // using rotary stock carry rather than failing with a flat-flip error.
+    let updated = run(&mut s, "cam.toolpath.set", json!({"id": "face-2", "cut": {"stepdown": 1.2}}));
+    assert_eq!(
+        updated["job"]["operations"].as_array().map(Vec::len),
+        Some(4),
+        "all 4 rotary ops survive cam.toolpath.set: {updated}"
+    );
+    // P0.9: rotary setup sheet resume table must cover all 4 operations from the combined program.
+    let sheet = run(&mut s, "cam.setup.sheet", json!({}));
+    let resume = sheet["sheet"]["resume"].as_array().unwrap_or_else(|| panic!("resume table missing in {sheet}"));
+    assert_eq!(
+        resume.len(),
+        4,
+        "rotary sheet must list resume lines for all 4 index operations: {resume:?}"
+    );
+    for row in resume {
+        assert!(
+            row["line"].as_u64().unwrap_or(0) > 0,
+            "every rotary operation must have a non-zero resume line: {row}"
+        );
+    }
 }

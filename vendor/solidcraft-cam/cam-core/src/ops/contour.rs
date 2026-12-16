@@ -50,6 +50,9 @@ impl Side {
     }
 }
 
+/// Hard upper bound on holding tabs per contour loop to prevent OOM allocations from absurd configs.
+pub const MAX_TABS: usize = 1024;
+
 /// Material bridges left across a profile.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Tabs {
@@ -204,11 +207,14 @@ pub fn plan(req: &ContourRequest<'_>) -> Result<Operation> {
         )));
     }
 
-    let start_z = if req.reach.surface.is_finite()
-        && req.reach.surface < -1e-6
-        && req.reach.surface > req.depth + 1e-6
-    {
-        req.reach.surface
+    let start_z = if req.reach.surface.is_finite() && req.reach.surface < -1e-6 {
+        if req.reach.surface > req.depth + 1e-6 {
+            req.reach.surface
+        } else {
+            // Surface is already at or below target depth: take a single clean finish pass at
+            // `req.depth` instead of falling back to Z=0 and cutting empty air.
+            (req.depth + settings.stepdown).min(0.0)
+        }
     } else {
         0.0
     };
@@ -381,6 +387,12 @@ fn validate_tabs(id: &str, tabs: Tabs, depth: f64, total_length: f64) -> Result<
     if tabs.count == 0 {
         return Err(Error::config(format!("{id}: tabs.count must be at least 1")));
     }
+    if tabs.count > MAX_TABS {
+        return Err(Error::config(format!(
+            "{id}: tabs.count ({}) exceeds maximum supported tab count ({MAX_TABS})",
+            tabs.count
+        )));
+    }
     if !tabs.width.is_finite() || tabs.width <= 0.0 {
         return Err(Error::config(format!(
             "{id}: tabs.width must be positive, got {}",
@@ -424,7 +436,7 @@ fn tab_spans(tabs: Option<Tabs>, total: f64) -> Vec<(f64, f64)> {
     let Some(t) = tabs else {
         return Vec::new();
     };
-    if total <= 0.0 || t.count == 0 {
+    if total <= 0.0 || t.count == 0 || t.count > MAX_TABS {
         return Vec::new();
     }
     let half = t.width / 2.0;
@@ -472,6 +484,7 @@ pub fn tab_keepouts_for(
     tabs: Tabs,
 ) -> Vec<crate::ops::deburr::TabKeepout> {
     if tabs.count == 0
+        || tabs.count > MAX_TABS
         || !tabs.width.is_finite()
         || tabs.width <= 0.0
         || !tabs.height.is_finite()
@@ -656,6 +669,9 @@ fn tab_spans_by_foot(t: Tabs, boundary: &[P2], blen: f64, path: &[P2], total: f6
     }
     let mirrored = drift < 0.0;
 
+    if t.count == 0 || t.count > MAX_TABS {
+        return None;
+    }
     let half = t.width / 2.0;
     let first_deg = (t.start_deg / 360.0) * blen;
     let mid = (first_f + lap) / 2.0;

@@ -92,6 +92,9 @@ pub struct DeburrRequest<'a> {
     /// When `None`, each rim's side is read ONCE from its input winding (`signed_area < 0` => hole)
     /// before any `Region` normalisation.
     pub rim_is_hole: Option<&'a [bool]>,
+    /// Optional per-rim upper surface Z (mm in stock frame, e.g. `0.0` for top face or `-3.0` for
+    /// a recessed step). When `None`, every rim uses `req.reach.surface`.
+    pub rim_surfaces: Option<&'a [f64]>,
     /// The edge break asked for, mm — the width of material the pass takes off **across the
     /// corner**, which is the groove the cutter's own shape gives at the depth that follows.
     pub width: f64,
@@ -125,6 +128,7 @@ impl<'a> DeburrRequest<'a> {
             settings,
             rims,
             rim_is_hole: None,
+            rim_surfaces: None,
             width,
             entry: EntryMode::Auto,
             ramp_angle_deg: crate::entry::DEFAULT_RAMP_ANGLE_DEG,
@@ -157,6 +161,12 @@ pub struct DeburrReport {
     /// can read the pass against the edge set it breaks rather than against the operation count.
     pub length: f64,
     pub findings: Vec<String>,
+    /// R12-P1-07: Indices into `req.rims` that emitted zero cutting motion (e.g., collapsed
+    /// during offsetting or completely excluded by holding-tab keepouts).
+    pub skipped_rim_indices: Vec<usize>,
+    /// R14-P1-03: Indices into `req.rims` where at least one prepared child loop emitted zero
+    /// cutting motion (e.g., one lobe of a split dumbbell rim was completely occluded by tabs).
+    pub incomplete_rim_indices: Vec<usize>,
 }
 
 fn orient_rim(mut pts: Vec<P2>, is_hole: bool) -> Vec<P2> {
@@ -175,25 +185,60 @@ fn orient_rim(mut pts: Vec<P2>, is_hole: bool) -> Vec<P2> {
 /// with material inside) so `Region::new`'s CCW normalisation can never flip a hole into an outer
 /// perimeter. Returns **all** resulting loops if erosion splits a narrow neck, each re-oriented to
 /// CW (`is_hole == true`) or CCW (`is_hole == false`).
-pub fn filleted_rims_for(rim: &[P2], is_hole: bool, prior_cutter_radius: Option<f64>) -> Vec<Vec<P2>> {
+/// Same as [`filleted_rims_for`], additionally returning `collapsed_fallback == true` when a
+/// positive `prior_cutter_radius` caused morphological filleting to collapse to empty and fall back
+/// to the unfilleted CAD polygon (so callers never inherit fillet-shadow validation onto sharp
+/// unverified corners).
+pub fn filleted_rims_checked(rim: &[P2], is_hole: bool, prior_cutter_radius: Option<f64>) -> (Vec<Vec<P2>>, bool) {
     let mut pts: Vec<P2> = rim
         .iter()
         .copied()
         .filter(|p| p.x.is_finite() && p.y.is_finite())
         .collect();
     if pts.len() < 3 {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     if pts.first().is_some_and(|a| a.dist(pts.last().copied().unwrap_or(*a)) <= 1e-6) {
         pts.pop();
     }
     if pts.len() < 3 {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let Some(r_prev) = prior_cutter_radius.filter(|r| r.is_finite() && *r > 1e-4) else {
-        return vec![orient_rim(pts, is_hole)];
+        return (vec![orient_rim(pts, is_hole)], false);
     };
-    let reg = Region::new(vec![pts.clone()]);
+    // Smooth curves (such as a drilled circular hole whose radius equals the drill radius!) have
+    // NO sharp concave corners (`turning angle > 25 deg`, `dot < 0.90`), so eroding them by
+    // `r_prev` would erroneously collapse a valid circular hole to empty!
+    let oriented = orient_rim(pts, is_hole);
+    let ccw = polygon_signed_area(&oriented) > 0.0;
+    let m = oriented.len();
+    let has_sharp_concave = (0..m).any(|i| {
+        let p_prev = oriented[(i + m - 1) % m];
+        let p_cur = oriented[i];
+        let p_next = oriented[(i + 1) % m];
+        let v1x = p_cur.x - p_prev.x;
+        let v1y = p_cur.y - p_prev.y;
+        let v2x = p_next.x - p_cur.x;
+        let v2y = p_next.y - p_cur.y;
+        let l1 = v1x.hypot(v1y);
+        let l2 = v2x.hypot(v2y);
+        if l1 <= 1e-6 || l2 <= 1e-6 {
+            return false;
+        }
+        let dot = (v1x * v2x + v1y * v2y) / (l1 * l2);
+        if dot >= 0.90 {
+            return false;
+        }
+        let cross = (v1x * v2y - v1y * v2x) / (l1 * l2);
+        let same_as_winding = if ccw { cross > 0.0 } else { cross < 0.0 };
+        if is_hole { same_as_winding } else { !same_as_winding }
+    });
+    if !has_sharp_concave {
+        return (vec![oriented], false);
+    }
+    let reg = Region::new(vec![oriented.clone()]);
+    let pts = oriented;
     let filleted = if is_hole {
         reg.erode(r_prev).inflate(r_prev)
     } else {
@@ -207,10 +252,14 @@ pub fn filleted_rims_for(rim: &[P2], is_hole: bool, prior_cutter_radius: Option<
         .map(|l| orient_rim(l, is_hole))
         .collect();
     if loops.is_empty() {
-        vec![orient_rim(pts, is_hole)]
+        (vec![orient_rim(pts, is_hole)], true)
     } else {
-        loops
+        (loops, false)
     }
+}
+
+pub fn filleted_rims_for(rim: &[P2], is_hole: bool, prior_cutter_radius: Option<f64>) -> Vec<Vec<P2>> {
+    filleted_rims_checked(rim, is_hole, prior_cutter_radius).0
 }
 
 /// Backwards-compatible single-loop wrapper around [`filleted_rims_for`]; reads winding ONCE
@@ -376,6 +425,15 @@ pub fn plan(req: &DeburrRequest<'_>) -> Result<DeburrReport> {
             ));
         }
     }
+    for (idx, ring) in req.rims.iter().enumerate() {
+        if ring.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
+            return Err(Error::geometry(format!(
+                "{}: rim {} contains a non-finite coordinate",
+                req.id,
+                idx + 1
+            )));
+        }
+    }
     let raw_rims: Vec<(usize, Vec<P2>)> = req
         .rims
         .iter()
@@ -393,22 +451,52 @@ pub fn plan(req: &DeburrRequest<'_>) -> Result<DeburrReport> {
             req.id
         )));
     }
-    // Prepare per-rim paths with explicit hole/outer classification so `Region::new` CCW
-    // normalisation never flips a hole's air-side offset outward into solid metal.
-    let mut prepared: Vec<(Vec<P2>, f64, f64)> = Vec::with_capacity(raw_rims.len());
+    if let Some(surfaces) = req.rim_surfaces {
+        if surfaces.len() != req.rims.len() {
+            return Err(Error::config(format!(
+                "{}: rim_surfaces length ({}) does not match rims length ({})",
+                req.id,
+                surfaces.len(),
+                req.rims.len()
+            )));
+        }
+        if let Some((i, &z)) = surfaces.iter().enumerate().find(|(_, z)| !z.is_finite()) {
+            return Err(Error::config(format!(
+                "{}: rim_surfaces[{i}] is not finite ({z})",
+                req.id
+            )));
+        }
+    }
+    // The default surface the pass starts on when no per-rim surface is given.
+    let default_surface = if req.reach.surface.is_finite() { req.reach.surface } else { 0.0 };
+    // Prepare per-rim paths with explicit hole/outer classification and per-rim elevation so
+    // `Region::new` CCW normalisation never flips a hole's air-side offset outward into solid
+    // metal, and multi-level deburrs cut each rim at its own upper face Z.
+    let mut prepared: Vec<(usize, Vec<P2>, f64, f64, f64)> = Vec::with_capacity(raw_rims.len());
+    let mut expected_loops = vec![0usize; req.rims.len()];
     for (orig_idx, ring) in &raw_rims {
         let is_hole = req
             .rim_is_hole
             .and_then(|flags| flags.get(*orig_idx).copied())
             .unwrap_or_else(|| polygon_signed_area(ring) < 0.0);
-        prepared.extend(offset_rims_for(
+        let rim_surface = req
+            .rim_surfaces
+            .and_then(|s| s.get(*orig_idx).copied())
+            .filter(|z| z.is_finite())
+            .unwrap_or(default_surface);
+        for (lp, rim_depth, air_drop) in offset_rims_for(
             tool,
             req.width,
             req.tip_offset,
             req.prior_cutter_radius,
             ring,
             is_hole,
-        ));
+        ) {
+            if let Some(slot) = expected_loops.get_mut(*orig_idx) {
+                *slot += 1;
+            }
+            prepared.push((*orig_idx, lp, rim_depth, air_drop, rim_surface));
+        }
     }
     if prepared.is_empty() {
         return Err(Error::geometry(format!(
@@ -416,14 +504,12 @@ pub fn plan(req: &DeburrRequest<'_>) -> Result<DeburrReport> {
             req.id
         )));
     }
-    let max_depth = prepared.iter().map(|(_, d, _)| *d).fold(0.0_f64, f64::max);
+    let max_depth = prepared.iter().map(|(_, _, d, _, _)| *d).fold(0.0_f64, f64::max);
     let depth = max_depth;
-    // The surface the pass starts on: the upper face of the rims, from the caller's stock model. A
-    // deburr is a one-level pass in almost every case, and the levels below exist for a deep break
-    // on a chamfer mill whose flank is long. **The pass is measured from that surface, not from
-    // the blank's top**: a rim at the floor of a 3 mm pocket is broken by a cutter below that floor.
-    let surface = if req.reach.surface.is_finite() { req.reach.surface } else { 0.0 };
-    let floor = surface - depth;
+    let floor = prepared
+        .iter()
+        .map(|(_, _, d, _, surf)| *surf - *d)
+        .fold(f64::INFINITY, f64::min);
     check(&req.id, tool, &settings, floor, Reach { clearance: 0.0, ..req.reach })?;
     let ramp = match req.entry {
         EntryMode::Plunge => false,
@@ -437,12 +523,13 @@ pub fn plan(req: &DeburrRequest<'_>) -> Result<DeburrReport> {
             )))
         }
     };
-    let total_length: f64 = prepared.iter().map(|(l, _, _)| loop_length(l)).sum();
+    let total_length: f64 = prepared.iter().map(|(_, l, _, _, _)| loop_length(l)).sum();
     let mut b = PathBuilder::new(settings, floor).with_arc_fitting(req.arcs);
     b.retract()?;
     let mut cut = 0usize;
-    // Nearest-neighbour between rims, like every other planner here: a job with forty hole rims is
-    // not a tour of the part at `safe_z`.
+    let mut emitted_loops = vec![0usize; req.rims.len()];
+    // Nearest-neighbour between rims, grouped highest elevation first so multi-level deburrs
+    // cleanly finish upper faces before descending to lower shelves.
     let mut order: Vec<usize> = (0..prepared.len()).collect();
     let mut at = P2::new(0.0, 0.0);
     let mut walked: Vec<usize> = Vec::with_capacity(prepared.len());
@@ -451,14 +538,20 @@ pub fn plan(req: &DeburrRequest<'_>) -> Result<DeburrReport> {
             .iter()
             .enumerate()
             .min_by(|(_, a), (_, b_idx)| {
-                let da = prepared.get(**a).and_then(|(p, _, _)| p.first()).map_or(f64::INFINITY, |p| p.dist(at));
-                let db = prepared.get(**b_idx).and_then(|(p, _, _)| p.first()).map_or(f64::INFINITY, |p| p.dist(at));
+                // Bucket into discrete 0.05 mm bands so ordering is strictly transitive.
+                let ba = prepared.get(**a).map_or(i64::MIN, |(_, _, _, _, s)| (*s / 0.05).round() as i64);
+                let bb = prepared.get(**b_idx).map_or(i64::MIN, |(_, _, _, _, s)| (*s / 0.05).round() as i64);
+                if ba != bb {
+                    return bb.cmp(&ba);
+                }
+                let da = prepared.get(**a).and_then(|(_, p, _, _, _)| p.first()).map_or(f64::INFINITY, |p| p.dist(at));
+                let db = prepared.get(**b_idx).and_then(|(_, p, _, _, _)| p.first()).map_or(f64::INFINITY, |p| p.dist(at));
                 da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
             })
             .unwrap_or((0, &0));
         let index = order.remove(k);
         walked.push(index);
-        let Some((ring, rim_depth, air_drop)) = prepared.get(index) else {
+        let Some((src_idx, ring, rim_depth, air_drop, rim_surface)) = prepared.get(index) else {
             continue;
         };
         let mut pts = ring.clone();
@@ -474,17 +567,22 @@ pub fn plan(req: &DeburrRequest<'_>) -> Result<DeburrReport> {
         // Decimate dense tessellations (e.g. 0.02 mm CAD edge chords) to 5 µm chord tolerance so
         // motion planners are not flooded with thousands of micro-segments.
         pts = simplify_closed_rim(&pts, 0.005);
-        let rim_floor = surface - *rim_depth;
-        let start_z = surface - *air_drop;
+        let rim_floor = *rim_surface - *rim_depth;
+        let start_z = *rim_surface - *air_drop;
         if let Some(arcs) = split_rim_around_tabs(&pts, rim_floor, tool, &req.tab_keepouts) {
             if arcs.is_empty() {
                 continue;
             }
             let levels = z_levels_from(start_z, rim_floor, settings.stepdown)?;
+            let mut emitted_any = false;
             for arc in arcs {
+                if arc.len() < 2 {
+                    continue;
+                }
                 let Some(&arc_start) = arc.first() else {
                     continue;
                 };
+                emitted_any = true;
                 let mut prev = start_z;
                 for (li, z) in levels.iter().enumerate() {
                     if ramp {
@@ -520,7 +618,12 @@ pub fn plan(req: &DeburrRequest<'_>) -> Result<DeburrReport> {
                     prev = *z;
                 }
             }
-            cut += 1;
+            if emitted_any {
+                if let Some(slot) = emitted_loops.get_mut(*src_idx) {
+                    *slot += 1;
+                }
+                cut += 1;
+            }
             continue;
         }
         let Some(&start) = pts.first() else {
@@ -569,6 +672,9 @@ pub fn plan(req: &DeburrRequest<'_>) -> Result<DeburrReport> {
             }
             prev = *z;
         }
+        if let Some(slot) = emitted_loops.get_mut(*src_idx) {
+            *slot += 1;
+        }
         cut += 1;
     }
     b.retract()?;
@@ -576,6 +682,17 @@ pub fn plan(req: &DeburrRequest<'_>) -> Result<DeburrReport> {
     if cut == 0 {
         return Err(Error::geometry(format!("{}: no rim given is long enough to follow", req.id)));
     }
+    let skipped_rim_indices: Vec<usize> = emitted_loops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &hit)| (hit == 0).then_some(i))
+        .collect();
+    let incomplete_rim_indices: Vec<usize> = expected_loops
+        .iter()
+        .zip(emitted_loops.iter())
+        .enumerate()
+        .filter_map(|(i, (&exp, &got))| (exp == 0 || got < exp).then_some(i))
+        .collect();
     let (top_leg, wall_leg) = tool
         .edge_break_legs_at_offset(req.width, base_offset)
         .unwrap_or((req.width / 2.0, depth));
@@ -588,6 +705,8 @@ pub fn plan(req: &DeburrRequest<'_>) -> Result<DeburrReport> {
         rims: cut,
         length: total_length,
         findings,
+        skipped_rim_indices,
+        incomplete_rim_indices,
     })
 }
 
@@ -1239,5 +1358,50 @@ mod tests {
             "erosion split of a dumbbell hole must keep BOTH lobes, got {}",
             offsets.len()
         );
+    }
+
+    #[test]
+    fn deburr_rejects_non_finite_coordinates() {
+        let tool = Tool::cone("T2", 6.0, 90.0, 0.0);
+        let settings = Settings::default();
+        let bad_rims = vec![vec![
+            P2::new(0.0, 0.0),
+            P2::new(f64::NAN, 0.0),
+            P2::new(5.0, 5.0),
+            P2::new(0.0, 5.0),
+        ]];
+        let req = DeburrRequest::new("db-nan", &tool, settings, &bad_rims, 0.4);
+        let err = plan(&req).expect_err("NaN vertex must be rejected");
+        assert!(err.to_string().contains("non-finite"), "{err}");
+    }
+
+    #[test]
+    fn deburr_multi_level_rim_surfaces_cuts_each_at_own_z() {
+        let tool = Tool::cone("T2", 6.0, 90.0, 0.0);
+        let settings = Settings::default();
+        let rims = vec![
+            vec![P2::new(-10.0, -10.0), P2::new(-10.0, 10.0), P2::new(10.0, 10.0), P2::new(10.0, -10.0)],
+            vec![P2::new(-4.0, -4.0), P2::new(-4.0, 4.0), P2::new(4.0, 4.0), P2::new(4.0, -4.0)],
+        ];
+        let surfaces = [0.0_f64, -3.0_f64];
+        let mut req = DeburrRequest::new("db-multi", &tool, settings, &rims, 0.4);
+        req.rim_surfaces = Some(&surfaces);
+        req.entry = crate::entry::EntryMode::Plunge;
+        let report = plan(&req).expect("multi-level deburr plans");
+        // 0.4 mm width on 90° sharp cone => 0.20 mm depth => rims cut at -0.20 and -3.20.
+        let mut saw_upper = false;
+        let mut saw_lower = false;
+        for seg in &report.operation.segments {
+            if let crate::model::Segment::Feed { to, .. } = seg {
+                if (to[2] - (-0.2)).abs() < 1e-3 && to[0].abs() > 8.0 {
+                    saw_upper = true;
+                }
+                if (to[2] - (-3.2)).abs() < 1e-3 && to[0].abs() < 5.0 {
+                    saw_lower = true;
+                }
+            }
+        }
+        assert!(saw_upper, "upper rim must cut at z = -0.20");
+        assert!(saw_lower, "lower rim must cut at z = -3.20");
     }
 }

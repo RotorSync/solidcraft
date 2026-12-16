@@ -451,6 +451,10 @@ fn orient2(a: [f64; 3], b: [f64; 3], c: [f64; 3], axis: usize) -> Option<i8> {
     orient2_exact(a, b, c, axis)
 }
 
+pub(super) fn is_exact_collinear(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> bool {
+    (0..3).all(|axis| orient2(a, b, c, axis) == Some(0))
+}
+
 fn orient2_exact(a: [f64; 3], b: [f64; 3], c: [f64; 3], axis: usize) -> Option<i8> {
     let (x, y) = match axis {
         0 => (1, 2),

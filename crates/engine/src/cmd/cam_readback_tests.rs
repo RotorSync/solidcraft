@@ -346,6 +346,42 @@ fn a_chorded_arc_reads_back_as_the_same_arc_and_not_as_free_geometry() {
     assert!(!trip.ok(), "a chord off its circle is not the arc the plan states");
 }
 
+#[test]
+fn descending_ramp_after_chorded_arc_respects_plunge_limit() {
+    let mut d = document_json(true);
+    let op = &mut d["operations"][0];
+    op["settings"] = json!({"feed": 450.0, "plunge": 240.0});
+
+    let segments = op["segments"].as_array_mut().unwrap();
+    segments.push(json!({
+        "kind": "feed",
+        "to": [10.085365, 9.993, -1.35],
+        "feed": 450.0
+    }));
+    segments.push(json!({
+        "kind": "feed",
+        "to": [10.2, 9.993, -1.35],
+        "feed": 450.0
+    }));
+
+    let doc = serde_json::from_value(d).unwrap();
+    let text = posted_text(&doc, false);
+    assert!(text.contains("F247.082"), "expected plunge-limited ramp feed F247.082 in:
+{text}");
+
+    let p = posted(&doc, false);
+    let rb = cam_readback::read(&text);
+    let trip = cam_readback::round_trip(&p, &rb);
+
+    assert!(trip.ok(), "{:#?}", trip.faults);
+    assert!(trip.carried.iter().all(Option::is_some));
+
+    // A genuinely incorrect ramp feed must still fail.
+    let broken = text.replacen("F247.082", "F450", 1);
+    let rb = cam_readback::read(&broken);
+    assert!(!cam_readback::round_trip(&p, &rb).ok());
+}
+
 // -------------------------------------------------------------------------------------------------
 // The assertions the card states on the text itself
 // -------------------------------------------------------------------------------------------------

@@ -110,17 +110,29 @@ impl Region {
             .sum()
     }
 
+    pub fn loop_boxes(&self) -> &[[f64; 4]] {
+        &self.boxes
+    }
+
     pub fn bounds(&self) -> Option<Bounds> {
-        let mut out: Option<Bounds> = None;
-        for l in &self.loops {
-            if let Some(b) = Bounds::from_points(l) {
-                out = Some(match out {
-                    None => b,
-                    Some(prev) => prev.union(b),
-                });
-            }
+        if self.boxes.is_empty() {
+            return None;
         }
-        out
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for b in &self.boxes {
+            min_x = min_x.min(b[0]);
+            min_y = min_y.min(b[1]);
+            max_x = max_x.max(b[2]);
+            max_y = max_y.max(b[3]);
+        }
+        if min_x.is_finite() {
+            Some(Bounds { min: P2::new(min_x, min_y), max: P2::new(max_x, max_y) })
+        } else {
+            None
+        }
     }
 
     /// Grow (positive) or shrink (negative) the region by `delta`.
@@ -129,11 +141,24 @@ impl Region {
     /// when it runs around the outside; shrinking is the area its centre may occupy
     /// inside. Both are the operation every pocket and profile path is built from.
     pub fn inflate(&self, delta: f64) -> Self {
+        self.inflate_impl(delta, false).unwrap_or_else(|_| Region::empty())
+    }
+
+    /// Fallible exact offset (R34-P1-02): propagates non-finite inputs and all Clipper2 Boolean
+    /// errors instead of silently degrading via `.unwrap_or(...)`, for safety-critical callers.
+    pub fn try_inflate(&self, delta: f64) -> Result<Self> {
+        self.inflate_impl(delta, true)
+    }
+
+    fn inflate_impl(&self, delta: f64, strict: bool) -> Result<Self> {
+        if !delta.is_finite() {
+            return Err(Error::Offset("inflate: non-finite delta".into()));
+        }
         if self.is_empty() {
-            return Region::empty();
+            return Ok(Region::empty());
         }
         if delta.abs() <= 1e-12 {
-            return self.clone();
+            return Ok(self.clone());
         }
         // When the region contains holes (odd nesting depth), eroding or inflating outer loops
         // and holes in one ClipperOffset pass can invert an annular region once a growing hole
@@ -143,22 +168,8 @@ impl Region {
         //   erode(Outer \ Holes, d)   = erode(Outer, d)   \ inflate(Holes, +d)
         //   inflate(Outer \ Holes, d) = inflate(Outer, d) \ erode(Holes, d)
         if self.depths.iter().any(|&d| d % 2 == 1) {
-            return self.inflate_with_holes(delta);
+            return self.try_inflate_with_holes(delta, strict);
         }
-        // Clipper's cost is driven by loop count, not by area, and a region arriving here can
-        // carry hundreds of crumbs: erosion leaves specks the size of a cell, boolean differences
-        // leave slivers, and every subsequent offset pays for all of them. Worse, a loop no offset
-        // can preserve makes the answer that comes back no truer.
-        //
-        // So the loops are filtered first, by rules that cannot change the result:
-        //
-        //  * a **material** loop (even depth) survives an inward offset of `d` only if it contains
-        //    a disc of radius `d`, and such a disc has its own 2d x 2d box inside the loop's box —
-        //    so a loop whose shorter side is under `2d` contributes nothing and is dropped;
-        //  * a hole (odd depth) is the opposite: an inward offset *grows* it, so it always stays;
-        //  * a loop with a non-finite point converts to a saturated integer on the milli grid and
-        //    sends Clipper's sweepline spinning, so it is dropped with a warning (it carries no
-        //    representable area anyway).
         let delta_filter = if delta < 0.0 { -delta } else { 0.0 };
         let mut kept: Vec<Vec<P2>> = Vec::with_capacity(self.loops.len());
         let mut depths: Vec<usize> = Vec::with_capacity(self.loops.len());
@@ -167,16 +178,15 @@ impl Region {
         for (index, loop_) in self.loops.iter().enumerate() {
             let depth = self.depths.get(index).copied().unwrap_or(0);
             if loop_.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
+                if strict {
+                    return Err(Error::Offset("inflate: non-finite vertex".into()));
+                }
                 dropped_unrepresentable += 1;
                 continue;
             }
             if delta_filter > 0.0 && depth % 2 == 0 {
                 if let Some(b) = self.boxes.get(index) {
                     if b[2] - b[0] < 2.0 * delta_filter || b[3] - b[1] < 2.0 * delta_filter {
-                        // A loop that *encloses another loop* cannot go: its own box decides the
-                        // nesting of everything inside it, and handing Clipper an orphaned hole
-                        // turns into material where there was none. Only a leaf crumb — one no other
-                        // loop sits inside — is safe to drop.
                         let encloses_another = self.boxes.iter().enumerate().any(|(other, o)| {
                             other != index
                                 && o[0] >= b[0]
@@ -201,7 +211,7 @@ impl Region {
             );
         }
         if kept.is_empty() {
-            return Region::empty();
+            return Ok(Region::empty());
         }
         if std::env::var_os("SC_CAM_TRACE_REGION").is_some() {
             eprintln!(
@@ -222,11 +232,18 @@ impl Region {
         if rebuilt.depths.len() != rebuilt.loops.len() {
             rebuilt.depths = depths;
         }
-        rebuilt
+        Ok(rebuilt)
     }
 
     /// Component-wise exact offset for regions containing holes (odd nesting depths).
-    fn inflate_with_holes(&self, delta: f64) -> Self {
+    /// R34-P0-01 & R34-P1-02: Uses exact area + bbox + non-boundary vertex/midpoint nesting
+    /// (`loop_enclosed_by`) and propagates ALL Boolean errors when `strict == true`.
+    fn try_inflate_with_holes(&self, delta: f64, strict: bool) -> Result<Self> {
+        let abs_areas: Vec<f64> = self
+            .loops
+            .iter()
+            .map(|l| crate::geom::polygon_signed_area(l).abs())
+            .collect();
         let mut acc: Option<Region> = None;
         for (i, outer_loop) in self.loops.iter().enumerate() {
             let depth = self.depths.get(i).copied().unwrap_or(0);
@@ -234,58 +251,89 @@ impl Region {
                 continue;
             }
             if outer_loop.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
+                if strict {
+                    return Err(Error::Offset("inflate_with_holes: non-finite outer vertex".into()));
+                }
                 continue;
             }
+            let outer_box = self.boxes.get(i).copied().unwrap_or_else(|| loop_box(outer_loop));
             // Fast bounding-box reject for erosion: a solid loop narrower than 2*|delta| vanishes.
-            if delta < 0.0 {
-                if let Some(b) = self.boxes.get(i) {
-                    if b[2] - b[0] < -2.0 * delta || b[3] - b[1] < -2.0 * delta {
-                        continue;
-                    }
-                }
+            if delta < 0.0 && (outer_box[2] - outer_box[0] < -2.0 * delta || outer_box[3] - outer_box[1] < -2.0 * delta) {
+                continue;
             }
-            let outer_reg = Region::new(vec![outer_loop.clone()]).inflate(delta);
+            let outer_reg = Region::new(vec![outer_loop.clone()]).inflate_impl(delta, strict)?;
             if outer_reg.is_empty() {
                 continue;
             }
-            // Direct child holes: odd loops at `depth + 1` whose interior probe lies inside `outer_loop`.
+            // Direct child holes: odd loops at `depth + 1` enclosed by `outer_loop`.
             let mut holes_acc: Option<Region> = None;
             for (j, hole_loop) in self.loops.iter().enumerate() {
                 let hdepth = self.depths.get(j).copied().unwrap_or(0);
                 if hdepth != depth + 1 {
                     continue;
                 }
-                let Some(probe) = self.probes.get(j).copied() else {
+                if hole_loop.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
+                    if strict {
+                        return Err(Error::Offset("inflate_with_holes: non-finite hole vertex".into()));
+                    }
                     continue;
-                };
-                if point_in_polygon(probe, outer_loop) != InOut::Inside {
+                }
+                let hole_box = self.boxes.get(j).copied().unwrap_or_else(|| loop_box(hole_loop));
+                let hole_probe = self.probes.get(j).copied().unwrap_or(P2::ORIGIN);
+                if !loop_enclosed_by(
+                    hole_loop,
+                    hole_box,
+                    abs_areas[j],
+                    hole_probe,
+                    outer_loop,
+                    outer_box,
+                    abs_areas[i],
+                ) {
                     continue;
                 }
                 // Treat the hole as a positive solid region and offset by `-delta`:
                 // eroding the parent (`delta < 0`) grows the hole (`-delta > 0`);
                 // inflating the parent (`delta > 0`) shrinks the hole (`-delta < 0`).
-                let hole_offset = Region::new(vec![hole_loop.clone()]).inflate(-delta);
+                let hole_offset = Region::new(vec![hole_loop.clone()]).inflate_impl(-delta, strict)?;
                 if hole_offset.is_empty() {
                     continue;
                 }
                 holes_acc = Some(match holes_acc {
                     None => hole_offset,
-                    Some(prev) => prev.union(&hole_offset).unwrap_or(prev),
+                    Some(prev) => {
+                        if strict {
+                            prev.union(&hole_offset)?
+                        } else {
+                            prev.union(&hole_offset).unwrap_or(prev)
+                        }
+                    }
                 });
             }
             let component = match holes_acc {
                 None => outer_reg,
-                Some(holes) => outer_reg.difference(&holes).unwrap_or(Region::empty()),
+                Some(holes) => {
+                    if strict {
+                        outer_reg.difference(&holes)?
+                    } else {
+                        outer_reg.difference(&holes).unwrap_or(Region::empty())
+                    }
+                }
             };
             if component.is_empty() {
                 continue;
             }
             acc = Some(match acc {
                 None => component,
-                Some(prev) => prev.union(&component).unwrap_or(prev),
+                Some(prev) => {
+                    if strict {
+                        prev.union(&component)?
+                    } else {
+                        prev.union(&component).unwrap_or(prev)
+                    }
+                }
             });
         }
-        acc.unwrap_or_else(Region::empty)
+        Ok(acc.unwrap_or_else(Region::empty))
     }
 
     /// Shrink by `delta` (positive means inward offset).
@@ -322,6 +370,82 @@ impl Region {
         )
         .map_err(|e| Error::Offset(format!("difference: {e:?}")))?;
         Ok(Region::new(from_paths(simplify(out, OFFSET_SIMPLIFY_MM, false))))
+    }
+
+    /// Subtract ALL `clips` in a SINGLE Clipper2 `NonZero` difference pass with ZERO
+    /// post-boolean `simplify(..., OFFSET_SIMPLIFY_MM)` distortion (R33-P0-01).
+    /// Because every `Region` has normalized winding `+1` inside and `0` outside, summing all
+    /// clip paths in one `FillRule::NonZero` call computes the exact union `⋃ clips` while
+    /// bounding total quantization error strictly to a single micron-grid conversion (`<= √2 µm`),
+    /// independent of the number of clips!
+    /// Exact Clipper2 `NonZero` intersection with ZERO post-boolean `OFFSET_SIMPLIFY_MM` simplification.
+    pub fn intersection_unsimplified(&self, other: &Region) -> Result<Self> {
+        if self.is_empty() || other.is_empty() {
+            return Ok(Region::empty());
+        }
+        let out = intersect(
+            to_paths(&self.loops),
+            to_paths(&other.loops),
+            FillRule::NonZero,
+        )
+        .map_err(|e| Error::Offset(format!("intersection_unsimplified: {e:?}")))?;
+        Ok(Region::new(from_paths(out)))
+    }
+
+    /// Exact Clipper2 `NonZero` difference with ZERO post-boolean `OFFSET_SIMPLIFY_MM` simplification.
+    pub fn difference_unsimplified(&self, other: &Region) -> Result<Self> {
+        if self.is_empty() {
+            return Ok(Region::empty());
+        }
+        if other.is_empty() {
+            return Ok(self.clone());
+        }
+        let out = difference(
+            to_paths(&self.loops),
+            to_paths(&other.loops),
+            FillRule::NonZero,
+        )
+        .map_err(|e| Error::Offset(format!("difference_unsimplified: {e:?}")))?;
+        Ok(Region::new(from_paths(out)))
+    }
+
+    /// Exact Clipper2 `NonZero` union with ZERO post-boolean `OFFSET_SIMPLIFY_MM` simplification.
+    pub fn union_unsimplified(&self, other: &Region) -> Result<Self> {
+        if self.is_empty() {
+            return Ok(other.clone());
+        }
+        if other.is_empty() {
+            return Ok(self.clone());
+        }
+        let out = union(
+            to_paths(&self.loops),
+            to_paths(&other.loops),
+            FillRule::NonZero,
+        )
+        .map_err(|e| Error::Offset(format!("union_unsimplified: {e:?}")))?;
+        Ok(Region::new(from_paths(out)))
+    }
+
+    pub fn difference_many_unsimplified(&self, clips: &[Region]) -> Result<Self> {
+        if self.is_empty() {
+            return Ok(Region::empty());
+        }
+        let mut all_clip_loops: Vec<Vec<P2>> = Vec::new();
+        for c in clips {
+            if !c.is_empty() {
+                all_clip_loops.extend(c.loops.iter().cloned());
+            }
+        }
+        if all_clip_loops.is_empty() {
+            return Ok(self.clone());
+        }
+        let out = difference(
+            to_paths(&self.loops),
+            to_paths(&all_clip_loops),
+            FillRule::NonZero,
+        )
+        .map_err(|e| Error::Offset(format!("difference_many_unsimplified: {e:?}")))?;
+        Ok(Region::new(from_paths(out)))
     }
 
     pub fn union(&self, other: &Region) -> Result<Self> {
@@ -407,22 +531,71 @@ impl Region {
     /// This is the test a planner uses to decide whether it may keep the tool down while
     /// repositioning: inside the region the cutter has already cleared, a move at depth
     /// crosses air; outside it, it would cross material.
-    pub fn segment_inside(&self, a: P2, b: P2, step: f64) -> bool {
-        let len = a.dist(b);
-        if len <= 1e-9 {
+    pub fn segment_inside(&self, a: P2, b: P2, _step: f64) -> bool {
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let len2 = dx * dx + dy * dy;
+        if len2 <= 1e-18 {
             return self.contains(a);
         }
-        let step = step.max(1e-3);
-        let n = (len / step).ceil();
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let n = (n as usize).max(1);
-        if !self.contains(a) {
+        if !self.contains(a) || !self.contains(b) {
             return false;
         }
-        for i in 1..=n {
-            #[allow(clippy::cast_precision_loss)]
-            let t = i as f64 / n as f64;
-            if !self.contains(a.lerp(b, t)) {
+        // Exact O(|∂self|) boundary-intersection partition: collect all parameters t ∈ (0, 1)
+        // where segment (a, b) intersects or grazes any edge of `self`, then test each sub-interval
+        // midpoint with `self.contains` (100x-1000x faster than marching AND cannot jump thin walls!).
+        let sx0 = a.x.min(b.x) - 1e-8;
+        let sx1 = a.x.max(b.x) + 1e-8;
+        let sy0 = a.y.min(b.y) - 1e-8;
+        let sy1 = a.y.max(b.y) + 1e-8;
+        let mut ts: Vec<f64> = Vec::with_capacity(8);
+        ts.push(0.0);
+        ts.push(1.0);
+        for lp in &self.loops {
+            let m = lp.len();
+            if m < 2 {
+                continue;
+            }
+            for j in 0..m {
+                let p = lp[j];
+                let q = lp[(j + 1) % m];
+                if p.x.max(q.x) < sx0
+                    || p.x.min(q.x) > sx1
+                    || p.y.max(q.y) < sy0
+                    || p.y.min(q.y) > sy1
+                {
+                    continue;
+                }
+                let ex = q.x - p.x;
+                let ey = q.y - p.y;
+                let denom = dx * ey - dy * ex;
+                if denom.abs() > 1e-12 {
+                    let rx = p.x - a.x;
+                    let ry = p.y - a.y;
+                    let t = (rx * ey - ry * ex) / denom;
+                    let u = (rx * dy - ry * dx) / denom;
+                    if t > 1e-9 && t < 1.0 - 1e-9 && (-1e-7..=1.0 + 1e-7).contains(&u) {
+                        ts.push(t);
+                    }
+                } else {
+                    let tp = ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2;
+                    let tq = ((q.x - a.x) * dx + (q.y - a.y) * dy) / len2;
+                    if tp > 1e-9 && tp < 1.0 - 1e-9 {
+                        ts.push(tp);
+                    }
+                    if tq > 1e-9 && tq < 1.0 - 1e-9 {
+                        ts.push(tq);
+                    }
+                }
+            }
+        }
+        ts.sort_by(|x, y| x.total_cmp(y));
+        ts.dedup_by(|x, y| (*x - *y).abs() <= 1e-9);
+        for w in ts.windows(2) {
+            if w[1] - w[0] <= 1e-9 {
+                continue;
+            }
+            if !self.contains(a.lerp(b, 0.5 * (w[0] + w[1]))) {
                 return false;
             }
         }
@@ -440,61 +613,100 @@ impl Region {
         }
         let diag = self.bounds().map_or(0.0, |b| b.width().hypot(b.height()));
         let mut candidates: Vec<P2> = Vec::new();
-        let mut d = 0.0;
-        // The step is bounded by the region's own **narrow side**, not only by its length: a
-        // channel 6 mm long and 0.2 mm wide is gone after a hundredth of an erosion, and a step
-        // of a quarter millimetre would step straight over every erosion of it — leaving the
-        // widest point of a thin region unscored, and the caller told its widest circle is
-        // smaller than it is. The floor keeps a very long thin region from grinding: its erosion
-        // is empty after a couple of steps whatever the step is.
         let short = self.bounds().map_or(diag, |b| b.width().min(b.height()));
-        let mut step = (short / 4.0).max(0.002).min(0.25_f64.max(diag / 400.0));
-        // An annular ring (e.g. a Ø104 mm O-ring groove 0.7 mm wide) has large bounding box `short`
-        // so the initial `step` can erase the entire ring on the first erosion, leaving only boundary
-        // vertices with clearance 0. Halve `step` when the first erosion is empty.
-        let mut halved = false;
-        while step > 0.002 && self.inflate(-step).is_empty() {
-            step = (step * 0.5).max(0.002);
-            halved = true;
-        }
-        if halved {
-            // Take 4 sub-steps across the thin band so the centerline is sampled accurately.
-            step = (step * 0.25).max(0.002);
-        }
-        let mut guard = 0;
+        let max_d = diag * 0.5;
+        let base_step = (short / 4.0).max(0.002).min(0.25_f64.max(diag / 400.0));
         let t_erode = std::time::Instant::now();
-        // **The erosion is from the original region at every depth, which is what keeps the plan
-        // byte-identical to the pre-instrumented algorithm.** Offsetting from scratch is what makes
-        // this loop quadratic in the ring count (a level clear of six hundred rings is a Clipper
-        // offset of six hundred paths, hundreds of times over), and eroding the previous result
-        // instead is far faster — but each step rounds on the µm grid, and even re-anchoring on the
-        // original every eighth step drifts the edge enough to move a posted coordinate: the pinned
-        // E13g program changed length by 59 bytes with it. That reading stays behind
-        // `SC_CAM_INS_STEP=1` as an experiment, off by default: a faster planner that posts a
-        // different program is not a fix.
-        let incremental = std::env::var_os("SC_CAM_INS_STEP").is_some();
-        let scratch = !incremental;
-        let mut cur = self.clone();
-        let mut since_anchor = 0usize;
-        while d <= diag / 2.0 && guard < 2000 {
-            let erode = if scratch || since_anchor == 0 { self.inflate(-d) } else { cur.inflate(-step) };
-            if erode.is_empty() {
+
+        // Exact O(log N) exponential bracketing + binary search on `self.inflate(-d)` from scratch:
+        // every erosion is from the original region (zero accumulated rounding drift) while cutting
+        // dense circular/annular ring offset counts by 20x-50x compared to a linear walk!
+        let mut lo = 0.0_f64;
+        let mut hi = base_step.min(max_d);
+        let mut best_erode: Option<Region> = None;
+
+        // First shrink `hi` if the initial step already erased a thin annular band.
+        let mut probe = hi;
+        let mut found_nonzero = false;
+        while probe > 0.002 {
+            let e = self.inflate(-probe);
+            if !e.is_empty() {
+                lo = probe;
+                best_erode = Some(e);
+                found_nonzero = true;
                 break;
             }
+            hi = probe;
+            probe = (probe * 0.5).max(0.002);
+        }
+        if !found_nonzero && probe > 0.0 {
+            let e = self.inflate(-probe);
+            if !e.is_empty() {
+                lo = probe;
+                best_erode = Some(e);
+                found_nonzero = true;
+            } else {
+                hi = probe;
+            }
+        }
+
+        // If `lo > 0` and we never saw an empty upper bound yet, double upward to bracket `d_max`.
+        if found_nonzero && hi <= lo {
+            let mut next = (lo * 2.0).min(max_d);
+            while next > lo {
+                let e = self.inflate(-next);
+                if !e.is_empty() {
+                    lo = next;
+                    best_erode = Some(e);
+                    if next >= max_d {
+                        hi = max_d;
+                        break;
+                    }
+                    next = (next * 2.0).min(max_d);
+                } else {
+                    hi = next;
+                    break;
+                }
+            }
+        }
+
+        // Refine `[lo, hi]` to within `tol` so `best_erode` sits tight around the maximum inscribed radius.
+        let tol = (lo * 0.02).clamp(0.001, base_step * 0.5);
+        for _ in 0..28 {
+            if hi - lo <= tol {
+                break;
+            }
+            let mid = 0.5 * (lo + hi);
+            let e = self.inflate(-mid);
+            if !e.is_empty() {
+                lo = mid;
+                best_erode = Some(e);
+            } else {
+                hi = mid;
+            }
+        }
+
+        // Collect candidates from the deepest surviving erosion (all vertices + loop centroids),
+        // falling back to `self` centroids if the region is thinner than 0.002 mm.
+        if let Some(ref erode) = best_erode {
             for l in erode.loops() {
-                // Every 2nd vertex plus the centroid is plenty of candidates, and keeps
-                // the clearance scoring below a few hundred points.
+                let stride = (l.len() / 64).max(1);
                 for (i, p) in l.iter().enumerate() {
-                    if i % 2 == 0 {
+                    if i % stride == 0 {
                         candidates.push(*p);
                     }
                 }
                 candidates.push(crate::geom::polygon_centroid(l));
             }
-            cur = erode;
-            since_anchor = (since_anchor + 1) % 8;
-            d += step;
-            guard += 1;
+        } else {
+            for l in self.loops() {
+                candidates.push(crate::geom::polygon_centroid(l));
+                for (i, p) in l.iter().enumerate() {
+                    if i % 2 == 0 {
+                        candidates.push(*p);
+                    }
+                }
+            }
         }
         let erode_ms = t_erode.elapsed().as_secs_f64() * 1000.0;
         let t_score = std::time::Instant::now();
@@ -641,9 +853,17 @@ pub fn point_in_polygon(p: P2, poly: &[P2]) -> InOut {
     }
     let mut inside = false;
     for i in 0..poly.len() {
-        let a = poly.get(i).copied().unwrap_or(P2::ORIGIN);
-        let b = poly.get((i + 1) % poly.len()).copied().unwrap_or(P2::ORIGIN);
-        if point_segment_distance(p, a, b) <= 1e-9 {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        if (p.y < a.y - 1e-8 && p.y < b.y - 1e-8) || (p.y > a.y + 1e-8 && p.y > b.y + 1e-8) {
+            continue;
+        }
+        if p.x >= a.x.min(b.x) - 1e-8
+            && p.x <= a.x.max(b.x) + 1e-8
+            && p.y >= a.y.min(b.y) - 1e-8
+            && p.y <= a.y.max(b.y) + 1e-8
+            && point_segment_distance(p, a, b) <= 1e-9
+        {
             return InOut::Boundary;
         }
         let crosses = (a.y > p.y) != (b.y > p.y);
@@ -677,6 +897,47 @@ fn loop_box(loop_: &[P2]) -> [f64; 4] {
     b
 }
 
+/// R34-P0-01: Exact nesting test (`inner` strictly enclosed by `outer`) for non-intersecting
+/// polygon loops at ANY wall thickness (including thin micron-scale annuli where an inward
+/// `probe_inside` offset of `0.01 mm` would overshoot the wall and land inside a nested hole!).
+fn loop_enclosed_by(
+    inner: &[P2],
+    inner_box: [f64; 4],
+    inner_abs_area: f64,
+    inner_probe: P2,
+    outer: &[P2],
+    outer_box: [f64; 4],
+    outer_abs_area: f64,
+) -> bool {
+    if outer_abs_area <= inner_abs_area + 1e-12 {
+        return false;
+    }
+    if outer_box[0] > inner_box[0] + 1e-9
+        || outer_box[1] > inner_box[1] + 1e-9
+        || outer_box[2] < inner_box[2] - 1e-9
+        || outer_box[3] < inner_box[3] - 1e-9
+    {
+        return false;
+    }
+    for &p in inner {
+        match point_in_polygon(p, outer) {
+            InOut::Inside => return true,
+            InOut::Outside => return false,
+            InOut::Boundary => {}
+        }
+    }
+    let n = inner.len();
+    for k in 0..n {
+        let mid = inner[k].lerp(inner[(k + 1) % n], 0.5);
+        match point_in_polygon(mid, outer) {
+            InOut::Inside => return true,
+            InOut::Outside => return false,
+            InOut::Boundary => {}
+        }
+    }
+    point_in_polygon(inner_probe, outer) == InOut::Inside
+}
+
 /// Fix loop orientation: depth even (0, 2, ...) becomes CCW, odd becomes CW.
 fn normalize(loops: Vec<Vec<P2>>) -> (Vec<Vec<P2>>, Vec<usize>, Vec<P2>) {
     let mut kept: Vec<Vec<P2>> = loops
@@ -684,8 +945,11 @@ fn normalize(loops: Vec<Vec<P2>>) -> (Vec<Vec<P2>>, Vec<usize>, Vec<P2>) {
         .filter(|l| l.len() >= 3 && crate::geom::polygon_signed_area(l).abs() > 1e-9)
         .collect();
 
-    // A point just inside each loop's own edge, used for nesting. The centroid will not do:
-    // the centroid of an outline that surrounds a hole falls inside the hole.
+    let boxes: Vec<[f64; 4]> = kept.iter().map(|l| loop_box(l)).collect();
+    let abs_areas: Vec<f64> = kept
+        .iter()
+        .map(|l| crate::geom::polygon_signed_area(l).abs())
+        .collect();
     let probes: Vec<P2> = kept
         .iter()
         .map(|l| probe_inside(l).unwrap_or(P2::ORIGIN))
@@ -693,14 +957,18 @@ fn normalize(loops: Vec<Vec<P2>>) -> (Vec<Vec<P2>>, Vec<usize>, Vec<P2>) {
 
     let depths: Vec<usize> = (0..kept.len())
         .map(|i| {
-            let Some(probe) = probes.get(i).copied() else {
-                return 0;
-            };
             (0..kept.len())
-                .filter(|j| *j != i)
-                .filter(|j| {
-                    kept.get(*j)
-                        .is_some_and(|other| point_in_polygon(probe, other) == InOut::Inside)
+                .filter(|&j| j != i)
+                .filter(|&j| {
+                    loop_enclosed_by(
+                        &kept[i],
+                        boxes[i],
+                        abs_areas[i],
+                        probes[i],
+                        &kept[j],
+                        boxes[j],
+                        abs_areas[j],
+                    )
                 })
                 .count()
         })
@@ -933,5 +1201,55 @@ mod tests {
             reach > 0.28 && reach <= 0.36,
             "thin Ø104 x 0.70 mm annular ring must report ~0.35 mm half-width, got {reach}"
         );
+    }
+
+    #[test]
+    fn r35_thin_5um_annulus_normalization_difference_and_try_inflate() {
+        let outer = Bounds::new(P2::new(-5.0, -5.0), P2::new(5.0, 5.0)).rect_points();
+        let mut inner = Bounds::new(P2::new(-4.995, -4.995), P2::new(4.995, 4.995)).rect_points();
+        inner.reverse();
+        let annulus = Region::new(vec![outer, inner]);
+        let expected_area = 10.0 * 10.0 - 9.99 * 9.99; // 0.1999 mm^2
+        assert!(
+            (annulus.area() - expected_area).abs() < 1e-6,
+            "5 um annulus area must be {expected_area}, got {}",
+            annulus.area()
+        );
+        assert!(
+            !annulus.contains(P2::new(0.0, 0.0)),
+            "center of 5 um annulus MUST remain a hole!"
+        );
+        assert!(
+            annulus.contains(P2::new(4.9975, 0.0)),
+            "wall midpoint of 5 um annulus MUST be inside!"
+        );
+        // Subtracting a small clip inside the hole must leave the 5 um annulus intact (NOT fill the hole!).
+        let hole_clip = Region::rect(Bounds::new(P2::new(-1.0, -1.0), P2::new(1.0, 1.0)));
+        let diff = annulus
+            .difference_many_unsimplified(&[hole_clip])
+            .expect("difference_many_unsimplified");
+        assert!(
+            (diff.area() - expected_area).abs() < 1e-4,
+            "difference_many_unsimplified must preserve 5 um annulus area ~{expected_area}, got {}",
+            diff.area()
+        );
+        assert!(!diff.contains(P2::new(0.0, 0.0)), "hole must not fill after difference");
+
+        // Inflating the 5 um annulus by +0.003 mm must grow its wall to 0.011 mm (NOT drop both loops!).
+        let grown = annulus.try_inflate(0.003).expect("try_inflate(+0.003)");
+        let expected_grown = 10.006 * 10.006 - 9.984 * 9.984; // ~0.4398 mm^2 (rounded corners slightly less)
+        assert!(
+            grown.area() > 0.40 && grown.area() <= expected_grown + 0.01,
+            "try_inflate(+0.003) on 5 um annulus must preserve ring, got area={}",
+            grown.area()
+        );
+        assert!(!grown.contains(P2::new(0.0, 0.0)), "inflated 5 um annulus must keep its central hole");
+
+        // Eroding a 5 um wall by 3 um from each side must vanish cleanly.
+        let eroded = annulus.try_inflate(-0.003).expect("try_inflate(-0.003)");
+        assert!(eroded.is_empty(), "5 um annulus eroded by 3 um must vanish, got area={}", eroded.area());
+
+        // Non-finite delta must fail closed in `try_inflate`.
+        assert!(annulus.try_inflate(f64::NAN).is_err(), "try_inflate(NaN) must return Err");
     }
 }

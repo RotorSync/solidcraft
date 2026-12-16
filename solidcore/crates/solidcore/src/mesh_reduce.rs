@@ -977,6 +977,118 @@ pub fn reduce_mesh_with_cancel(
 /// # Errors
 /// The errors from reduction, cancellation, or an uncertified nonzero volume sign
 /// for a newly normalized closed duplicate mesh.
+/// Resolve exact collinear T-junction sliver triangles (where an intermediate vertex lies strictly
+/// on the long edge of a unique valid neighbor triangle) by splitting that neighbor along the
+/// intermediate vertex. Mirrors `mesh_reconstruction::resolve_slivers` so high-triangle STLs with
+/// collinear T-junctions can be decimated before conversion without opening a closed shell.
+///
+/// Returns `None` if no slivers need repair OR if any uncertain triangle cannot be unambiguously
+/// repaired (so the caller falls back to the strict reducer and preserves its exact refusal).
+fn repair_collinear_t_junction_slivers(
+    positions: &[[f64; 3]],
+    indices: &[u32],
+) -> Option<Vec<u32>> {
+    if indices.len() % 3 != 0 || indices.is_empty() {
+        return None;
+    }
+    let mut kept: Vec<[u32; 3]> = Vec::with_capacity(indices.len() / 3);
+    let mut slivers: Vec<(u32, u32, u32)> = Vec::new();
+    for tri in indices.chunks_exact(3) {
+        let [a, b, c] = [tri[0], tri[1], tri[2]];
+        let pa = *positions.get(a as usize)?;
+        let pb = *positions.get(b as usize)?;
+        let pc = *positions.get(c as usize)?;
+        if (0..3).any(|axis| orient(pa, pb, pc, axis).is_some()) {
+            kept.push([a, b, c]);
+            continue;
+        }
+        // Only repair three distinct, provably exact-collinear vertices.
+        if a == b || b == c || c == a || !collision::is_exact_collinear(pa, pb, pc) {
+            return None;
+        }
+        let dist2 = |p: [f64; 3], q: [f64; 3]| {
+            let dx = p[0] - q[0];
+            let dy = p[1] - q[1];
+            let dz = p[2] - q[2];
+            dx * dx + dy * dy + dz * dz
+        };
+        let candidates = [
+            (dist2(pa, pb), a, b, c, pa, pb, pc),
+            (dist2(pb, pc), b, c, a, pb, pc, pa),
+            (dist2(pc, pa), c, a, b, pc, pa, pb),
+        ];
+        let (d_uv, u, v, middle, pu, pv, pm) = candidates
+            .into_iter()
+            .max_by(|x, y| x.0.total_cmp(&y.0))?;
+        if !d_uv.is_finite() || d_uv <= 0.0 {
+            return None;
+        }
+        // Verify `middle` is strictly between `u` and `v` along the dominant span axis.
+        let dom_axis = (0..3).max_by(|&i, &j| (pu[i] - pv[i]).abs().total_cmp(&(pu[j] - pv[j]).abs()))?;
+        let lo = pu[dom_axis].min(pv[dom_axis]);
+        let hi = pu[dom_axis].max(pv[dom_axis]);
+        if !(pm[dom_axis] > lo && pm[dom_axis] < hi) {
+            return None;
+        }
+        slivers.push((u, v, middle));
+    }
+    if slivers.is_empty() {
+        return None;
+    }
+
+    let edge = |a: u32, b: u32| (a.min(b), a.max(b));
+    let sides = |[a, b, c]: [u32; 3]| [(a, b, c), (b, c, a), (c, a, b)];
+    let mut users: std::collections::BTreeMap<(u32, u32), Vec<usize>> = std::collections::BTreeMap::new();
+    for (i, &t) in kept.iter().enumerate() {
+        for (a, b, _) in sides(t) {
+            users.entry(edge(a, b)).or_default().push(i);
+        }
+    }
+    for (u, v, middle) in slivers {
+        let &[i] = users.get(&edge(u, v)).map(Vec::as_slice)? else {
+            return None;
+        };
+        let t = *kept.get(i)?;
+        if t.contains(&middle) {
+            return None;
+        }
+        let (x, y, z) = sides(t)
+            .into_iter()
+            .find(|&(a, b, _)| edge(a, b) == edge(u, v))?;
+        let left = [x, middle, z];
+        let right = [middle, y, z];
+        for tri in [left, right] {
+            let p = *positions.get(tri[0] as usize)?;
+            let q = *positions.get(tri[1] as usize)?;
+            let r = *positions.get(tri[2] as usize)?;
+            if !(0..3).any(|axis| orient(p, q, r, axis).is_some()) {
+                return None;
+            }
+        }
+        for (a, b, _) in sides(t) {
+            if let Some(list) = users.get_mut(&edge(a, b)) {
+                list.retain(|&j| j != i);
+            }
+        }
+        let j = kept.len();
+        kept[i] = left;
+        kept.push(right);
+        for (index, tri) in [(i, left), (j, right)] {
+            for (a, b, _) in sides(tri) {
+                users.entry(edge(a, b)).or_default().push(index);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(kept.len() * 3);
+    for [a, b, c] in kept {
+        out.push(a);
+        out.push(b);
+        out.push(c);
+    }
+    Some(out)
+}
+
+/// Reduce while restoring the global outward-winding convention after exact duplicate and collinear T-junction sliver cleanup.
 pub fn reduce_mesh_normalized_outward_with_cancel(
     positions: &[[f64; 3]],
     indices: &[u32],
@@ -984,21 +1096,37 @@ pub fn reduce_mesh_normalized_outward_with_cancel(
     target_triangles: usize,
     mut cancel: impl FnMut() -> bool,
 ) -> Result<ReducedMesh> {
+    let repaired = if corner_normals.is_none() {
+        repair_collinear_t_junction_slivers(positions, indices)
+    } else {
+        None
+    };
+    let effective_indices = repaired.as_deref().unwrap_or(indices);
+    let repaired_slivers = repaired.is_some();
     let mesh = reduce_mesh_with_cancel(
         positions,
-        indices,
+        effective_indices,
         corner_normals,
         target_triangles,
         &mut cancel,
     )?;
-    finalize_repaired_closed_mesh(mesh, &mut cancel)
+    finalize_repaired_closed_mesh_ex(mesh, repaired_slivers, &mut cancel)
 }
 
+#[cfg(test)]
 fn finalize_repaired_closed_mesh(
-    mut mesh: ReducedMesh,
+    mesh: ReducedMesh,
     cancel: &mut impl FnMut() -> bool,
 ) -> Result<ReducedMesh> {
-    if mesh.removed_duplicate_triangles == 0 || !mesh.closed {
+    finalize_repaired_closed_mesh_ex(mesh, false, cancel)
+}
+
+fn finalize_repaired_closed_mesh_ex(
+    mut mesh: ReducedMesh,
+    repaired_slivers: bool,
+    cancel: &mut impl FnMut() -> bool,
+) -> Result<ReducedMesh> {
+    if (mesh.removed_duplicate_triangles == 0 && !repaired_slivers) || !mesh.closed {
         return Ok(mesh);
     }
     check_cancel(cancel)?;
@@ -1613,5 +1741,62 @@ mod tests {
         let old_volume: f64 = old_six / 6.;
         assert_eq!(plain.value().to_bits(), old_volume.to_bits());
         assert_eq!(certified.value().to_bits(), old_volume.to_bits());
+    }
+
+    #[test]
+    fn normalized_reduce_resolves_closed_collinear_t_junction_sliver() {
+        // Tetrahedron with an edge subdivided on one side via a collinear T-junction sliver.
+        let positions = [
+            [0.0, 0.0, 0.0],   // 0
+            [10.0, 0.0, 0.0],  // 1
+            [0.0, 10.0, 0.0],  // 2
+            [0.0, 0.0, 10.0],  // 3
+            [5.0, 0.0, 0.0],   // 4: midpoint of edge 0-1
+        ];
+        // Bottom face (0,2,1) uses edge 1->0; front face split via 4: (0,4,3), (4,1,3);
+        // sliver (0,1,4) bridges edge 0->1 to 0->4 and 4->1 so all edges are paired.
+        let indices: Vec<u32> = vec![
+            0, 2, 1,
+            0, 4, 3,
+            4, 1, 3,
+            1, 2, 3,
+            2, 0, 3,
+            0, 1, 4, // exact collinear sliver
+        ];
+        let reduced = reduce_mesh_normalized_outward_with_cancel(
+            &positions,
+            &indices,
+            None,
+            4,
+            || false,
+        )
+        .expect("closed collinear T-junction sliver should resolve cleanly");
+        assert!(reduced.closed);
+        assert!(reduced.reduced_triangles <= 6);
+        let vol: f64 = reduced
+            .indices
+            .chunks_exact(3)
+            .map(|t| {
+                let a = crate::math::Vec3::from(reduced.positions[t[0] as usize]);
+                let b = crate::math::Vec3::from(reduced.positions[t[1] as usize]);
+                let c = crate::math::Vec3::from(reduced.positions[t[2] as usize]);
+                a.dot(b.cross(c)) / 6.0
+            })
+            .sum();
+        assert!((vol - 1000.0 / 6.0).abs() < 1e-9, "expected positive outward volume, got {vol}");
+    }
+
+    #[test]
+    fn normalized_reduce_still_rejects_unresolvable_collinear_sliver() {
+        let positions = [
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [5.0, 0.0, 0.0],
+        ];
+        let indices = [0u32, 1, 2];
+        assert!(
+            reduce_mesh_normalized_outward_with_cancel(&positions, &indices, None, 1, || false)
+                .is_err()
+        );
     }
 }

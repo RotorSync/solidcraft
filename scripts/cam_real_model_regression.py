@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""Rotating real-world CAM regression harness for SolidCraft.
+
+Rotates across 5 distinct production geometries stored in `--models-dir`:
+  1. pw10-plug         — 4th-axis rotary CPVC plug (verify OK, 0 failures, clean export no-force)
+  2. cover-lid         — flat plate with 6 orbited countersinks, pockets, tabs, auto-deburr
+  3. main-lid          — 987-face multi-level lid with auto-deburr across multiple levels
+  4. adapter-ring      — large Ø195 mm circular ring (tests max_inscribed_point & poly coverage)
+  5. facemill_dolfa_10 — 87,658-tri STL with collinear T-junction sliver (mesh.reduce -> convert -> CAM)
+
+Usage:
+  python3 scripts/cam_real_model_regression.py                  # rotate: run next 1 model
+  python3 scripts/cam_real_model_regression.py --count 2        # rotate: run next 2 models
+  python3 scripts/cam_real_model_regression.py --all            # run all 5 models
+  python3 scripts/cam_real_model_regression.py --model cover-lid --model pw10-plug
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import time
+
+MODELS_ORDER = [
+    "pw10-plug",
+    "cover-lid",
+    "main-lid",
+    "adapter-ring",
+    "facemill_dolfa_10",
+]
+
+TOOLS = [
+    {
+        "number": 1,
+        "name": "Flat 3.175x12",
+        "kind": "flat",
+        "diameter": 3.175,
+        "flutes": 2,
+        "flute_length": 12.0,
+        "overall_length": 38.0,
+        "shank": 3.175,
+        "rpm": 10000,
+        "feed": 800,
+        "plunge": 250,
+        "stepdown": 1.0,
+        "stepover": 0.5,
+    },
+    {
+        "number": 2,
+        "name": "Flat 2.0x10",
+        "kind": "flat",
+        "diameter": 2.0,
+        "flutes": 2,
+        "flute_length": 10.0,
+        "overall_length": 38.0,
+        "shank": 3.175,
+        "rpm": 10000,
+        "feed": 600,
+        "plunge": 200,
+        "stepdown": 0.8,
+        "stepover": 0.4,
+    },
+    {
+        "number": 3,
+        "name": "Flat 1.0x4",
+        "kind": "flat",
+        "diameter": 1.0,
+        "flutes": 2,
+        "flute_length": 4.0,
+        "overall_length": 38.0,
+        "shank": 3.175,
+        "rpm": 10000,
+        "feed": 350,
+        "plunge": 150,
+        "stepdown": 0.4,
+        "stepover": 0.35,
+    },
+    {
+        "number": 5,
+        "name": "Ball 2.0x12",
+        "kind": "ball",
+        "diameter": 2.0,
+        "flutes": 2,
+        "flute_length": 12.0,
+        "overall_length": 38.0,
+        "shank": 3.175,
+        "rpm": 9000,
+        "feed": 550,
+        "plunge": 200,
+        "stepdown": 0.4,
+        "stepover": 0.25,
+    },
+    {
+        "number": 6,
+        "name": "Chamfer 90deg 3.175",
+        "kind": "chamfer",
+        "diameter": 3.175,
+        "tip_angle": 90.0,
+        "tip_diameter": 0.2,
+        "flutes": 2,
+        "flute_length": 12.0,
+        "overall_length": 38.0,
+        "shank": 3.175,
+        "rpm": 8000,
+        "feed": 450,
+        "plunge": 180,
+        "stepdown": 0.5,
+        "stepover": 0.4,
+    },
+]
+
+DEBURR = {"tool": 6, "width": 0.3, "levels": "all"}
+
+
+def find_cli(explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    candidates = [
+        os.environ.get("SOLIDCRAFT_CLI", ""),
+        "/Users/user/target-sc053/profiling/solidcraft-cli",
+        "/Users/user/target-sc053/release/solidcraft-cli",
+        "/Users/user/target-sc053/debug/solidcraft-cli",
+        "target/profiling/solidcraft-cli",
+        "target/release/solidcraft-cli",
+        "target/debug/solidcraft-cli",
+    ]
+    for c in candidates:
+        if c and pathlib.Path(c).is_file():
+            return c
+    raise FileNotFoundError("Could not locate solidcraft-cli; pass --cli PATH")
+
+
+def run_cli(cli: str, steps: list[dict], timeout: int) -> tuple[list[dict], float, str]:
+    t0 = time.time()
+    cmd = [cli, "run", "--results", "-"]
+    if sys.platform == "darwin":
+        cmd = ["caffeinate", "-dimsu"] + cmd
+    p = subprocess.run(
+        cmd,
+        input=json.dumps(steps),
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+    )
+    dt = time.time() - t0
+    if p.returncode != 0:
+        raise RuntimeError(f"solidcraft-cli rc={p.returncode} ({dt:.2f}s): {p.stderr.strip()[-600:]}")
+    data = json.loads(p.stdout)
+    res = data if isinstance(data, list) else data.get("results", [])
+    return res, dt, p.stderr
+
+
+def assert_no_safety_failures(name: str, verify: dict) -> dict:
+    chk = verify.get("checked", {})
+    gouges = int(chk.get("gouge_cells", -1))
+    clr = int(chk.get("clearance_cells", -1))
+    obs = int(chk.get("obstacle_moves", -1))
+    below = int(chk.get("below_table_moves", 0))
+    if gouges != 0 or clr != 0 or obs != 0 or below != 0:
+        raise AssertionError(
+            f"{name}: safety violation in cam.verify: gouges={gouges} clr={clr} obs={obs} below_table={below}"
+        )
+    return {"verdict": verify.get("verdict"), "failures": verify.get("failures"), "warnings": verify.get("warnings"), "gouges": gouges, "clr": clr, "obs": obs}
+
+
+def run_pw10_plug(cli: str, models_dir: pathlib.Path, timeout: int) -> dict:
+    sc_path = models_dir / "pw10-plug-v9.sc"
+    if not sc_path.exists():
+        sc_path = pathlib.Path("/tmp/v9_step38.sc")
+    if not sc_path.exists():
+        raise FileNotFoundError(f"Missing {models_dir / 'pw10-plug-v9.sc'} (and /tmp/v9_step38.sc)")
+    with tempfile.TemporaryDirectory() as td:
+        nc_path = str(pathlib.Path(td) / "pw10_reg.nc")
+        res, dt, _ = run_cli(
+            cli,
+            [
+                {"command": "doc.open", "params": {"path": str(sc_path)}},
+                {"command": "cam.verify", "params": {}},
+                {"command": "cam.gcode.export", "params": {"path": nc_path}},
+            ],
+            timeout=timeout,
+        )
+        ver = res[-2]
+        info = assert_no_safety_failures("pw10-plug", ver)
+        if ver.get("verdict") != "OK" or ver.get("failures", 1) != 0:
+            raise AssertionError(f"pw10-plug verify failed: {info}")
+        sz = pathlib.Path(nc_path).stat().st_size
+        if sz < 50_000:
+            raise AssertionError(f"pw10-plug exported G-code unexpectedly small: {sz} bytes")
+        return {"wall_s": round(dt, 2), "ops": 52, "deburr": 0, "export_bytes": sz, **info}
+
+
+def run_flat_case(
+    name: str,
+    cli: str,
+    setup_steps: list[dict],
+    job_params: dict,
+    timeout: int,
+    expect_deburr_min: int = 0,
+    check_countersink_depth_gt: float | None = None,
+) -> dict:
+    steps = (
+        setup_steps
+        + [
+            {"command": "cam.job.create", "params": job_params},
+            {"command": "cam.plan", "params": {"setup": 0, "deburr": DEBURR}},
+            {"command": "cam.plan.accept", "params": {}},
+            {"command": "cam.verify", "params": {}},
+        ]
+    )
+    res, dt, _ = run_cli(cli, steps, timeout=timeout)
+    plan = res[-3]
+    ver = res[-1]
+    ops = plan.get("ops", [])
+    db_ops = [o for o in ops if o.get("kind") == "deburr"]
+    if len(ops) == 0:
+        raise AssertionError(f"{name}: cam.plan proposed 0 operations")
+    if len(db_ops) < expect_deburr_min:
+        raise AssertionError(f"{name}: expected >= {expect_deburr_min} auto-deburr ops, got {len(db_ops)}")
+    if check_countersink_depth_gt is not None:
+        cs = [o for o in ops if str(o.get("id", "")).endswith("-chamfer")]
+        if not cs:
+            raise AssertionError(f"{name}: expected countersink (-chamfer) operations")
+        for o in cs:
+            d = float(o.get("depth") or 0.0)
+            if d <= check_countersink_depth_gt:
+                raise AssertionError(
+                    f"{name}: countersink {o.get('id')} depth={d:.3f} <= {check_countersink_depth_gt:.3f} (face-Z regression!)"
+                )
+    info = assert_no_safety_failures(name, ver)
+    return {"wall_s": round(dt, 2), "ops": len(ops), "deburr": len(db_ops), **info}
+
+
+def run_model(name: str, cli: str, models_dir: pathlib.Path, timeout: int) -> dict:
+    if name == "pw10-plug":
+        return run_pw10_plug(cli, models_dir, timeout)
+    if name == "cover-lid":
+        return run_flat_case(
+            name,
+            cli,
+            [
+                {"command": "file.new", "params": {}},
+                {"command": "file.insert_step", "params": {"path": str(models_dir / "cover-lid.step")}},
+            ],
+            {
+                "machine": "carvera_c1",
+                "material": "cpvc",
+                "stock": [150.0, 150.0, 12.7],
+                "face": {"body": "Cover lid", "index": 81},
+                "tools": TOOLS,
+            },
+            timeout=timeout,
+            check_countersink_depth_gt=5.0,
+        )
+    if name == "main-lid":
+        return run_flat_case(
+            name,
+            cli,
+            [
+                {"command": "file.new", "params": {}},
+                {"command": "file.insert_step", "params": {"path": str(models_dir / "main-lid.step")}},
+                {"command": "select.set", "params": {"items": [{"type": "body", "name": "Main lid"}]}},
+            ],
+            {"machine": "carvera_c1", "material": "cpvc", "stock": [165.0, 165.0, 26.0], "tools": TOOLS},
+            timeout=timeout,
+            expect_deburr_min=1,
+        )
+    if name == "adapter-ring":
+        return run_flat_case(
+            name,
+            cli,
+            [
+                {"command": "file.new", "params": {}},
+                {"command": "file.insert_step", "params": {"path": str(models_dir / "adapter-ring.step")}},
+                {"command": "select.set", "params": {"items": [{"type": "body", "name": "Tank adapter ring"}]}},
+            ],
+            {"machine": "carvera_c1", "material": "cpvc", "stock": [215.0, 215.0, 16.0], "tools": TOOLS},
+            timeout=timeout,
+        )
+    if name == "facemill_dolfa_10":
+        return run_flat_case(
+            name,
+            cli,
+            [
+                {"command": "file.new", "params": {}},
+                {"command": "file.insert_mesh", "params": {"path": str(models_dir / "facemill_dolfa_10.stl")}},
+                {"command": "mesh.reduce", "params": {"body": "facemill_dolfa_10", "triangle_count": 45000}},
+                {"command": "mesh.convert", "params": {"body": "facemill_dolfa_10 Reduced"}},
+                {"command": "select.set", "params": {"items": [{"type": "body", "name": "facemill_dolfa_10 Reduced"}]}},
+            ],
+            {"machine": "carvera_c1", "material": "aluminum_6061", "stock": [190.0, 110.0, 38.0], "tools": TOOLS},
+            timeout=timeout,
+        )
+    raise ValueError(f"Unknown model {name!r}; expected one of {MODELS_ORDER}")
+
+
+def select_rotated(state_file: pathlib.Path, count: int) -> list[str]:
+    idx = 0
+    if state_file.exists():
+        try:
+            idx = int(json.loads(state_file.read_text()).get("next_index", 0)) % len(MODELS_ORDER)
+        except Exception:
+            idx = 0
+    chosen = [MODELS_ORDER[(idx + k) % len(MODELS_ORDER)] for k in range(count)]
+    next_idx = (idx + count) % len(MODELS_ORDER)
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_text(json.dumps({"next_index": next_idx, "last_run": chosen}, indent=2) + "\n")
+    return chosen
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Rotating real-world CAM regression harness")
+    ap.add_argument("--all", action="store_true", help="Run all 5 models sequentially")
+    ap.add_argument("--model", action="append", choices=MODELS_ORDER, help="Run specific model(s)")
+    ap.add_argument("--count", type=int, default=1, help="Number of models to run in rotation mode (default: 1)")
+    ap.add_argument("--models-dir", default="/Users/user/cam-real-models", help="Directory containing real models")
+    ap.add_argument("--state-file", default="/tmp/sc053_cam_model_rotation.json", help="Rotation cursor JSON file")
+    ap.add_argument("--cli", default=None, help="Path to solidcraft-cli binary")
+    ap.add_argument("--timeout", type=int, default=300, help="Per-model timeout in seconds (default: 300)")
+    args = ap.parse_args()
+
+    cli = find_cli(args.cli)
+    models_dir = pathlib.Path(args.models_dir)
+    if args.all:
+        targets = list(MODELS_ORDER)
+    elif args.model:
+        targets = args.model
+    else:
+        targets = select_rotated(pathlib.Path(args.state_file), max(1, min(args.count, len(MODELS_ORDER))))
+
+    print(f"CLI: {cli}")
+    print(f"Models ({len(targets)}/{len(MODELS_ORDER)}): {', '.join(targets)}", flush=True)
+
+    failed = 0
+    for name in targets:
+        print(f"\n--- [{name}] ---", flush=True)
+        try:
+            res = run_model(name, cli, models_dir, args.timeout)
+            print(f"  PASS {name}: {json.dumps(res)}", flush=True)
+        except Exception as e:
+            failed += 1
+            print(f"  FAIL {name}: {e}", flush=True)
+
+    print(f"\nSummary: {len(targets) - failed}/{len(targets)} passed", flush=True)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

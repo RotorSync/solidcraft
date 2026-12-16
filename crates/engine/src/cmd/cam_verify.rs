@@ -145,7 +145,7 @@ use cam_post::spindle::SpindleWord;
 use cam_core::geom::P2;
 use cam_core::region::Region;
 
-use crate::cmd::cam_assembly::{BodyGap, Clearance, Enter, Gap, Geometry, Tip, ToolAssembly};
+use crate::cmd::cam_assembly::{Clearance, Enter, Gap, Geometry, Tip, ToolAssembly};
 use crate::cmd::cam_field::{Ball, Cone, Field, Tip as FieldTip};
 use crate::cmd::cam_keepout::{self, Part, Section};
 use crate::cmd::cam_mesh::CellRect;
@@ -5218,25 +5218,8 @@ pub fn verify_on_from_declining(
                     // The gap it kept instead: the least over the program is the sentence a clean
                     // job is owed, so it is measured at every cell the tool could reach, not just
                     // where it touched something.
-                    let c = asm.clearances(offset, surface, z, [px, py, z]);
                     let seen = least[m.slot].get_or_insert(Clearance { shank: None, holder: None, bodies: Vec::new() });
-                    if let Some(g) = c.shank
-                        && seen.shank.as_ref().is_none_or(|w| g.mm < w.mm)
-                    {
-                        seen.shank = Some(g);
-                    }
-                    if let Some(g) = c.holder
-                        && seen.holder.as_ref().is_none_or(|w| g.mm < w.mm)
-                    {
-                        seen.holder = Some(g);
-                    }
-                    for BodyGap { word, gap } in c.bodies {
-                        match seen.bodies.iter_mut().find(|b| b.word == word) {
-                            Some(b) if gap.mm < b.gap.mm => b.gap = gap,
-                            Some(_) => {}
-                            None => seen.bodies.push(BodyGap { word, gap }),
-                        }
-                    }
+                    asm.update_clearances(offset, surface, z, [px, py, z], seen);
                 }
             }
         }

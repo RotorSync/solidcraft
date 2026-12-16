@@ -175,10 +175,28 @@ fn a_program_that_names_the_macros_says_the_module_is_switched_on_by_hand() {
     let g = render(&json).expect("renders");
     let line = g
         .lines()
-        .find(|l| l.contains("4th axis ::"))
-        .unwrap_or_else(|| panic!("no rotary declaration in the header: {g}"));
-    assert!(line.contains("run check_4th, then enable_4th"), "{line}");
+        .find(|l| l.contains("4th axis ::") && l.contains("run check_4th, then enable_4th"))
+        .unwrap_or_else(|| panic!("no rotary macro declaration in the header: {g}"));
     assert!(line.starts_with('('), "it is a comment and nothing runs it: {line}");
+    for header_line in g.lines().filter(|l| l.starts_with('(')) {
+        assert!(
+            header_line.len() <= 120,
+            "rotary header comment exceeded 120 bytes ({} bytes): {header_line}",
+            header_line.len()
+        );
+    }
+    let long_json = two_setups().replace(
+        "\"rotary\": { \"axis\": \"A\", \"safe_y\": -100.0, \"clearance\": 25.0 },",
+        "\"rotary\": { \"axis\": \"A\", \"safe_y\": -100.0, \"clearance\": 25.0, \"check\": \"check_fourth_axis_module_hardware_interlock_verification_macro_v2_long_name_0123456789\", \"enable\": \"enable_fourth_axis_module_power_and_homing_sequence_macro_v2_long_name_0123456789\" },",
+    );
+    let long_g = render(&long_json).expect("long macro names render");
+    for header_line in long_g.lines().filter(|l| l.starts_with('(')) {
+        assert!(
+            header_line.len() <= 120,
+            "long rotary macro comment exceeded 120 bytes ({} bytes): {header_line}",
+            header_line.len()
+        );
+    }
     // And the line is a comment, not a macro the file calls: no bare `enable_4th` block anywhere.
     assert!(
         !g.lines().any(|l| l.trim() == "enable_4th" || l.trim() == "check_4th"),

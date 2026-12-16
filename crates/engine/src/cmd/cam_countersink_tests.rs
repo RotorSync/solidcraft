@@ -475,8 +475,8 @@ fn six_mouths_on_a_face_below_the_blank_top_are_each_spotted() {
         // A 90° spot drill's tip runs to the cone's own apex, half the mouth's diameter below the
         // face: 2.00 mm for a Ø4.0 mouth. Read off the row's own diameter, so it holds for any size.
         assert!(
-            near(depth, dia / 2.0, 0.2),
-            "the plunge is the design's apex depth, half the {dia} mouth ({depth}): {op}"
+            near(depth - 0.50, dia / 2.0, 0.2),
+            "the plunge is the blank's 0.50 mm facing stock plus the design's apex depth, half the {dia} mouth ({depth}): {op}"
         );
     }
 }

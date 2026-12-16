@@ -158,3 +158,123 @@ fn a_feed_less_operation_is_refused_rather_than_cut_at_an_unknown_rate() {
         assert_eq!(err, Err(want.clone()), "{name} must refuse it, not cut blind");
     }
 }
+
+#[test]
+fn same_tool_rpm_override_restores_nominal_on_following_op() {
+    let json = r#"{
+      "schema": "solidcraft-cam/toolpath/1",
+      "units": "mm",
+      "stock": { "size": [40, 40, 10], "origin": "top_center", "material": "aluminum_6061" },
+      "tools": [{ "id": "T1", "diameter": 3.175, "type": "flat", "flutes": 2, "rpm": 12000 }],
+      "operations": [
+        { "id": "op1", "type": "contour", "tool": "T1", "settings": { "feed": 500, "plunge": 200 }, "segments": [{ "kind": "rapid", "to": [0,0,5] }, { "kind": "feed", "to": [10,0,-1] }] },
+        { "id": "op2", "type": "contour", "tool": "T1", "settings": { "rpm": 8000, "feed": 500, "plunge": 200 }, "segments": [{ "kind": "rapid", "to": [0,0,5] }, { "kind": "feed", "to": [10,0,-2] }] },
+        { "id": "op3", "type": "contour", "tool": "T1", "settings": { "feed": 500, "plunge": 200 }, "segments": [{ "kind": "rapid", "to": [0,0,5] }, { "kind": "feed", "to": [10,0,-3] }] }
+      ]
+    }"#;
+    let job = load(json).expect("loads");
+    let g = CarveraPost::new().render(&job).expect("renders");
+    let m3s: Vec<&str> = g.lines().filter(|l| l.starts_with("M3 S")).collect();
+    assert_eq!(
+        m3s,
+        vec!["M3 S12000", "M3 S8000", "M3 S12000"],
+        "returning to nominal RPM on the same tool must re-emit M3 S12000: {g}"
+    );
+}
+
+#[test]
+fn raw_m5_in_after_block_invalidates_spindle_rpm_cache() {
+    let json = r#"{
+      "schema": "solidcraft-cam/toolpath/1",
+      "units": "mm",
+      "stock": { "size": [40, 40, 10], "origin": "top_center", "material": "aluminum_6061" },
+      "tools": [{ "id": "T1", "diameter": 3.175, "type": "flat", "flutes": 2, "rpm": 12000 }],
+      "operations": [
+        { "id": "op1", "type": "contour", "tool": "T1", "after": ["M5"], "settings": { "feed": 500, "plunge": 200 }, "segments": [{ "kind": "rapid", "to": [0,0,5] }, { "kind": "feed", "to": [10,0,-1] }] },
+        { "id": "op2", "type": "contour", "tool": "T1", "settings": { "feed": 500, "plunge": 200 }, "segments": [{ "kind": "rapid", "to": [0,0,5] }, { "kind": "feed", "to": [10,0,-2] }] }
+      ]
+    }"#;
+    let job = load(json).expect("loads");
+    let g = CarveraPost::new().render(&job).expect("renders");
+    let m3s: Vec<&str> = g.lines().filter(|l| l.starts_with("M3 S")).collect();
+    assert_eq!(
+        m3s,
+        vec!["M3 S12000", "M3 S12000"],
+        "op2 must restart spindle after op1 emitted M5 in after-block: {g}"
+    );
+}
+
+#[test]
+fn post_refuses_hand_loaded_tool_after_another_tool() {
+    let json = r#"{
+      "schema": "solidcraft-cam/toolpath/1",
+      "units": "mm",
+      "stock": { "size": [40, 40, 10], "origin": "top_center", "material": "aluminum_6061" },
+      "tools": [
+        { "id": "T1", "diameter": 3.175, "type": "flat", "flutes": 2, "rpm": 12000 },
+        { "id": "T2", "diameter": 6.0, "type": "cone", "flutes": 2, "rpm": 12000, "hand_loaded": true }
+      ],
+      "operations": [
+        { "id": "op1", "type": "contour", "tool": "T1", "settings": { "feed": 500, "plunge": 200 }, "segments": [{ "kind": "rapid", "to": [0,0,5] }, { "kind": "feed", "to": [10,0,-1] }] },
+        { "id": "op2", "type": "deburr", "tool": "T2", "settings": { "feed": 500, "plunge": 200 }, "segments": [{ "kind": "rapid", "to": [0,0,5] }, { "kind": "feed", "to": [10,0,-0.2] }] }
+      ]
+    }"#;
+    let job = load(json).expect("loads");
+    let err = CarveraPost::new().render(&job).expect_err("must refuse hand-loaded after T1");
+    assert!(err.to_string().contains("hand-loaded"), "{err}");
+}
+
+#[test]
+fn post_refuses_before_m5_and_handles_compact_words() {
+    let json = r#"{
+      "schema": "solidcraft-cam/toolpath/1",
+      "units": "mm",
+      "stock": { "size": [40, 40, 10], "origin": "top_center", "material": "aluminum_6061" },
+      "tools": [{ "id": "T1", "diameter": 3.175, "type": "flat", "flutes": 2, "rpm": 12000 }],
+      "operations": [
+        { "id": "op1", "type": "contour", "tool": "T1", "before": ["N10M5"], "settings": { "feed": 500, "plunge": 200 }, "segments": [{ "kind": "rapid", "to": [0,0,5] }, { "kind": "feed", "to": [10,0,-1] }] }
+      ]
+    }"#;
+    let job = load(json).expect("loads");
+    let err = CarveraPost::new().render(&job).expect_err("must refuse M5 in before block");
+    assert!(err.to_string().contains("spindle-stop"), "{err}");
+
+    // Compact `M3S6000` in after-block must also invalidate RPM cache so next op restores 12000.
+    let json2 = r#"{
+      "schema": "solidcraft-cam/toolpath/1",
+      "units": "mm",
+      "stock": { "size": [40, 40, 10], "origin": "top_center", "material": "aluminum_6061" },
+      "tools": [{ "id": "T1", "diameter": 3.175, "type": "flat", "flutes": 2, "rpm": 12000 }],
+      "operations": [
+        { "id": "op1", "type": "contour", "tool": "T1", "after": ["M3S6000"], "settings": { "feed": 500, "plunge": 200 }, "segments": [{ "kind": "rapid", "to": [0,0,5] }, { "kind": "feed", "to": [10,0,-1] }] },
+        { "id": "op2", "type": "contour", "tool": "T1", "settings": { "feed": 500, "plunge": 200 }, "segments": [{ "kind": "rapid", "to": [0,0,5] }, { "kind": "feed", "to": [10,0,-2] }] }
+      ]
+    }"#;
+    let job2 = load(json2).expect("loads");
+    let g2 = CarveraPost::new().render(&job2).expect("renders");
+    let m3s: Vec<&str> = g2.lines().filter(|l| l.starts_with("M3 S")).collect();
+    assert_eq!(m3s, vec!["M3 S12000", "M3 S12000"], "compact M3S6000 must invalidate cache: {g2}");
+}
+
+
+#[test]
+fn post_refuses_before_spindle_overrides_decimals_spaces_and_compact_pauses() {
+    for bad_line in ["S0", "M3S0", "M4S6000", "M3S100", "M5.0", "M 5", "N10M0", "N10M25"] {
+        let json = format!(
+            r#"{{
+              "schema": "solidcraft-cam/toolpath/1",
+              "units": "mm",
+              "stock": {{ "size": [40, 40, 10], "origin": "top_center", "material": "aluminum_6061" }},
+              "tools": [{{ "id": "T1", "diameter": 3.175, "type": "flat", "flutes": 2, "rpm": 12000 }}],
+              "operations": [
+                {{ "id": "op1", "type": "contour", "tool": "T1", "before": ["{bad_line}"], "settings": {{ "feed": 500, "plunge": 200 }}, "segments": [{{ "kind": "rapid", "to": [0,0,5] }}, {{ "kind": "feed", "to": [10,0,-1] }}] }}
+              ]
+            }}"#
+        );
+        let job = load(&json).expect("loads");
+        assert!(
+            CarveraPost::new().render(&job).is_err(),
+            "Carvera post must refuse `{bad_line}` in before block"
+        );
+    }
+}

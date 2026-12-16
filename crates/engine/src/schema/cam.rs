@@ -309,6 +309,10 @@ pub struct CamRotaryParam {
     /// Where the blank's cross-section centre sits from the rotary axis, mm along Z. Omitted is
     /// zero.
     pub centre_z: Option<f64>,
+    /// Whether the free (`+X`) end of the blank is independently supported by a live tailstock.
+    /// Omitted / `false` means chuck-only workholding (attachment requires connectivity to `X = 0`).
+    #[serde(default)]
+    pub tailstock: Option<bool>,
 }
 
 /// One position on the plate a flip is registered on, mm from its front-left corner.

@@ -406,6 +406,35 @@ impl ToolAssembly {
         }
         out
     }
+
+    /// Zero-allocation in-place merge equivalent to `self.clearances(...)` merged into `seen`.
+    pub fn update_clearances(&self, offset: [f64; 2], surface: f64, tip_z: f64, at: [f64; 3], seen: &mut Clearance) {
+        for s in &self.sections {
+            if s.part == Part::Flute {
+                continue;
+            }
+            let clearance = self.clearance_of(s.part);
+            let bottom = tip_z + s.z0;
+            let mm = if surface <= bottom {
+                bottom - surface
+            } else {
+                s.gap_at(offset) + clearance
+            };
+            let gap = Gap { mm, surface, at };
+            let slot = if s.part == Part::Holder { &mut seen.holder } else { &mut seen.shank };
+            if slot.as_ref().is_none_or(|g: &Gap| mm < g.mm) {
+                *slot = Some(gap);
+            }
+            if let Some(body) = s.body {
+                let word = self.body_word(body).unwrap_or("section of the holder");
+                match seen.bodies.iter_mut().find(|b| b.word == word) {
+                    Some(b) if mm < b.gap.mm => b.gap = gap,
+                    Some(_) => {}
+                    None => seen.bodies.push(BodyGap { word: word.to_string(), gap }),
+                }
+            }
+        }
+    }
 }
 
 /// The stack one tool's numbers make, bottom to top.

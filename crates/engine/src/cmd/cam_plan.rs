@@ -113,7 +113,7 @@ use crate::cmd::cam::{
     bit_matches, body_for_setup, circle_of, cleared_elsewhere, contour_step_ceiling, dia_text, ensure_cam, face_refusal_reason, job_changed, job_create,
     refuse_degenerate_body,
     level_room, level_room_on, LevelRoom, StandingAbove, library_cutter, machinable_faces,
-    nearest_drills, operation_area_on, operation_face, operation_face_with, plan_proposed, plan_proposed_on_face, plan_setup, resolve_cutter, start_stock,
+    nearest_drills, operation_area_on, operation_face, operation_face_with, plan_proposed, plan_proposed_on_face, resolve_cutter, start_stock,
     top_face, write_setup, CamJob, setup_choices, setup_label,
     standing_above,
     FaceArea, JobTool, OpPlacement, StepCeiling, StockFrame, DRILL_MATCH_MM, MIN_CUT_MM, TOP_EPS,
@@ -471,6 +471,19 @@ pub enum Target {
     /// underside below the blank's top, mm: the row cuts past it (plus the breakthrough) so the
     /// column is gone and the seat under the part is left alone.
     Through { ring: Vec<P2>, centre: P2, diameter: f64, area: f64, floor: f64, mouth: f64 },
+    /// **Automatic edge-break / deburr pass**, proposed when the operator enables `cam.plan { deburr: ... }`.
+    Deburr {
+        edges: Vec<String>,
+        targets: Vec<solidcraft_doc::cam::CamEdgeTarget>,
+        all_levels: bool,
+        width: f64,
+        depth: f64,
+        surface: f64,
+        levels: usize,
+        dihedral_min: f64,
+        dihedral_max: f64,
+        tool_slot: i64,
+    },
 }
 
 /// The region a set of loop ordinals of `loops` encloses: what an area-clearing row actually takes.
@@ -664,27 +677,27 @@ pub(crate) fn take_swept(
     stock: &mut StockModel,
     motion: &[cam_core::model::Segment],
     tool_diameter: f64,
+    tip: crate::cmd::cam_field::Tip,
     region: Option<&Region>,
 ) -> bool {
-    // Half a cell wider than the cutter. The model only knows a cell by its centre, so a pass whose
-    // rim runs through the outermost cell leaves that cell reading as stock; carrying that reading
-    // forward makes every row hoard a fringe of half-cells the next row then re-plans for, and the
-    // plan does not settle (measured: the E13g lid's rebuild grew rows of 138k segments chasing its
-    // own fringe). Widening the claim by half a cell is the model's own resolution and no more.
-    let radius = tool_diameter / 2.0 + stock.cell_mm() / 2.0;
-    if motion.is_empty() || !radius.is_finite() || radius <= 0.0 {
+    // R17-P0-04: Keep the half-cell fringe allowance strictly on the approximate raster `depth`
+    // channel (`raster_pad`) while recording conservative `non_disc_intervals` and analytical
+    // `SweptCut` obstacles with the TRUE physical `phys_radius` and TRUE cutter `tip`!
+    let phys_radius = tool_diameter / 2.0;
+    let raster_pad = stock.cell_mm() / 2.0;
+    if motion.is_empty() || !phys_radius.is_finite() || phys_radius <= 0.0 {
         return false;
     }
     if !motion.iter().any(|s| matches!(s, cam_core::model::Segment::Feed { .. } | cam_core::model::Segment::Arc { .. })) {
         return false;
     }
     match region {
-        Some(region) => stock.cut_operation_in(region, motion, radius, crate::cmd::cam_field::Tip::Flat),
-        None => stock.cut_operation(motion, radius, crate::cmd::cam_field::Tip::Flat),
+        Some(region) => stock.cut_operation_in_padded(region, motion, phys_radius, raster_pad, tip),
+        None => stock.cut_operation_padded(motion, phys_radius, raster_pad, tip),
     }
     if std::env::var_os("SC_CAM_TAKE_DEBUG").is_some() {
         let feeds = motion.iter().filter(|s| matches!(s, cam_core::model::Segment::Feed { .. } | cam_core::model::Segment::Arc { .. })).count();
-        eprintln!("take_swept: {} segs ({feeds} cutting) r={radius:.3}", motion.len());
+        eprintln!("take_swept: {} segs ({feeds} cutting) r={phys_radius:.3} pad={raster_pad:.3}", motion.len());
     }
     true
 }
@@ -720,20 +733,46 @@ fn take_target(
     target: &Target,
     motion: &[cam_core::model::Segment],
     tool_diameter: f64,
+    tool_slot: Option<i64>,
 ) {
+    let tool_tip = job
+        .tool_for(tool_slot)
+        .map_or(crate::cmd::cam_field::Tip::Flat, |t| crate::cmd::cam_field::Tip::of(&t.tool));
     match target {
         // A facing pass skims the **whole blank**, not the machined face's boundary: the holes in
         // the face are holes in the part, and the pass goes straight over them.
-        Target::Face { floor, .. } => stock.cut_region(&Region::rect(job.stock.xy_bounds()), floor.abs()),
-        Target::Drill { holes, depth, .. } | Target::Bore { holes, depth, .. } => {
-            for hole in holes {
-                stock.cut_disc(hole.centre, hole.diameter / 2.0, *depth);
+        Target::Face { floor, .. } => {
+            let non_flat = !matches!(tool_tip, crate::cmd::cam_field::Tip::Flat);
+            if !motion.is_empty() && (non_flat || job.is_rotary() || !job.setup.keepouts.is_empty()) && tool_diameter > 0.0 {
+                stock.cut_operation(motion, tool_diameter / 2.0, tool_tip);
+            } else {
+                stock.cut_region(&Region::rect(job.stock.xy_bounds()), floor.abs());
+            }
+        }
+        Target::Drill { holes, depth, .. } => {
+            if matches!(tool_tip, crate::cmd::cam_field::Tip::Cone(_)) {
+                if !motion.is_empty() && tool_diameter.is_finite() && tool_diameter > 0.0 {
+                    stock.cut_operation(motion, tool_diameter / 2.0, tool_tip);
+                }
+            } else {
+                for hole in holes {
+                    stock.cut_disc(hole.centre, hole.diameter / 2.0, *depth);
+                }
+            }
+        }
+        Target::Bore { holes, depth, .. } => {
+            if !motion.is_empty() && tool_diameter > 0.0 {
+                stock.cut_operation(motion, tool_diameter / 2.0, tool_tip);
+            } else {
+                for hole in holes {
+                    stock.cut_disc(hole.centre, hole.diameter / 2.0, *depth);
+                }
             }
         }
         Target::Pocket { loops, depth, .. } | Target::Finish { loops, depth, .. } => {
             let region = region_of_loops(&job.loops, loops);
             if let Some(region) = region.as_ref() {
-                if take_swept(stock, motion, tool_diameter, Some(region)) {
+                if take_swept(stock, motion, tool_diameter, tool_tip, Some(region)) {
                     return;
                 }
                 stock.cut_region(region, *depth);
@@ -745,6 +784,16 @@ fn take_target(
         Target::Engrave { loops, depth, .. } => {
             if let Some(region) = region_of_loops(&job.loops, loops) {
                 stock.cut_region(&region, *depth);
+            }
+        }
+        Target::Deburr { tool_slot, .. } => {
+            if !motion.is_empty() {
+                if let Some(tool) = job.tool_for(Some(*tool_slot)) {
+                    let radius = tool.tool.radius();
+                    if radius.is_finite() && radius > 0.0 {
+                        stock.cut_operation(motion, radius, crate::cmd::cam_field::Tip::of(&tool.tool));
+                    }
+                }
             }
         }
         Target::Level { face, depth, .. } => {
@@ -774,7 +823,7 @@ fn take_target(
                 // standing on the shelf, and every hole in that level is then measured from the
                 // blank's top. `level_region` is the distinction, and it is the same region the
                 // row itself is planned from.
-                if take_swept(stock, motion, tool_diameter, None) {
+                if take_swept(stock, motion, tool_diameter, tool_tip, None) {
                     return;
                 }
                 let surface = PartSurface::of_body(body, job).ok();
@@ -792,7 +841,7 @@ fn take_target(
                 return;
             }
             // No face to read the region from: the path is all the truth there is.
-            take_swept(stock, motion, tool_diameter, None);
+            take_swept(stock, motion, tool_diameter, tool_tip, None);
         }
         Target::Through { ring, floor, .. } => {
             // The mouth's own area to the part's own underside: the whole column, which is what the
@@ -801,8 +850,13 @@ fn take_target(
             stock.cut_region(&Region::new(vec![ring.clone()]), *floor);
         }
         Target::Outline { loop_ordinal, depth, silhouette, tabs, .. } => {
-            // A row that follows the part's silhouette walks a ring the model's loop set does not
-            // have, so the kerf is taken along that ring instead of an ordinal.
+            // R2-P0-03: Whenever actual contour motion is available, credit the exact swept cutter
+            // path (honouring outside compensation and actual variable-Z holding-tab lifts) so
+            // proposal, acceptance, and rebuild stock models agree identically.
+            if !motion.is_empty() && tool_diameter > 0.0 {
+                stock.cut_operation(motion, tool_diameter / 2.0, tool_tip);
+                return;
+            }
             let ring: Option<&[P2]> = match silhouette {
                 Some(ring) => Some(ring),
                 None => usize::try_from(*loop_ordinal)
@@ -856,7 +910,7 @@ fn target_reaches(job: &CamJob, body: Option<&solidcraft_doc::ModelBody>, target
                 level_region(&area, surface.as_ref(), body.map(|b| (b, job))).contains(at)
             }),
         Target::Through { ring, .. } => Region::new(vec![ring.clone()]).contains(at),
-        Target::Outline { .. } => false,
+        Target::Outline { .. } | Target::Deburr { .. } => false,
     }
 }
 
@@ -927,7 +981,9 @@ fn plan_stage(s: &Session, cmd: &'static str, stage: &str, rows: usize) -> Resul
 /// planned against the stock as it stood, and everything after it is planned against what it
 /// leaves.
 fn push_op(ops: &mut Vec<PlanOp>, stock: &mut StockModel, job: &CamJob, body: Option<&solidcraft_doc::ModelBody>, op: PlanOp) {
-    take_target(stock, job, body, &op.target, &op.motion, op.tool_diameter);
+    if op.state != "present" {
+        take_target(stock, job, body, &op.target, &op.motion, op.tool_diameter, op.spec.tool);
+    }
     if std::env::var_os("CAM_DEBUG_STOCK").is_some() {
         let bounds = match &op.target {
             Target::Pocket { loops, .. } => region_of_loops(&job.loops, loops).map(|r| r.bounds()),
@@ -1496,6 +1552,7 @@ struct Want {
 
 /// One planning pass over one rack: the operations it yields, and what a library cutter could
 /// still do for the features it could not cut.
+#[derive(Clone)]
 struct Attempt {
     ops: Vec<PlanOp>,
     skipped: Vec<PlanSkip>,
@@ -1512,6 +1569,9 @@ struct Attempt {
     /// waste audit starts from exactly this, so "already removed" can be split between the setup
     /// before this one and a row of this setup.
     base_stock: StockModel,
+    /// R26-P1-02: The setup-local stock AFTER `replay_held_rows` (all active committed ops on this
+    /// setup replayed), carried into `stamped()` so live-stock face coverage survives stamping!
+    held_stock: StockModel,
 }
 
 /// One pocket of the rack the plan was worked out against.
@@ -1581,6 +1641,9 @@ pub struct Plan {
     /// off**, row by row, split into allowance engagement and true void. Measured from the motion
     /// the program will post, not from the targets that proposed it.
     pub waste: crate::schema::cam_plan::CamPlanWasteView,
+    /// Base stock entering this setup, retained so `cam.plan.set` and `cam.plan.accept`
+    /// recompute `waste` transactionally instead of serving stale cached air metrics (R22-P1-03).
+    pub(crate) base_stock: StockModel,
 }
 
 /// A floor read under a feature, and whether it is the end of the part or a surface to leave.
@@ -1737,6 +1800,9 @@ fn no_standing_wall(id: &str, op: &str, target: &Target) -> String {
             "`{id}` is an `engrave` pass: the cone follows a groove's own line and the groove's walls are its own slope, so \
              there is no standing wall beside it for an allowance to stand on — an `engrave` takes `width`, and the depth follows"
         ),
+        Target::Deburr { .. } => format!(
+            "`{id}` is a `deburr` pass: the chamfer cutter breaks the cut edges to a target bevel `width` and leaves no wall allowance"
+        ),
     }
 }
 
@@ -1791,15 +1857,30 @@ fn plan_set(s: &mut Session, p: &Value) -> Result<Value> {
     let Some(current) = plan.ops.get(position) else {
         return Err(bad(CMD, "the plan changed while it was being read"));
     };
+    // R13-P0-02: Never mutate an already accepted/present row in the cached proposal without
+    // changing the live job — committed operations must be edited via `cam.toolpath.set`!
+    if current.state != "proposed" {
+        return Err(bad(
+            CMD,
+            format!(
+                "`{}` is already `{}` in the job, not a proposed row: edit committed operations with `cam.toolpath.set` and re-run `cam.plan`",
+                q.id, current.state
+            ),
+        ));
+    }
     let current_spec = current.spec.clone();
     // **The stock the rows ahead of this one leave.** A re-tooled row is measured against the same
     // material the plan measured it against — the surface a previous pass left, and the room its
     // shank has beside the wall — so a cutter that reaches this floor from that surface is not
     // refused for a depth the program never cuts. Rows after it are not applied: measuring this row
     // against material a later row removes would be the permissive direction.
-    let mut stock = StockModel::blank_of(job, job.setup.index_of(usize::from(current_spec.setup)));
+    let mut stock = plan_start_stock(s, job, current_spec.setup, CMD)?;
+    let mut set_replay_notes: Vec<String> = Vec::new();
+    replay_held_rows(s, job, current_spec.setup, &mut stock, &mut set_replay_notes, CMD);
     for row in plan.ops.iter().take(position) {
-        take_target(&mut stock, job, setup_body.as_ref(), &row.target, &row.motion, row.tool_diameter);
+        if row.state == "proposed" {
+            take_target(&mut stock, job, setup_body.as_ref(), &row.target, &row.motion, row.tool_diameter, row.spec.tool);
+        }
     }
     let current_stage = current.stage;
     let current_finishes = current.finishes.clone();
@@ -1868,15 +1949,35 @@ fn plan_set(s: &mut Session, p: &Value) -> Result<Value> {
         leave = mm;
         stage = if mm > 1e-9 { "rough" } else { "single" };
     }
-    // --- everything downstream of this row, decided before the plan is touched ---------------
+    // --- everything downstream of this row, decided as ONE mutually exclusive action ---------
     //
-    // A rough and the pass that takes its allowance off are one sequence: changing either end of it
-    // replans the other. The three cases are the whole of it.
-    let behind = plan.ops.iter().position(|o| o.finishes.as_deref() == Some(q.id.as_str()));
-    let mut replace_behind: Option<(usize, PlanOp)> = None;
-    let mut drop_behind: Option<String> = None;
-    let mut add_behind: Option<PlanOp> = None;
-    let mut remeasure_behind = false;
+    // R12-P0-01 & R12-P1-01: Never schedule conflicting finish mutations or mutate `s.cam_plan`
+    // before all downstream measurements succeed! Resolve zero allowance FIRST, then compute a
+    // single mutually exclusive `FinishAction`, stage everything on a cloned plan, apply finish
+    // mutations by validated operation ID, and publish `s.cam_plan` ONLY on full success.
+    enum FinishAction {
+        Keep,
+        Remove(String),
+        Replace { id: String, row: PlanOp },
+        Insert(PlanOp),
+        Remeasure(String),
+    }
+    let behind_info: Option<(String, Option<i64>, &'static str)> = plan
+        .ops
+        .iter()
+        .find(|o| o.finishes.as_deref() == Some(q.id.as_str()))
+        .map(|o| (o.spec.id.clone(), o.spec.tool, o.state));
+    if let Some((ref bid, _, bstate)) = behind_info
+        && bstate != "proposed"
+    {
+        return Err(bad(
+            CMD,
+            format!(
+                "`{}`'s finishing pass `{bid}` is already `{bstate}` in the job: edit committed operations with `cam.toolpath.set` instead of `cam.plan.set`",
+                q.id
+            ),
+        ));
+    }
     let mut over_warning: Option<String> = None;
     // The loop's own half-width, which is the room a finishing cutter has to fit in.
     let inner = {
@@ -1884,58 +1985,71 @@ fn plan_set(s: &mut Session, p: &Value) -> Result<Value> {
         let idx = usize::try_from(idx).unwrap_or(0);
         job.loops.loop_at(idx).and_then(|pts| job.loops.centroid(idx).map(|c| inner_radius(pts, c))).unwrap_or(0.0)
     };
-    if let (Some(tool_slot), Some(at)) = (q.tool, behind)
-        && plan.ops.get(at).and_then(|o| o.spec.tool) == Some(tool_slot)
-    {
-        // The finishing pass now names the rougher's cutter. Replan it on another pocket, or — when
-        // the rack holds nothing else — cut the wall in one pass rather than finish with the rougher.
-        let Some(rough) = job.tool_for(spec.tool).cloned() else {
-            return Err(bad(CMD, "the row's cutter is not in the job's rack"));
-        };
-        match plan_finish(job, loops.first().copied().unwrap_or(1), depth, through, inner, &rough, leave.max(0.0), true, Some(&stock), CMD, &q.id) {
-            Ok(row) => replace_behind = Some((at, row)),
-            Err(why) => {
-                drop_behind = Some(plan.ops[at].spec.id.clone());
-                if q.allowance.is_none() {
-                    spec.cut.stock_to_leave = Some(0.0);
-                    leave = 0.0;
-                    stage = "single";
-                }
-                over_warning = Some(format!(
-                    "`{}` now runs on T{tool_slot} and nothing else in the rack can finish the wall it roughed, so the plan cuts it in one pass instead: {why}",
-                    q.id
-                ));
-            }
+    let finish_action = if q.allowance.is_some() && leave <= 1e-9 {
+        // `0` takes the wall to size: drop any existing finishing pass unconditionally (even if
+        // `tool` was also supplied in the same request!).
+        match behind_info {
+            Some((bid, _, _)) => FinishAction::Remove(bid),
+            None => FinishAction::Keep,
         }
-    }
-    if q.allowance.is_some() {
-        if leave <= 1e-9 {
-            // `0` takes the wall to size, and the pass behind it would have nothing left to cut.
-            if let Some(at) = behind {
-                drop_behind = Some(plan.ops[at].spec.id.clone());
-            }
-        } else if behind.is_some() && drop_behind.is_none() {
-            remeasure_behind = true;
-        } else {
-            // An allowance with no pass behind it is a part over size: one is planned, on another
-            // cutter, and refused by name when the rack holds none.
+    } else if let Some((bid, behind_tool, _)) = behind_info {
+        if let Some(tool_slot) = q.tool
+            && behind_tool == Some(tool_slot)
+        {
+            // The finishing pass now names the rougher's cutter. Replan it on another pocket, or —
+            // when the rack holds nothing else — refuse if positive allowance was explicitly
+            // requested (R13-P1-06), else cut the wall in one pass at 0 allowance.
             let Some(rough) = job.tool_for(spec.tool).cloned() else {
                 return Err(bad(CMD, "the row's cutter is not in the job's rack"));
             };
-            add_behind = Some(
-                plan_finish(job, loops.first().copied().unwrap_or(1), depth, through, inner, &rough, leave, true, Some(&stock), CMD, &q.id)
-                    .map_err(|why| {
-                        bad(
+            match plan_finish(job, &spec, loops.first().copied().unwrap_or(1), depth, through, inner, &rough, leave.max(0.0), true, Some(&stock), CMD, &q.id) {
+                Ok(row) => FinishAction::Replace { id: bid, row },
+                Err(why) => {
+                    if q.allowance.is_some() && leave > 1e-9 {
+                        return Err(bad(
                             CMD,
                             format!(
-                                "an allowance of {leave:.2} mm on `{}` needs a finishing pass to take it off, and nothing else in the rack can cut that wall: {why}",
+                                "an allowance of {leave:.2} mm on `{}` needs a finishing pass on another cutter besides T{tool_slot}, and nothing else in the rack can cut that wall: {why}",
                                 q.id
                             ),
-                        )
-                    })?,
-            );
+                        ));
+                    }
+                    spec.cut.stock_to_leave = Some(0.0);
+                    leave = 0.0;
+                    stage = "single";
+                    over_warning = Some(format!(
+                        "`{}` now runs on T{tool_slot} and nothing else in the rack can finish the wall it roughed, so the plan cuts it in one pass instead: {why}",
+                        q.id
+                    ));
+                    FinishAction::Remove(bid)
+                }
+            }
+        } else if q.allowance.is_some() || q.tool.is_some() {
+            FinishAction::Remeasure(bid)
+        } else {
+            FinishAction::Keep
         }
-    }
+    } else if q.allowance.is_some() && leave > 1e-9 {
+        // An allowance with no pass behind it is a part over size: one is planned, on another
+        // cutter, inheriting the rougher's setup/face/region, and refused by name when the rack
+        // holds none.
+        let Some(rough) = job.tool_for(spec.tool).cloned() else {
+            return Err(bad(CMD, "the row's cutter is not in the job's rack"));
+        };
+        let row = plan_finish(job, &spec, loops.first().copied().unwrap_or(1), depth, through, inner, &rough, leave, true, Some(&stock), CMD, &q.id)
+            .map_err(|why| {
+                bad(
+                    CMD,
+                    format!(
+                        "an allowance of {leave:.2} mm on `{}` needs a finishing pass to take it off, and nothing else in the rack can cut that wall: {why}",
+                        q.id
+                    ),
+                )
+            })?;
+        FinishAction::Insert(row)
+    } else {
+        FinishAction::Keep
+    };
     // --- the row itself ----------------------------------------------------------------------
     plan_stage(s, CMD, &format!("re-measuring `{}` on its new cutter", q.id), 0)?;
     let m = match measure_on(s, job, &spec, Some(&stock), spec.setup, CMD) {
@@ -1962,14 +2076,19 @@ fn plan_set(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(CMD, format!("T{} will not cut `{}`: {e}. {advice}; the plan's own choice is T{own}", spec.tool.unwrap_or_default(), current_spec.id)));
         }
     };
-    let Some(mut plan) = s.cam_plan.take() else {
+    // R12-P1-01: Stage every edit on a cloned plan so `s.cam_plan` stays completely untouched on
+    // any downstream re-measurement or validation error!
+    let Some(mut staged_plan) = s.cam_plan.clone() else {
         return Err(bad(CMD, "the plan went away while it was being re-tooled"));
     };
     let slot = spec.tool.unwrap_or_default();
     let (name, diameter) = job.tool_for(Some(slot)).map_or_else(|| (String::new(), 0.0), |t| (t.name.clone(), t.tool.diameter));
     let numbers = m.settings;
     let alternatives = alternatives(job, &spec, Some(&stock));
-    if let Some(op) = plan.ops.get_mut(position) {
+    let Some(rough_pos) = staged_plan.ops.iter().position(|o| o.spec.id == q.id) else {
+        return Err(bad(CMD, "the plan changed while it was being re-tooled"));
+    };
+    if let Some(op) = staged_plan.ops.get_mut(rough_pos) {
         op.est_seconds = m.seconds;
         op.passes = m.levels;
         op.holes = m.holes;
@@ -1985,45 +2104,93 @@ fn plan_set(s: &mut Session, p: &Value) -> Result<Value> {
         op.alternatives = alternatives;
         op.stage = stage;
         op.leave = leave;
+        op.motion = m.motion;
+        op.coverage = m.coverage;
         op.spec = spec;
     }
-    // The finishing pass behind it, replanned or removed — never left pointing at a rougher that
-    // changed under it.
-    if let Some(at) = behind
-        && let Some(removed) = drop_behind.as_ref()
-        && plan.ops.get(at).is_some_and(|o| &o.spec.id == removed)
-    {
-        plan.ops.remove(at);
-        plan.warnings.push(format!(
-            "`{removed}` is gone: `{}` now takes the wall to size, so the finishing pass behind it had nothing left to cut",
-            q.id
-        ));
+    let mut stock_for_finish = stock.clone();
+    if let Some(updated_rough) = staged_plan.ops.get(rough_pos) {
+        take_target(
+            &mut stock_for_finish,
+            job,
+            setup_body.as_ref(),
+            &updated_rough.target,
+            &updated_rough.motion,
+            updated_rough.tool_diameter,
+            updated_rough.spec.tool,
+        );
     }
-    if let Some((at, row)) = replace_behind {
-        if let Some(op) = plan.ops.get_mut(at) {
-            *op = row;
+    // Apply the single mutually exclusive finish action by validated operation ID.
+    let remeasure_id: Option<String> = match finish_action {
+        FinishAction::Keep => None,
+        FinishAction::Remove(removed) => {
+            if let Some(at) = staged_plan.ops.iter().position(|o| o.spec.id == removed) {
+                staged_plan.ops.remove(at);
+                staged_plan.warnings.push(format!(
+                    "`{removed}` is gone: `{}` now takes the wall to size, so the finishing pass behind it had nothing left to cut",
+                    q.id
+                ));
+            }
+            None
         }
-    }
-    if let Some(row) = add_behind {
-        plan.ops.insert(position + 1, row);
-    }
+        FinishAction::Replace { id, mut row } => {
+            // R25-P1-01: Reserve all committed/declined job IDs and other staged plan IDs before
+            // assigning the replaced finisher's ID (preserving its prior allocated ID when safe!).
+            let mut reserved = reserved_job_ids(job);
+            for other in &staged_plan.ops {
+                if other.spec.id != id {
+                    reserved.insert(other.spec.id.clone());
+                }
+            }
+            let preferred = if !id.is_empty() && !reserved.contains(&id) {
+                id.clone()
+            } else {
+                allocate_unique_id(&row.spec.id, &mut reserved)
+            };
+            row.spec.id = preferred.clone();
+            let new_id = row.spec.id.clone();
+            if let Some(at) = staged_plan.ops.iter().position(|o| o.spec.id == id) {
+                staged_plan.ops[at] = row;
+            } else {
+                staged_plan.ops.insert(rough_pos + 1, row);
+            }
+            Some(new_id)
+        }
+        FinishAction::Insert(mut row) => {
+            // R25-P1-01: Allocate a non-colliding ID against committed, declined, and existing plan IDs!
+            let mut reserved = reserved_job_ids(job);
+            for other in &staged_plan.ops {
+                reserved.insert(other.spec.id.clone());
+            }
+            let new_id = allocate_unique_id(&row.spec.id, &mut reserved);
+            row.spec.id = new_id.clone();
+            staged_plan.ops.insert(rough_pos + 1, row);
+            Some(new_id)
+        }
+        FinishAction::Remeasure(id) => Some(id),
+    };
     if let Some(warning) = over_warning {
-        plan.warnings.push(warning);
+        staged_plan.warnings.push(warning);
     }
-    if remeasure_behind
-        && let Some(at) = behind
-        && let Some(fspec) = plan.ops.get(at).map(|o| o.spec.clone())
-        && let Ok(fm) = measure(job, &fspec, None, None, CMD)
-        && let Some(op) = plan.ops.get_mut(at)
+    if let Some(fid) = remeasure_id
+        && let Some(at) = staged_plan.ops.iter().position(|o| o.spec.id == fid)
+        && let Some(fspec) = staged_plan.ops.get(at).map(|o| o.spec.clone())
     {
-        op.est_seconds = fm.seconds;
-        op.passes = fm.levels;
-        op.area = fm.area;
-        // The allowance the finishing pass's own sentence quotes is the rough's number, so it moves
-        // with it: a row that still said 0.15 after the operator set 0.40 would be the one number on
-        // the screen nobody could trust.
-        if let Target::Finish { leave: told, .. } = &mut op.target {
-            *told = leave;
+        let fm = measure_on(s, job, &fspec, Some(&stock_for_finish), fspec.setup, CMD).map_err(|e| {
+            bad(
+                CMD,
+                format!("re-measuring downstream finishing pass `{}` failed after editing `{}`: {e}", fspec.id, q.id),
+            )
+        })?;
+        if let Some(op) = staged_plan.ops.get_mut(at) {
+            op.est_seconds = fm.seconds;
+            op.passes = fm.levels;
+            op.area = fm.area;
+            op.motion = fm.motion;
+            op.coverage = fm.coverage;
+            if let Target::Finish { leave: told, .. } = &mut op.target {
+                *told = leave;
+            }
         }
     }
     // **A row that changed cutter changes what the program costs** — and may change whether the
@@ -2031,13 +2198,257 @@ fn plan_set(s: &mut Session, p: &Value) -> Result<Value> {
     // to meet. So the order is proved again on the new cutter rather than reported from the old
     // one: a count that said "2 tool changes" after a re-tool that made it 3 would be a claim
     // nobody could check.
-    if plan.order_by_cutter {
-        let order = plan_order(job, setup_body.as_ref(), &mut plan.ops, false);
-        plan.order = order;
+    if staged_plan.order_by_cutter {
+        let order = plan_order(job, setup_body.as_ref(), &mut staged_plan.ops, false);
+        staged_plan.order = order;
     }
-    let view = plan.view();
-    s.cam_plan = Some(plan);
+    // R8-P1-01: Refresh `plan.hold` after re-tooling/re-ordering (when hold checks are enabled)
+    // so `plan_accept` never reads a stale hold!
+    if staged_plan.hold.status != "unchecked" {
+        let site_u8 = u8::try_from(staged_plan.setup).unwrap_or(0);
+        let hold_limits = crate::cmd::cam_hold::Limits {
+            min_bridge_mm: staged_plan.hold.min_bridge_mm,
+            min_area_mm2: staged_plan.hold.min_area_mm2,
+        };
+        let hold_target = part_under(s, job, site_u8, None, CMD);
+        if let Some(refreshed_hold) = hold_pass(s, job, setup_body.as_ref(), hold_target.as_ref(), site_u8, &staged_plan.ops, hold_limits, CMD) {
+            staged_plan.hold = refreshed_hold;
+        }
+    }
+    // R22-P1-03: Recompute `waste` transactionally after editing tools, feeds, or allowance!
+    let site_u8 = u8::try_from(staged_plan.setup).unwrap_or(0);
+    staged_plan.waste = waste_view(job, site_u8, &staged_plan.ops, &staged_plan.base_stock);
+    let view = staged_plan.view();
+    s.cam_plan = Some(staged_plan);
     to_value(view)
+}
+
+struct StagedRows {
+    job: CamJob,
+    stock: StockModel,
+    built: Vec<(usize, Operation, OpPlacement, CamOperation)>,
+    notes: Vec<String>,
+    released: Option<String>,
+}
+
+fn stage_rows(
+    s: &Session,
+    job: &CamJob,
+    site: u8,
+    rows: &[PlanOp],
+    mount: &[Loading],
+    cmd: &'static str,
+    select: impl Fn(&PlanOp) -> Option<String>,
+) -> Result<StagedRows> {
+    // P1-F: Keep any widened rack strictly local inside `staged` until ALL acceptance checks,
+    // edge remapping, release-barrier checks, and hand-loaded checks succeed — so a failed accept
+    // never mutates `s.cam` or the tool rack!
+    let mut staged = if !mount.is_empty() {
+        let mut setup = job.setup.clone();
+        for l in mount {
+            setup.tools.push(l.tool.clone());
+        }
+        crate::cmd::cam::job::plan_setup_over(s, &setup, Some(job), 0, Some(job.machine.clone()), cmd).map_err(|e| {
+            EngineError::Other(format!(
+                "the cutters this plan would mount could not be added to the job, so nothing was accepted: {e}"
+            ))
+        })?
+    } else {
+        job.clone()
+    };
+
+    let blank_z = staged.stock_envelope()[2];
+    let mut built: Vec<(usize, Operation, OpPlacement, CamOperation)> = Vec::new();
+    let mut stock = plan_start_stock(s, &staged, site, cmd)?;
+    let mut replay_notes: Vec<String> = Vec::new();
+    let mut active_contours: Vec<(CamOperation, Operation)> = Vec::new();
+    // R7-P0-01 & R7-P0-04: Check existing operations strictly up through `site` in execution order
+    // (including non-contour ops that sever an earlier holding contour's last tab).
+    if staged.is_rotary() {
+        let (_, detached) = crate::cmd::cam::job::replay_rotary_prefix_checked(
+            s,
+            &staged,
+            &staged.setup.operations,
+            site,
+            true,
+            true,
+            cmd,
+        );
+        if let Some(rel_id) = detached {
+            return Err(bad(
+                cmd,
+                format!(
+                    "cannot accept additional operations on setup {}: `{rel_id}` already detached the part, so nothing may be machined after it",
+                    setup_label(site),
+                ),
+            ));
+        }
+    }
+    replay_held_rows(s, &staged, site, &mut stock, &mut replay_notes, cmd);
+    for existing_op in &staged.operations {
+        if let Some(es) = staged.setup.operations.iter().find(|o| o.id == existing_op.id && o.setup == site)
+            && crate::cmd::cam::job::is_outside_contour_in_job(&staged, es, staged.placement.get(&existing_op.id))
+        {
+            active_contours.push((es.clone(), existing_op.clone()));
+        }
+    }
+    if !staged.is_rotary()
+        && let Some(rel) = crate::cmd::cam::job::any_active_contour_detached(&active_contours, &stock, blank_z, staged.face_z, staged.is_rotary())
+    {
+        return Err(bad(
+            cmd,
+            format!(
+                "cannot accept additional operations on setup {}: `{rel}` already detached the part, so nothing may be machined after it",
+                setup_label(site),
+            ),
+        ));
+    }
+    let mut accepted_tabless_release: Option<String> = None;
+    let pre_batch_stock = stock.clone();
+    let pre_batch_contours = active_contours.clone();
+    let mut batch_events: Vec<(CamOperation, Operation, OpPlacement, Option<super::cam::FaceArea>, bool)> = Vec::new();
+
+    for (index, op) in rows.iter().enumerate() {
+        let Some(reason) = select(op) else {
+            continue;
+        };
+        plan_stage(s, cmd, &format!("taking `{}` into the job", op.spec.id), built.len())?;
+        let mut spec = op.spec.clone();
+        if spec.setup != site {
+            return Err(bad(
+                cmd,
+                format!(
+                    "`{}` belongs to setup {} instead of planned setup {}: refusing to accept an operation into the wrong setup",
+                    spec.id,
+                    setup_label(spec.setup),
+                    setup_label(site),
+                ),
+            ));
+        }
+        spec.reason = reason;
+        spec.tool_source = if op.tool_source == "operator" { "operator".to_string() } else { String::new() };
+
+        // R2-P0-02 & R2-P0-05: Strict 1-to-1 geometric + material-side + area/perimeter + local
+        // floor-Z + narrow-neck verification when remapping auto-deburr edges during accept.
+        if let Target::Deburr {
+            targets,
+            all_levels,
+            width,
+            ..
+        } = &op.target
+            && !targets.is_empty()
+        {
+            let tool = staged
+                .tool_for(spec.tool)
+                .ok_or_else(|| bad(cmd, format!("deburr tool T{} is not mounted in the rack", spec.tool.unwrap_or(0))))?;
+            let field = stock.near_surface_field();
+            let cell = field.cell_size()[0].max(1e-6);
+            let clear = tool.tool.radius().max(cell);
+            let elsewhere = crate::cmd::cam::plan::face_area_of(s, &staged, &spec, cmd)?;
+            let live_edges = crate::cmd::cam::plan::auto_deburr_edges(&staged, spec.setup, elsewhere.as_ref(), &field, clear);
+            let matched = crate::cmd::cam::plan::match_edge_targets(
+                &live_edges,
+                targets,
+                &tool.tool,
+                *width,
+                cell,
+                &spec.id,
+                cmd,
+            )?;
+            let _ = all_levels;
+            spec.edges = matched.iter().map(|e| e.id.clone()).collect();
+            spec.edge_targets = targets.clone();
+        }
+
+        let (operation, placement) = plan_proposed_on_face(s, &staged, &spec, Some(&stock), cmd)?;
+        let actual_motion = operation.segments.clone();
+        staged.placement.insert(operation.id.clone(), placement.clone());
+        staged.operations.push(operation.clone());
+        staged.setup.operations.push(spec.clone());
+        built.push((index, operation, placement.clone(), spec.clone()));
+        // R2-P0-03: Advance acceptance stock via `take_material` with the actual built motion &
+        // placement so proposal, acceptance, and rebuild stock models stay identical!
+        let area = if spec.face.is_some() {
+            body_for_setup(s, &staged, spec.setup, cmd)
+                .ok()
+                .and_then(|b| operation_area_on(&b, &staged, spec.face, cmd).ok())
+        } else {
+            None
+        };
+        crate::cmd::cam::take_material(&mut stock, &staged, &spec, &placement, area.as_ref(), &actual_motion);
+        if let Some(last_op) = staged.operations.last() {
+            let is_outer = crate::cmd::cam::job::is_outside_contour_in_job(&staged, &spec, Some(&placement));
+            if is_outer {
+                active_contours.push((spec.clone(), last_op.clone()));
+            }
+            batch_events.push((spec.clone(), last_op.clone(), placement, area, is_outer));
+        }
+    }
+
+    // Exact material-removal monotonicity fast-path: cutting only shrinks stock
+    // (`S_0 ⊇ S_1 ⊇ ... ⊇ S_K`) and grows `active_contours`. If the final batch stock `S_K`
+    // has no detached outside contour, NO intermediate step in the batch can be detached —
+    // avoiding O(N) 3D stock graph rebuilds on large multi-op plans (e.g. main-lid's 53 ops).
+    if !active_contours.is_empty()
+        && !batch_events.is_empty()
+        && crate::cmd::cam::job::any_active_contour_detached(
+            &active_contours,
+            &stock,
+            blank_z,
+            staged.face_z,
+            staged.is_rotary(),
+        )
+        .is_some()
+    {
+        let first_outer = if !pre_batch_contours.is_empty() {
+            Some(0usize)
+        } else {
+            batch_events.iter().position(|e| e.4)
+        };
+        if first_outer == Some(batch_events.len() - 1) {
+            // Only the very last op in the batch is an outside contour, so nothing followed it.
+            accepted_tabless_release = Some(batch_events[batch_events.len() - 1].0.id.clone());
+        } else {
+            // Replay the batch sequentially to pinpoint the first detaching op and refuse any op after it!
+            let mut r_stock = pre_batch_stock;
+            let mut r_contours = pre_batch_contours;
+            for (b_spec, b_op, b_place, b_area, b_outer) in &batch_events {
+                if let Some(ref rel_id) = accepted_tabless_release {
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "`{}` cannot be accepted after tabless release cut `{rel_id}`: the part is already detached from the blank",
+                            b_spec.id
+                        ),
+                    ));
+                }
+                crate::cmd::cam::take_material(&mut r_stock, &staged, b_spec, b_place, b_area.as_ref(), &b_op.segments);
+                if *b_outer {
+                    r_contours.push((b_spec.clone(), b_op.clone()));
+                }
+                if !r_contours.is_empty()
+                    && crate::cmd::cam::job::any_active_contour_detached(
+                        &r_contours,
+                        &r_stock,
+                        blank_z,
+                        staged.face_z,
+                        staged.is_rotary(),
+                    )
+                    .is_some()
+                {
+                    accepted_tabless_release = Some(b_spec.id.clone());
+                }
+            }
+        }
+    }
+
+    Ok(StagedRows {
+        job: staged,
+        stock,
+        built,
+        notes: replay_notes,
+        released: accepted_tabless_release,
+    })
 }
 
 /// `cam.plan.accept`: the ids the operator took join the job, through `cam.toolpath.add`'s path.
@@ -2066,6 +2477,17 @@ fn plan_accept(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if wanted.is_empty() {
         return Err(bad(CMD, "there is nothing to accept: every operation of this plan is already in the job"));
+    }
+    {
+        let mut seen_plan_ids = std::collections::HashSet::with_capacity(plan.ops.len());
+        for op in &plan.ops {
+            if !seen_plan_ids.insert(op.spec.id.as_str()) {
+                return Err(bad(
+                    CMD,
+                    format!("cached plan contains duplicate operation id `{}`: re-run `cam.plan`", op.spec.id),
+                ));
+            }
+        }
     }
     for id in &wanted {
         let Some(op) = plan.ops.iter().find(|o| &o.spec.id == id) else {
@@ -2154,87 +2576,71 @@ fn plan_accept(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|l| l.cuts.iter().any(|c| wanted.contains(c)))
         .cloned()
         .collect();
-    if !mount.is_empty() {
-        let mut setup = job.setup.clone();
-        for l in &mount {
-            setup.tools.push(l.tool.clone());
-        }
-        let widened = plan_setup(s, &setup, Some(job.machine.clone()), CMD).map_err(|e| {
-            EngineError::Other(format!(
-                "the cutters this plan would mount could not be added to the job, so nothing was accepted: {e}"
-            ))
-        })?;
-        s.cam = Some(widened);
-        job_changed(s);
-    }
-    let Some(job) = s.cam.as_ref() else {
-        return Err(bad(CMD, "the job went away while its rack was being loaded"));
-    };
-    // Plan every accepted operation against the job as it stands, then insert them in the
-    // proposal's own run order: an id list is a set, and the order a program runs in is the plan's.
-    let mut built: Vec<(usize, Operation, OpPlacement, CamOperation)> = Vec::new();
-    // **Accepting a plan plans it as the sequence it is.** Every accepted row is measured against
-    // the material the rows accepted before it leave, so a bore under a pocket's floor is measured
-    // from that floor and not from the blank — the same model `cam.plan` proposed it with. Nothing
-    // here is a second reading: a row's material comes off via [`take_target`], exactly as it does
-    // while the plan is being made.
-    //
-    // **And it starts on the block the plan started on.** This used to be a fresh blank for every
-    // setup, so a side-B row the plan measured against the block setup A left (and against the
-    // rows this setup already holds) was built here against solid blank the program in front of it
-    // had already cut: `cam.plan` measured one region and accept cleared another (t_67e2f95c).
-    // [`plan_start_stock`] and [`replay_held_rows`] are the planner's own two steps, called by
-    // both readers, so the block cannot drift between them.
+    let orig_job_for_rebuild = job.clone();
     let site = u8::try_from(plan.setup).unwrap_or(0);
-    let mut stock = plan_start_stock(s, job, site, CMD)?;
-    let mut replay_notes: Vec<String> = Vec::new();
-    replay_held_rows(s, job, site, &mut stock, &mut replay_notes, CMD);
-    for (index, op) in plan.ops.iter().enumerate() {
-        if !wanted.contains(&op.spec.id) {
-            continue;
-        }
-        plan_stage(s, CMD, &format!("taking `{}` into the job", op.spec.id), built.len())?;
-        // The reason and the operator's pin are part of the operation the job keeps, not only of
-        // the proposal: the setup sheet prints the reason, and a replan honours the pin.
-        let mut spec = op.spec.clone();
-        spec.reason = op.reason(&plan);
-        spec.tool_source = if op.tool_source == "operator" { "operator".to_string() } else { String::new() };
-        let (operation, placement) = plan_proposed_on_face(s, job, &spec, Some(&stock), CMD)?;
-        built.push((index, operation, placement, spec.clone()));
-        let body = body_for_setup(s, job, spec.setup, CMD).ok();
-        take_target(&mut stock, job, body.as_ref(), &op.target, &op.motion, op.tool_diameter);
-    }
+    let StagedRows {
+        job: mut staged,
+        mut built,
+        notes: mut replay_notes,
+        ..
+    } = stage_rows(
+        s,
+        &job,
+        site,
+        &plan.ops,
+        &mount,
+        CMD,
+        |op| wanted.contains(&op.spec.id).then(|| op.reason(&plan)),
+    )?;
+    // R8-P0-02B: Route EVERY acceptance batch (including final-index rotary and flat-flip batches)
+    // through canonical setup-grouped `plan_setup_over` so cross-setup holding boundaries,
+    // physical connectivity, downstream carried stock, and hand-loaded order are ALWAYS enforced
+    // identically with full atomic rollback on error!
+    let resume_at = if mount.is_empty() { orig_job_for_rebuild.setup.operations.len() } else { 0 };
+    let mut rebuilt = crate::cmd::cam::job::plan_setup_over(
+        s,
+        &staged.setup,
+        Some(&orig_job_for_rebuild),
+        resume_at,
+        Some(staged.machine.clone()),
+        CMD,
+    )?;
+    // R9-P1-03: Accepting operations changes the program on `site` and every later setup, so
+    // invalidate obsolete skips, per-place acceptances, and residual readings from `site` onward.
+    crate::cmd::cam::job::invalidate_from_setup(&mut rebuilt, site);
+    staged = rebuilt;
     built.sort_by_key(|(index, _, _, _)| *index);
     let mut notes: Vec<String> = Vec::new();
-    // Whatever the replay could not credit is said here rather than dropped: a broken parallel
-    // order between the program and the setup means a row's material was not counted, and a silent
-    // version of that is exactly the plan/program disagreement this path is here to close.
     notes.append(&mut replay_notes);
-    {
-        let Some(job) = s.cam.as_mut() else {
-            return Err(bad(CMD, "the job went away while it was being accepted into"));
-        };
-        for (_, operation, placement, spec) in built {
-            notes.push(format!(
-                "{} {} · T{} · {:.2} mm deep · {}",
-                spec.id,
-                spec.op,
-                spec.tool.unwrap_or_default(),
-                spec.depth.unwrap_or(0.0),
-                spec.reason
-            ));
-            let at = job.operations.len();
-            job.placement.insert(operation.id.clone(), placement);
-            job.operations.insert(at, operation);
-            job.setup.operations.insert(at, spec);
-        }
+    for (_, _, _, spec) in &built {
+        notes.push(format!(
+            "{} {} · T{} · {:.2} mm deep · {}",
+            spec.id,
+            spec.op,
+            spec.tool.unwrap_or_default(),
+            spec.depth.unwrap_or(0.0),
+            spec.reason
+        ));
     }
-    // **What the plan could not cut is saved with the job.** The reply names it and the Toolpaths
-    // panel shows it, but a list that lives only in a reply is lost the moment the design is
-    // closed — and then the program reads as the whole part. The skips go into the setup beside
-    // the operations they are the complement of, so `cam.job` reports them after a reopen and the
-    // Simulate panel can say what the stock still is not. Only the setup this plan is for: the
-    // other side's program is not the one that was planned, and its list still stands.
+    let prev_cam_for_rollback = s.cam.clone();
+    s.cam = Some(staged);
+    job_changed(s);
+    // Settle any derived level row whose rebuilt path `cam.verify` charges with a gouge right away,
+    // BEFORE persisting skips, residuals, or the document, rolling back the session on error.
+    if let Err(e) = super::cam::settle_rebuilt(s) {
+        s.cam = prev_cam_for_rollback;
+        job_changed(s);
+        return Err(e);
+    }
+    // R8-P1-02 & R9-P1-05: Compute settled live IDs first so only live executable rows are
+    // persisted to `setup.residual` and reported in `accepted`.
+    let wanted_set: std::collections::BTreeSet<&str> = wanted.iter().map(String::as_str).collect();
+    let live_ordered: Vec<String> = s
+        .cam
+        .as_ref()
+        .map(|j| j.operations.iter().map(|o| o.id.clone()).collect())
+        .unwrap_or_default();
+    let live_ids: std::collections::BTreeSet<&str> = live_ordered.iter().map(String::as_str).collect();
     if let Some(job) = s.cam.as_mut() {
         let planned_setup = u8::try_from(plan.setup).unwrap_or(0);
         let list: Vec<solidcraft_doc::cam::CamSkip> = plan
@@ -2253,16 +2659,11 @@ fn plan_accept(s: &mut Session, p: &Value) -> Result<Value> {
                 width_mm: s.width_mm,
             })
             .collect();
-        job.set_skips(planned_setup, list);
-        // **And what each row's own path was measured to leave.** The sheet prints the promise every
-        // row makes; the rows that break it must be on the same page, with their heights. The audit
-        // ran while this plan was made, so its numbers are copied — not measured again here — and
-        // they are saved with the job for the same reason the skips are: a reading that lives only
-        // in the reply is gone the moment the design is closed.
+        job.set_plan_skips(planned_setup, list);
         let readings: Vec<solidcraft_doc::cam::CamResidual> = plan
             .ops
             .iter()
-            .filter(|o| o.spec.setup == planned_setup)
+            .filter(|o| o.spec.setup == planned_setup && live_ids.contains(o.spec.id.as_str()))
             .filter_map(|o| {
                 let a = o.coverage.as_ref()?;
                 Some(solidcraft_doc::cam::CamResidual {
@@ -2284,41 +2685,81 @@ fn plan_accept(s: &mut Session, p: &Value) -> Result<Value> {
         job.set_residuals(planned_setup, readings);
     }
     write_setup(s);
-    // Settle any derived level row whose rebuilt path `cam.verify` charges with a gouge right away,
-    // so in-session Plan -> Accept -> Verify/Export matches reopening a saved job (`ensure_cam`)
-    // and never posts a gouging derived level row.
-    super::cam::settle_rebuilt(s)?;
-    let accepted: Vec<String> = wanted.clone();
-    let remaining: Vec<String> =
-        plan.ops.iter().filter(|o| o.state == "proposed" && !accepted.contains(&o.spec.id)).map(|o| o.spec.id.clone()).collect();
+    let accepted: Vec<String> = live_ordered
+        .iter()
+        .filter(|id| wanted_set.contains(id.as_str()))
+        .cloned()
+        .collect();
+    let mut settled_declined: Vec<String> = Vec::new();
+    for id in &wanted {
+        if !live_ids.contains(id.as_str()) && !settled_declined.contains(id) {
+            settled_declined.push(id.clone());
+        }
+    }
+    if !settled_declined.is_empty() {
+        notes.retain(|n| !settled_declined.iter().any(|d| n.starts_with(&format!("{d} "))));
+        for d in &settled_declined {
+            notes.push(format!("{d} · declined during post-accept gouge settlement"));
+        }
+    }
+    let remaining: Vec<String> = plan
+        .ops
+        .iter()
+        .filter(|o| o.state == "proposed" && !accepted.contains(&o.spec.id) && !settled_declined.contains(&o.spec.id))
+        .map(|o| o.spec.id.clone())
+        .collect();
     // What is still on the table stays takeable: the accepted operations become `present` in the
-    // proposal, and the proposal's fingerprint of the job is refreshed so a second accept — the
-    // operator taking one row now and another after lunch — is not refused as stale. A later
-    // `cam.plan` rebuilds it anyway, which is where a new feature would appear.
+    // proposal, settled declines become `declined` (never re-offered as retryable duplicates), and
+    // the proposal's fingerprint of the job is refreshed so a second accept is not refused as stale.
     if let Some(cached) = s.cam_plan.as_mut() {
         for op in cached.ops.iter_mut() {
             if accepted.contains(&op.spec.id) {
                 op.state = "present";
+            } else if settled_declined.contains(&op.spec.id) {
+                op.state = "declined";
             }
         }
-        // **The level ledger follows the rows.** The cached proposal is what a second `cam.plan`
-        // answers with while the job matches, so a ledger that still called a taken level `planned`
-        // would contradict the very rows beside it — and would hide from the operator that the
-        // level is now the job's, which is the "visible, not duplicated" half of this ledger's job.
-        // A level is the operation its row names; when that row is accepted, so is the level.
         for level in cached.levels.iter_mut() {
             if level.operation.as_ref().is_some_and(|id| accepted.contains(id)) {
                 level.state = "present";
+            } else if level.operation.as_ref().is_some_and(|id| settled_declined.contains(id)) {
+                level.state = "declined";
             }
         }
-        // The cutters those operations run on are in the rack now, so the loading list is spent:
-        // a sheet or a panel reading it would otherwise tell the operator to load a tool that is
-        // already in the machine.
-        cached.loading.retain(|l| !l.cuts.iter().any(|c| accepted.contains(c)));
+        cached.loading.retain(|l| !l.cuts.iter().any(|c| accepted.contains(c) || settled_declined.contains(c)));
     }
     let refreshed = job_fingerprint(s);
     if let Some(cached) = s.cam_plan.as_mut() {
         cached.job = refreshed;
+    }
+    // R22-P1-03: Recompute `waste` transactionally after acceptance/decline settlement!
+    if let (Some(live_job), Some(cached)) = (s.cam.as_ref(), s.cam_plan.as_mut()) {
+        let setup_u8 = u8::try_from(cached.setup).unwrap_or(0);
+        cached.waste = waste_view(live_job, setup_u8, &cached.ops, &cached.base_stock);
+    }
+    if let (Some(live_job), Some(cached_snap)) = (s.cam.clone(), s.cam_plan.clone())
+        && cached_snap.hold.status != "unchecked"
+    {
+        let setup_u8 = u8::try_from(cached_snap.setup).unwrap_or(0);
+        let setup_body = crate::cmd::cam::body_for_setup(s, &live_job, setup_u8, CMD).ok();
+        let hold_limits = crate::cmd::cam_hold::Limits {
+            min_bridge_mm: cached_snap.hold.min_bridge_mm,
+            min_area_mm2: cached_snap.hold.min_area_mm2,
+        };
+        let hold_target = part_under(s, &live_job, setup_u8, None, CMD);
+        if let Some(refreshed_hold) = hold_pass(
+            s,
+            &live_job,
+            setup_body.as_ref(),
+            hold_target.as_ref(),
+            setup_u8,
+            &cached_snap.ops,
+            hold_limits,
+            CMD,
+        ) && let Some(cached) = s.cam_plan.as_mut()
+        {
+            cached.hold = refreshed_hold;
+        }
     }
     let machine = crate::cmd::machine::active(s)?;
     to_value(CamPlanAcceptResult {
@@ -2364,14 +2805,17 @@ pub(crate) fn waste_view(job: &CamJob, site: u8, plan_ops: &[PlanOp], base: &Sto
         rows.push(Row { id: op.id.as_str(), segments: &op.segments, radius, tip, feed });
     }
     for op in plan_ops {
-        if seen.contains(&op.spec.id) {
+        if op.state != "proposed" || seen.contains(&op.spec.id) {
             continue;
         }
+        let tip = job
+            .tool_for(op.spec.tool)
+            .map_or(Tip::Flat, |t| Tip::of(&t.tool));
         rows.push(Row {
             id: op.spec.id.as_str(),
             segments: &op.motion,
             radius: op.tool_diameter / 2.0,
-            tip: Tip::Flat,
+            tip,
             feed: op.feed,
         });
     }
@@ -2555,8 +2999,8 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
     // The first pass is the planner this workspace had before a plan could propose a cutter: it
     // names no tool the rack does not hold. What it adds is `wants` — the features the mounted
     // cutters cannot cut, or cut far slower than a cutter the library holds.
-    let mut pass = attempt(s, q, job, setup_body.as_ref(), site, cmd)?;
-    pass = stamped(pass, site, job);
+    let first_unstamped = attempt(s, q, job, setup_body.as_ref(), site, cmd)?;
+    let mut pass = stamped(first_unstamped.clone(), site, job);
     warnings.append(&mut pass.warnings);
     let mut loading: Vec<Loading> = Vec::new();
     // The second pass is the same planner on the same job, one tool list longer, so an operation
@@ -2573,19 +3017,17 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
             for l in &loads {
                 setup.tools.push(l.tool.clone());
             }
-            match plan_setup(s, &setup, Some(job.machine.clone()), cmd) {
+            match crate::cmd::cam::job::plan_setup_over(s, &setup, Some(job), 0, Some(job.machine.clone()), cmd) {
                 Ok(widened) => {
                     // The widened job is the same part with one more pocket: its face geometry is
                     // the setup's, so the second pass reads the same loops as the first.
                     let widened = widened_job(&widened, job, site);
                     match attempt(s, q, &widened, setup_body.as_ref(), site, cmd) {
                         Ok(second) => {
-                            // A loaded cutter is proposed for the features that *want* it, and it runs
-                            // those. Every other operation keeps the cutter the bench already holds:
-                            // loading a tool is not a licence to re-plan the parts of the job that
-                            // were fine, and the mounted rack's rows are what the operator already
-                            // knows will cut.
-                            let second = stamped(keep_mounted(&pass, second, &wants), site, job);
+                            // R14-P1-01: Match `keep_mounted` against `first_unstamped` so both
+                            // passes carry identical `setup: site` and unstamped IDs before
+                            // stamping once!
+                            let second = stamped(keep_mounted(&first_unstamped, second, &wants), site, job);
                             loading = settle(loads, &second, &mut warnings);
                             pass = second;
                         }
@@ -2603,22 +3045,16 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
     // From here the job is the one in the session again: the rack, the time and the view are the
     // job's, and the setup's geometry is what the proposal already carries.
     let job = job_id;
-    if pass.ops.is_empty() {
-        let why = if pass.skipped.is_empty() {
-            "there is nothing on this face to cut".to_string()
-        } else {
-            format!(
-                "{} feature(s) were found and none of them can be cut with this rack — {}",
-                pass.skipped.len(),
-                pass.skipped.first().map_or_else(String::new, |s| s.why.clone())
-            )
-        };
-        return Err(bad(
-            cmd,
-            format!(
-                "no operation can be planned for face {face} of `{body}`: {why}. Check the rack with `cam.job`, give the plan the cutters it needs with `cam.tools.set`, or declare the cutters you are willing to mount in `cam.job.create {{loadable: [...]}}` and plan again (`cam.plan` without `auto_load: false`)"
-            ),
-        ));
+    {
+        let mut seen_ids = std::collections::HashSet::with_capacity(pass.ops.len());
+        for op in &pass.ops {
+            if !seen_ids.insert(op.spec.id.as_str()) {
+                return Err(bad(
+                    cmd,
+                    format!("planner produced duplicate operation id `{}`", op.spec.id),
+                ));
+            }
+        }
     }
     plan_stage(s, cmd, "the run order, one block per cutter", pass.ops.len())?;
     // --- the run order: one block per cutter, proved safe ------------------
@@ -2679,6 +3115,119 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
         ));
     }
     order.pinned = pinned;
+    if let Some(ref deburr_input) = q.deburr
+        && let Some(cfg) = deburr_input.resolve().map_err(|msg| bad(cmd, msg))?
+    {
+        let at = pass
+            .ops
+            .iter()
+            .position(|op| {
+                op.state == "proposed"
+                    && match &op.target {
+                        Target::Outline { tabs: None, .. } => true,
+                        Target::Outline { tabs: Some(t), .. } => t.count == 0 || t.width <= 0.0,
+                        _ => false,
+                    }
+            })
+            .unwrap_or(pass.ops.len());
+        let mount_for_deburr: Vec<Loading> = loading
+            .iter()
+            .filter(|l| pass.ops.iter().any(|op| op.state == "proposed" && l.cuts.contains(&op.spec.id)))
+            .cloned()
+            .collect();
+        let prefix = stage_rows(
+            s,
+            job,
+            site,
+            &pass.ops[..at],
+            &mount_for_deburr,
+            cmd,
+            |op| (op.state == "proposed").then(String::new),
+        );
+        match prefix {
+            Ok(staged) if staged.released.is_none() => {
+                let old_len = pass.ops.len();
+                propose_auto_deburr(
+                    s,
+                    &staged.job,
+                    site,
+                    &cfg,
+                    &staged.stock,
+                    &mut pass.ops,
+                    at,
+                    &mut pass.skipped,
+                    &mut warnings,
+                    q.alternatives.unwrap_or(true),
+                    staged.built.is_empty(),
+                    cmd,
+                )?;
+                if pass.ops.len() > old_len {
+                    order.after = pass.ops.iter().map(|op| op.spec.id.clone()).collect();
+                    if let Some(db) = pass.ops.get(at) {
+                        let before_at = pass
+                            .ops
+                            .get(at + 1)
+                            .and_then(|next| order.before.iter().position(|id| id == &next.spec.id))
+                            .unwrap_or(order.before.len());
+                        order.before.insert(before_at, db.spec.id.clone());
+                    }
+                    order.changes_before = sequence::tool_changes(
+                        order
+                            .before
+                            .iter()
+                            .filter_map(|id| pass.ops.iter().find(|op| &op.spec.id == id).and_then(|op| op.spec.tool)),
+                    );
+                    order.changes_after = sequence::tool_changes(pass.ops.iter().filter_map(|op| op.spec.tool));
+                    order.words = format!(
+                        "{} operations, {} tool change(s), including auto-deburr",
+                        pass.ops.len(),
+                        order.changes_after
+                    );
+                }
+            }
+            Ok(staged) => {
+                pass.skipped.push(PlanSkip {
+                    feature: "auto-deburr".to_string(),
+                    why: format!(
+                        "prior tabless release operation `{}` detached the part",
+                        staged.released.as_deref().unwrap_or("unknown")
+                    ),
+                    ..PlanSkip::plain()
+                });
+            }
+            Err(e) => {
+                plan_stage(s, cmd, "checking auto-deburr", at)?;
+                let msg = e.to_string();
+                let why = if msg.contains("detached") || msg.contains("tabless release") {
+                    format!("an existing tabless release cut leaves the part detached: {msg}")
+                } else {
+                    format!("cannot establish prior cutter sweeps: {msg}")
+                };
+                pass.skipped.push(PlanSkip {
+                    feature: "auto-deburr".to_string(),
+                    why,
+                    ..PlanSkip::plain()
+                });
+            }
+        }
+    }
+    if pass.ops.is_empty() {
+        let why = if pass.skipped.is_empty() {
+            "there is nothing on this face to cut".to_string()
+        } else {
+            format!(
+                "{} feature(s) were found and none of them can be cut with this rack — {}",
+                pass.skipped.len(),
+                pass.skipped.first().map_or_else(String::new, |s| s.why.clone())
+            )
+        };
+        return Err(bad(
+            cmd,
+            format!(
+                "no operation can be planned for face {face} of `{body}`: {why}. Check the rack with `cam.job`, give the plan the cutters it needs with `cam.tools.set`, or declare the cutters you are willing to mount in `cam.job.create {{loadable: [...]}}` and plan again (`cam.plan` without `auto_load: false`)"
+            ),
+        ));
+    }
     plan_stage(s, cmd, "whether the part is still held, row by row", pass.ops.len())?;
     // --- the hold: is the part still attached, after every row? --------------
     //
@@ -2734,6 +3283,7 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
         order_by_cutter: mode != "feature",
         hold,
         waste,
+        base_stock: pass.base_stock,
     })
 }
 
@@ -2769,17 +3319,18 @@ fn hold_pass(
     if ops.is_empty() {
         return None;
     }
-    let mut stock = if site == 0 {
-        StockModel::blank_of(job, job.setup.index_of(0))
-    } else {
-        start_stock(s, s.cam.as_ref()?, site, cmd).ok()?
-    };
+    let mut stock = plan_start_stock(s, job, site, cmd).ok()?;
+    let mut hold_replay_notes: Vec<String> = Vec::new();
+    replay_held_rows(s, job, site, &mut stock, &mut hold_replay_notes, cmd);
     let footprint = |x: f64, y: f64| part.at(x, y).is_finite();
     let mut rows: Vec<crate::schema::cam_plan::CamPlanHoldRowView> = Vec::with_capacity(ops.len());
     let mut first_unheld: Option<String> = None;
     let mut worst: Option<(f64, f64)> = None;
     for op in ops {
-        take_target(&mut stock, job, setup_body, &op.target, &op.motion, op.tool_diameter);
+        if op.state != "proposed" {
+            continue;
+        }
+        take_target(&mut stock, job, setup_body, &op.target, &op.motion, op.tool_diameter, op.spec.tool);
         let reading = crate::cmd::cam_hold::read(&stock, &footprint, HOLD_CELL_MM, limits);
         if std::env::var_os("SC_HOLD_DEBUG").is_some() {
             let (nx, ny) = stock.grid();
@@ -2806,6 +3357,65 @@ fn hold_pass(
             words: format!("after `{}`: {}", op.spec.id, reading.words),
         });
     }
+    // R12-P1-02: Single shared intentional-release predicate across both accepted and proposed
+    // branches: only a tabless `Target::Outline` parting cut that genuinely disconnects the part
+    // qualifies for `"released at the end"`. A connected tabbed outline that fails the operator's
+    // configured holding thresholds MUST report `"cannot hold"`!
+    let is_intentional_release_op = |o: &PlanOp| -> bool {
+        matches!(o.target, Target::Outline { .. }) && o.spec.tabs.as_ref().is_none_or(|t| t.count == 0)
+    };
+    // R10-P1-05: When every cached row is already `present` or `declined`, evaluate the actual
+    // terminal stock instead of synthesizing an affirmative `"held"` verdict from an empty loop!
+    if rows.is_empty() {
+        let reading = crate::cmd::cam_hold::read(&stock, &footprint, HOLD_CELL_MM, limits);
+        let held = reading.held(limits);
+        let terminal_is_intentional_release = ops
+            .iter()
+            .rfind(|o| o.state == "present")
+            .is_some_and(is_intentional_release_op);
+        let (status, first_unheld, words) = if held {
+            (
+                "held".to_string(),
+                None,
+                format!(
+                    "the accepted program leaves the part attached: widest bridge {:.2} mm through {:.1} mm² of ligament (held to {})",
+                    reading.width_mm,
+                    reading.area_mm2,
+                    limits.words()
+                ),
+            )
+        } else if terminal_is_intentional_release {
+            let last_id = ops.iter().rfind(|o| o.state == "present").map(|o| o.spec.id.clone());
+            (
+                "released at the end".to_string(),
+                last_id,
+                format!(
+                    "the accepted program ended with its release cut; widest surviving bridge is {:.2} mm through {:.1} mm² of ligament",
+                    reading.width_mm, reading.area_mm2
+                ),
+            )
+        } else {
+            let last_id = ops.iter().rfind(|o| o.state == "present").map(|o| o.spec.id.clone());
+            (
+                "cannot hold".to_string(),
+                last_id,
+                format!(
+                    "the accepted program leaves the part unheld (widest bridge {:.2} mm through {:.1} mm² of ligament, under {})",
+                    reading.width_mm,
+                    reading.area_mm2,
+                    limits.words()
+                ),
+            )
+        };
+        return Some(crate::schema::cam_plan::CamPlanHoldView {
+            min_bridge_mm: limits.min_bridge_mm,
+            min_area_mm2: limits.min_area_mm2,
+            status,
+            rows,
+            first_unheld,
+            words,
+        });
+    }
     let (worst_width, worst_area) = worst.unwrap_or((0.0, 0.0));
     // **A release at the very end of the program is the program working, not a fault.** The row
     // that lets the part go is impossible to avoid — it is what frees the part from the block — and
@@ -2815,9 +3425,9 @@ fn hold_pass(
     // distinction every two-sided program would read `cannot hold` on its parting cut alone, which
     // is how a real check gets switched off (t_826d6498).
     let release_at_end = first_unheld.as_ref().is_some_and(|id| {
-        ops.last().is_some_and(|op| {
+        ops.iter().rfind(|o| o.state == "proposed").is_some_and(|op| {
             &op.spec.id == id
-                && matches!(op.target, Target::Outline { .. })
+                && is_intentional_release_op(op)
                 && rows.last().is_some_and(|row| !row.held)
         })
     }) && rows.iter().rev().skip(1).all(|r| r.held);
@@ -2908,7 +3518,7 @@ fn plan_order(
         job.stock_envelope(),
         |stock: &mut StockModel, i| {
             let op = &ops[i];
-            take_target(stock, job, body, &op.target, &op.motion, op.tool_diameter);
+            take_target(stock, job, body, &op.target, &op.motion, op.tool_diameter, op.spec.tool);
         },
         &movable,
     );
@@ -2984,22 +3594,91 @@ fn widened_job(widened: &CamJob, view: &CamJob, site: u8) -> CamJob {
 /// ("the job already holds an operation called …"), and worse, a plan accepted into the wrong
 /// program would cut side B's release in side A's frame. So the rows carry `setup` and an id
 /// prefixed with the setup's letter, and side A's plan is left exactly as it was.
-fn stamped(mut pass: Attempt, site: u8, job: &CamJob) -> Attempt {
-    if site == 0 {
-        return pass;
+/// All operation IDs already claimed by committed or declined operations in `job`.
+fn reserved_job_ids(job: &CamJob) -> std::collections::HashSet<String> {
+    job.setup
+        .operations
+        .iter()
+        .map(|o| o.id.clone())
+        .chain(job.declined_ids.iter().cloned())
+        .collect()
+}
+
+/// Allocate `base` if free in `reserved`, otherwise `base-2`, `base-3`, ... and insert it into `reserved`.
+fn allocate_unique_id(base: &str, reserved: &mut std::collections::HashSet<String>) -> String {
+    if !reserved.contains(base) {
+        let out = base.to_string();
+        reserved.insert(out.clone());
+        return out;
     }
+    let mut n = 2usize;
+    loop {
+        let cand = format!("{base}-{n}");
+        if !reserved.contains(&cand) {
+            reserved.insert(cand.clone());
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+fn stamped(mut pass: Attempt, site: u8, job: &CamJob) -> Attempt {
+    let mut reserved = reserved_job_ids(job);
     let letter = char::from(b'a' + site.min(25));
     let mut renamed: Vec<(String, String)> = Vec::new();
+    let mut rename_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for op in &mut pass.ops {
-        op.spec.setup = site;
         let old = op.spec.id.clone();
-        op.spec.id = format!("{letter}-{old}");
-        renamed.push((old, op.spec.id.clone()));
-        // **The row's state is what it is once the setup is on it.** Everything the pass compared
-        // while it was planned saw setup 0, so a side-B outline on the same loop numbers as side A's
-        // read as "present" — the operator could not take the very release cut the first setup's
-        // advisory names. Re-read it against the job the row will join.
-        op.state = state_of(job, &op.spec);
+        let mut new_id = if site == 0 {
+            old.clone()
+        } else {
+            op.spec.setup = site;
+            format!("{letter}-{old}")
+        };
+        if site > 0 {
+            op.spec.id = new_id.clone();
+            // **The row's state is what it is once the setup is on it.** Re-read against the
+            // setup-local `job` view and `pass.held_stock` so complementary committed cuts survive
+            // stamping and Side B regions are NEVER double-mirrored (R26-P0-04 & R26-P1-02)!
+            op.state = state_of_with_stock(job, &op.spec, Some(&pass.held_stock), true);
+        }
+        // R24-P1-04 & R25-P1-01: Never emit a `"proposed"` operation whose generated ID collides
+        // with an existing committed, declined, or earlier proposed operation ID.
+        if op.state == "proposed" {
+            new_id = allocate_unique_id(&new_id, &mut reserved);
+        }
+        op.spec.id = new_id.clone();
+        if new_id != old {
+            rename_map.insert(old.clone(), new_id.clone());
+            renamed.push((old, new_id));
+        }
+    }
+    if rename_map.is_empty() {
+        return pass;
+    }
+    // R12-P0-02: Remap finish-parent and sequencing back-references so stamped finishing rows
+    // still point to their renamed roughing pass (`b-plan-1-pocket`, not `plan-1-pocket`).
+    for op in &mut pass.ops {
+        if let Some(ref mut parent) = op.finishes
+            && let Some(new_parent) = rename_map.get(parent.as_str())
+        {
+            *parent = new_parent.clone();
+        }
+        if let Some(ref mut after) = op.spec.after
+            && let Some(new_after) = rename_map.get(after.as_str())
+        {
+            *after = new_after.clone();
+        }
+    }
+    // R15-P1-04: Remap level-ledger operation references (`pass.levels[*].operation`) so
+    // `cam.plan.accept` matches setup-prefixed IDs (`b-plan-3-pocket`) while leaving pre-existing
+    // committed operation references untouched.
+    for level in &mut pass.levels {
+        if let Some(ref mut op_id) = level.operation
+            && let Some(new_id) = rename_map.get(op_id.as_str())
+        {
+            *op_id = new_id.clone();
+        }
     }
     // **The rows a skip names are this setup's rows, so they carry this setup's ids.** A skip is
     // written while the pass is planned, before the letter goes on — so "the hole is cleared by
@@ -3299,7 +3978,7 @@ fn countersink_rows(
             }
             let single = 2.0 * mouth_r <= t.tool.diameter + 1e-9;
             let deepest = if single {
-                plunge_mm
+                (mouth_r - t.tool.tip_radius()).max(0.0) / tan
             } else {
                 match cam_core::ops::orbit::laps(&t.tool, 2.0 * mouth_r, Some(neck_r), t.settings.stepover) {
                     Ok(ladder) => ladder.deepest,
@@ -3316,9 +3995,9 @@ fn countersink_rows(
             // away, and `cam.verify` charges every cell of it as a gouge. Remembered rather than
             // dropped silently: the refusal below owes the operator the number that bars it.
             if let Some(under) = under
-                && deepest > under + 1e-6
+                && deepest - job.face_z > under + 1e-6
             {
-                floored.push(deepest);
+                floored.push(deepest - job.face_z);
                 continue;
             }
             candidates.push((t, single, deepest));
@@ -3416,6 +4095,7 @@ fn countersink_rows(
             });
             continue;
         };
+        let stock_depth = commanded - job.face_z;
         let id = format!("plan-{}-chamfer", ops.len() + 1);
         let spec = CamOperation {
             id: id.clone(),
@@ -3429,7 +4109,7 @@ fn countersink_rows(
             // row to the mouth it was proposed for.
             region: Some(CamRegion { loops: vec![ordinal], polygon: Vec::new(), sketch: None, column: false, silhouette: false }),
             hole_diameter: Some((2.0 * mouth_r * 1000.0).round() / 1000.0),
-            depth: Some(commanded),
+            depth: Some(stock_depth),
             setup: site,
             ..CamOperation::default()
         };
@@ -3463,7 +4143,7 @@ fn countersink_rows(
                         target: Target::Drill {
                             loops: vec![ordinal],
                             holes: vec![Hole { centre, diameter: 2.0 * mouth_r }],
-                            depth: commanded,
+                            depth: stock_depth,
                             through: false,
                         },
                         surface: surface_z,
@@ -3819,6 +4499,9 @@ fn engrave_grooves(
 /// at accept, and the row accept wrote cleared a different region from the one the operator was
 /// shown (t_67e2f95c).
 pub(crate) fn plan_start_stock(s: &Session, job: &CamJob, site: u8, cmd: &'static str) -> Result<StockModel> {
+    if job.is_rotary() {
+        return start_stock(s, job, site, cmd);
+    }
     if site == 0 {
         return Ok(StockModel::blank_of(job, job.setup.index_of(0)));
     }
@@ -3843,30 +4526,19 @@ fn replay_held_rows(
     warnings: &mut Vec<String>,
     cmd: &'static str,
 ) {
-    for (index, spec) in job.setup.operations.iter().enumerate() {
+    let _ = warnings;
+    for spec in &job.setup.operations {
         if usize::from(spec.setup) != usize::from(site) {
             continue;
         }
         let Some(place) = job.placement.get(spec.id.as_str()) else { continue };
+        let Some(existing) = job.operations.iter().find(|o| o.id == spec.id) else { continue };
         let area = if spec.face.is_some() {
             crate::cmd::cam::operation_area(s, job, spec.face, cmd).ok().flatten()
         } else {
             None
         };
-        // `job.operations` is parallel to `job.setup.operations`; the index is what the motion
-        // lookup inside `take_material` needs, so a mismatched pair is left unclaimed rather than
-        // credited to the wrong row.
-        if let Some(existing) = job.operations.get(index)
-            && existing.id != spec.id
-        {
-            warnings.push(format!(
-                "the program's operation `{}` and the setup's `{}` disagree on their order, so its material is not counted in the stock the plan measures from",
-                existing.id, spec.id
-            ));
-            continue;
-        }
-        let swept = job.operations.get(index).map_or(&[][..], |o| o.segments.as_slice());
-        crate::cmd::cam::take_material(stock, job, spec, place, area.as_ref(), swept);
+        crate::cmd::cam::take_material(stock, job, spec, place, area.as_ref(), existing.segments.as_slice());
     }
 }
 
@@ -3946,6 +4618,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
     // `cam.plan.accept` ([`replay_held_rows`]) so the block the plan measured on is the block the
     // program is built on.
     replay_held_rows(s, job, site, &mut stock, &mut warnings, cmd);
+    let held_stock = stock.clone();
     // **Which block these numbers were taken from**, in the words the page prints. A plan on a
     // carried stock that does not say so is a depth no operator can check against the plate in his
     // hand: 9.70 mm below *this* face is 35.7 mm below the blank it was cut from.
@@ -3983,12 +4656,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
     // facing pass stops above `job.face_z`, `blank_levels` pockets `job.face` around the taller
     // standing geometry instead.
     let rotary_part_top_z = if job.is_rotary() {
-        part_body.and_then(|b| {
-            let size = b.body.size();
-            let mesh = b.body.mesh(&solidcraft_kernel::MeshTolerance::chord((size * 2e-3).max(1e-6))).ok()?;
-            let max_z = mesh.positions.iter().map(|pt| pt.z).fold(f64::NEG_INFINITY, f64::max);
-            max_z.is_finite().then_some((max_z - job.frame.top).min(0.0))
-        })
+        part_body.and_then(|b| crate::cmd::cam::plan::rotary_part_top_z(b, job))
     } else {
         None
     };
@@ -3999,20 +4667,25 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
     } else {
         0.0
     };
+    // R27-P1-04 & R31-P0-05: Decline automatic rotary facing when highest part surface cannot be established!
     let facing_skim = {
         let seat = crate::cmd::cam::part_offset_of(job, site).get(2).copied().unwrap_or(0.0);
         let over = job.stock.size[2] - job.part_size[2] - seat;
         if job.is_rotary() {
-            let need = (bar_top - safe_face_z).max(0.0);
-            let already = (bar_top - stock.highest_surface_in(&job.region)).max(0.0);
-            if need > already + TOP_EPS { need } else { 0.0 }
-        } else if over > TOP_EPS {
+            if rotary_part_top_z.is_none() {
+                0.0
+            } else {
+                let need = (bar_top - safe_face_z).max(0.0);
+                let already = (bar_top - stock.highest_surface_in(&job.region)).max(0.0);
+                if need > already + FACE_RESIDUAL_TOL_MM { need } else { 0.0 }
+            }
+        } else if over > FACE_RESIDUAL_TOL_MM {
             over
         } else {
             0.0
         }
     };
-    if facing_skim > TOP_EPS {
+    if facing_skim > FACE_RESIDUAL_TOL_MM {
         let skim = facing_skim;
         match widest_mill(job) {
             Some(tool) => {
@@ -4025,11 +4698,68 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                     setup: site,
                     ..CamOperation::default()
                 };
-                // An operator's own choice is kept: a replan re-derives around it.
+                let required_depth = (-bar_top + skim).abs();
+                // `job` inside `attempt()` is ALREADY the setup-local view from `plan_view_of`!
+                let face_req_region = required_face_region(job, site, true);
+                let existing_face_at_depth = |slot_filter: Option<i64>| -> bool {
+                    job.setup.operations.iter().any(|o| {
+                        if o.setup != site
+                            || job.declined_ids.contains(&o.id)
+                            || !o.op.eq_ignore_ascii_case("face")
+                        {
+                            return false;
+                        }
+                        if let Some(sf) = slot_filter {
+                            let used = job
+                                .placement
+                                .get(o.id.as_str())
+                                .map(|pl| pl.tool)
+                                .or(o.tool);
+                            if used != Some(sf) {
+                                return false;
+                            }
+                        }
+                        let ed = job
+                            .operations
+                            .iter()
+                            .find(|op| op.id == o.id)
+                            .map(|op| -op.min_z())
+                            .filter(|d| d.is_finite() && *d > 0.0)
+                            .unwrap_or_else(|| {
+                                let es = o.skim.or(o.depth).map(f64::abs).unwrap_or_else(|| job.allowance.abs());
+                                (-bar_top + es).abs()
+                            });
+                        ed + 1e-4 >= required_depth
+                    })
+                };
+                // R25-P1-02: Honour an operator's pinned tool UNLESS that pinned non-flat cutter
+                // ALREADY ran at `>= required_depth` on this setup and still left scallops > 0.015 mm
+                // AND a Flat mill is mounted to actually clear the remaining scallops!
+                let mut pin_override_advisory: Option<String> = None;
                 let source = match pinned(job, &spec) {
                     Some(slot) => {
-                        spec.tool = Some(slot);
-                        "operator"
+                        let pin_non_flat = job.tool_for(Some(slot)).is_some_and(|t| {
+                            !matches!(crate::cmd::cam_field::Tip::of(&t.tool), crate::cmd::cam_field::Tip::Flat)
+                        });
+                        let widest_is_flat = matches!(
+                            crate::cmd::cam_field::Tip::of(&tool.tool),
+                            crate::cmd::cam_field::Tip::Flat
+                        );
+                        if pin_non_flat
+                            && existing_face_at_depth(Some(slot))
+                            && state_of_with_stock(job, &spec, Some(&stock), true) == "proposed"
+                            && widest_is_flat
+                            && tool.number != slot
+                        {
+                            pin_override_advisory = Some(format!(
+                                "committed facing pass on pinned non-flat T{slot} left residual floor scallops > 0.015 mm, so finishing skim switches to flat T{}",
+                                tool.number
+                            ));
+                            "plan"
+                        } else {
+                            spec.tool = Some(slot);
+                            "operator"
+                        }
                     }
                     None => "plan",
                 };
@@ -4037,38 +4767,96 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                     Ok(m) => {
                         let numbers = &m.settings;
                         let mounted = job.tool_for(spec.tool).unwrap_or(tool);
-                        let alternatives = if with_alternatives { alternatives(job, &spec, Some(&stock)) } else { Vec::new() };
-                        push_op(&mut ops, &mut stock, job, part_body, PlanOp {
-                            alternatives,
-                            spec: spec.clone(),
-                            target: Target::Face { skim, floor: (-bar_top + skim).max(0.0), area: face_area },
-                            surface: 0.0,
-                            tool_source: source,
-                            tool_name: mounted.name.clone(),
-                            tool_diameter: mounted.tool.diameter,
-                            rpm: numbers.rpm.unwrap_or(0.0),
-                            feed: numbers.feed,
-                            plunge: numbers.plunge,
-                            stepdown: numbers.stepdown,
-                            stepover: numbers.stepover,
-                            est_seconds: m.seconds,
-                            passes: m.levels,
-                            holes: Vec::new(),
-                            area: m.area,
-                                                state: state_of(job, &spec),
-                                                advisory: None,
-                                                estimated: false,
-                                                stage: "single",
-                                                leave: 0.0,
-                                                finishes: None,
-                                                coverage: m.coverage.clone(),
-                            motion: m.motion.clone(),
-                                            });
-                                        }
-                                        Err(e) => skipped.push(PlanSkip {
-                depth_mm: None,
-                                            feature: format!("the facing pass over `{body}`'s face {face}"),
-                        why: format!("the widest flat cutter in the rack cannot face the blank: {e}"), ..PlanSkip::plain() }),
+                        let face_state = state_of_with_stock(job, &spec, Some(&stock), true);
+                        let target = Target::Face { skim, floor: (-bar_top + skim).max(0.0), area: face_area };
+                        // R25-P0-04, R25-P1-02 & R26-P1-01: If a committed facing pass ALREADY ran at
+                        // `>= required_depth` yet left residual stock, measure PER-CELL excess reduction
+                        // across `face_req_region`! A useful Flat skim that clears accessible Bull scallops
+                        // is ALWAYS kept even if a persistent keep-out holds the global maximum at 0.00 mm;
+                        // ONLY a genuinely zero-improvement duplicate pass is skipped!
+                        let mut skip_no_improvement: Option<String> = None;
+                        if face_state == "proposed" && existing_face_at_depth(None) {
+                            let mut probe_after = stock.clone();
+                            take_target(
+                                &mut probe_after,
+                                job,
+                                part_body,
+                                &target,
+                                &m.motion,
+                                mounted.tool.diameter,
+                                spec.tool,
+                            );
+                            // R27-P1-03: Enumerate EVERY cell intersecting `face_req_region` (including
+                            // boundary-only perimeter cells!) using the exact same `region_intersecting_cells`
+                            // + `conservative_depth_at_cell` predicate as physical facing coverage!
+                            let nx = stock.field().nx;
+                            let mut max_cell_red = 0.0_f64;
+                            let mut max_before_excess = 0.0_f64;
+                            let mut checked_any = false;
+                            stock.region_intersecting_cells(&face_req_region, |i, j| {
+                                let k = j * nx + i;
+                                checked_any = true;
+                                let b_ex = (required_depth - stock.conservative_depth_at_cell(k)).max(0.0);
+                                let a_ex = (required_depth - probe_after.conservative_depth_at_cell(k)).max(0.0);
+                                max_before_excess = max_before_excess.max(b_ex);
+                                max_cell_red = max_cell_red.max((b_ex - a_ex).max(0.0));
+                            });
+                            if !checked_any {
+                                let b_high = stock.highest_surface_in(&face_req_region);
+                                let a_high = probe_after.highest_surface_in(&face_req_region);
+                                max_before_excess = (required_depth - (-b_high)).max(0.0);
+                                max_cell_red = (b_high - a_high).max(0.0);
+                            }
+                            if max_cell_red < 0.005 {
+                                skip_no_improvement = Some(format!(
+                                    "existing facing pass left {:.3} mm of residual stock above the {:.2} mm target floor inside the required footprint, and re-running T{} cannot reduce it further (check active keep-outs or mount a flat facing cutter)",
+                                    max_before_excess, required_depth, mounted.number
+                                ));
+                            }
+                        }
+                        if let Some(why) = skip_no_improvement {
+                            skipped.push(PlanSkip {
+                                depth_mm: Some(required_depth),
+                                feature: format!("the facing pass over `{body}`'s face {face}"),
+                                why,
+                                ..PlanSkip::plain()
+                            });
+                        } else {
+                            let alternatives = if with_alternatives { alternatives(job, &spec, Some(&stock)) } else { Vec::new() };
+                            push_op(&mut ops, &mut stock, job, part_body, PlanOp {
+                                alternatives,
+                                spec: spec.clone(),
+                                target,
+                                surface: 0.0,
+                                tool_source: source,
+                                tool_name: mounted.name.clone(),
+                                tool_diameter: mounted.tool.diameter,
+                                rpm: numbers.rpm.unwrap_or(0.0),
+                                feed: numbers.feed,
+                                plunge: numbers.plunge,
+                                stepdown: numbers.stepdown,
+                                stepover: numbers.stepover,
+                                est_seconds: m.seconds,
+                                passes: m.levels,
+                                holes: Vec::new(),
+                                area: m.area,
+                                state: face_state,
+                                advisory: pin_override_advisory,
+                                estimated: false,
+                                stage: "single",
+                                leave: 0.0,
+                                finishes: None,
+                                coverage: m.coverage.clone(),
+                                motion: m.motion.clone(),
+                            });
+                        }
+                    }
+                    Err(e) => skipped.push(PlanSkip {
+                        depth_mm: None,
+                        feature: format!("the facing pass over `{body}`'s face {face}"),
+                        why: format!("the widest flat cutter in the rack cannot face the blank: {e}"),
+                        ..PlanSkip::plain()
+                    }),
                 }
             }
             None => skipped.push(PlanSkip {
@@ -4422,7 +5210,8 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
             // pockets (§`the pockets, largest first`), where it cost the E13g Ø42.20 opening its
             // whole cut (t_b4be9a31).
             let surface = stock.surface_at(centre.x, centre.y);
-            let bottom = carried_bottom(surface, left);
+            let bottom = carried_bottom(surface, left)
+                .max(stock.deepest_surviving_depth_under(std::iter::once((centre, hole.diameter / 2.0))));
             let reach = (bottom + CLEANUP_MM).max(floor.depth).min(wanted);
             if wanted > reach + 1e-6 {
                 hole_note = Some(format!(
@@ -4572,6 +5361,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                         Vec::new()
                     },
                     depth: Some(depth),
+                    setup: site,
                     ..CamOperation::default()
                 };
                 match measure(job, &probe, Some(&stock), part_map.as_ref(), cmd) {
@@ -4701,6 +5491,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
             } else {
                 Vec::new()
             },
+            setup: site,
             ..CamOperation::default()
         };
         let source = match pinned(job, &spec) {
@@ -4832,6 +5623,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
             op: "drill".to_string(),
             hole_diameter: Some((hole.diameter * 1000.0).round() / 1000.0),
             depth: Some(through_depth(job.stock_envelope()[2], floor.depth, floor.through)),
+            setup: site,
             ..CamOperation::default()
         };
         if state_of(job, &drill_spec) != "proposed" {
@@ -5078,17 +5870,35 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                 op: "pocket".to_string(),
                 region: Some(CamRegion { loops: vec![ordinal], polygon: Vec::new(), sketch: None, column, silhouette: false }),
                 depth: Some(floor.depth),
+                setup: site,
                 ..CamOperation::default()
             };
             let already_here = state_of(job, &probe_check) == "present";
+            // R13-P2-01: When the job holds an active roughing pocket on this loop leaving a
+            // positive wall allowance (`stock_to_leave > 0`) with no finishing pass yet, the
+            // cleared interior does NOT mean the feature is finished — never skip the loop and
+            // starve the required finishing pass!
+            let has_unfinished_rough = !already_here
+                && job.setup.operations.iter().any(|o| {
+                    !job.declined_ids.contains(&o.id)
+                        && op_key(o) == op_key(&probe_check)
+                        && o.cut.stock_to_leave.unwrap_or(0.0) > 1e-4
+                        && o.depth.is_none_or(|ed| ed + 0.05 >= floor.depth)
+                });
             let rem = region.difference(&open).unwrap_or_else(|_| region.clone());
             let narrowest_r = narrowest_mill(job) / 2.0;
+            // R19-P0-02: A cutter may ride inside already-cleared space of `region` while trimming
+            // an adjacent residual perimeter wall, so feasible coverage is the swept reach of valid
+            // cutter centers in `region` intersected with `rem` (never eroding `rem` alone!).
             let reachable_rem = if narrowest_r.is_finite() && narrowest_r > 0.0 {
-                rem.inflate(-narrowest_r).inflate(narrowest_r).area().abs()
+                let swept_reach = region.inflate(-narrowest_r).inflate(narrowest_r);
+                swept_reach
+                    .intersection(&rem)
+                    .map_or_else(|_| rem.area().abs(), |r| r.area().abs())
             } else {
                 rem.area().abs()
             };
-            if !already_here && reachable_rem < 1.0 && area >= 1.0 {
+            if !already_here && !has_unfinished_rough && reachable_rem <= 1e-3 && area >= 1.0 {
                 let stood = stock.depth_at(centre.x, centre.y);
                 let feature = format!("loop {ordinal} ({area:.0} mm²)");
                 skipped.push(PlanSkip {
@@ -5138,7 +5948,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
             // 10.00 mm — 12.55 mm above that material, so it cut air and left 7.80 mm of the
             // column standing (t_b4be9a31).
             let surface = stock.highest_surface_in(&region);
-            let bottom = carried_bottom(surface, left);
+            let bottom = carried_bottom(surface, left).max(stock.deepest_surviving_depth_in(&region));
             let reach = bottom + CLEANUP_MM;
             if floor.depth > reach + 1e-6 {
                 carried_note = Some(format!(
@@ -5175,9 +5985,10 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
             // ([`mouth_truth`]): a row that cuts a void is priced and accepted as one.
             region: Some(CamRegion { loops: vec![ordinal], polygon: Vec::new(), sketch: None, column, silhouette: false }),
             depth: Some(floor.depth),
+            setup: site,
             ..CamOperation::default()
         };
-        let pin = pinned(job, &probe);
+        let pin = pinned_for_stage(job, &probe, PinStage::Rough);
         let mut candidates = mills_widest_first(job);
         if let Some(slot) = pin {
             candidates.sort_by_key(|t| if t.number == slot { 0 } else { 1 });
@@ -5271,12 +6082,13 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                 region: Some(CamRegion { loops: vec![ordinal], polygon: Vec::new(), sketch: None, column, silhouette: false }),
                 depth: Some(floor.depth),
                 cut: solidcraft_doc::cam::CamOverrides { stepover: coarser, ..Default::default() },
+                setup: site,
                 ..CamOperation::default()
             };
             // The sequence is the same one a measured pocket gets: a priced row is still a rough,
             // and the allowance it leaves is still the finishing pass's number. Pricing the
             // finishing pass on one loop is a fraction of the work this row exists to avoid.
-            let (stage, leave, finish, note) = sequence(job, ordinal, floor.depth, floor.through, inner, &tool, false, Some(&stock), cmd, &id);
+            let (stage, leave, finish, note) = sequence(job, &spec, ordinal, floor.depth, floor.through, inner, &tool, false, Some(&stock), cmd, &id);
             if leave > 1e-9 {
                 spec.cut.stock_to_leave = Some(leave);
             }
@@ -5413,19 +6225,39 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
             tool: Some(tool.number),
             region: Some(CamRegion { loops: vec![ordinal], polygon: Vec::new(), sketch: None, column, silhouette: false }),
             depth: Some(floor.depth),
+            setup: site,
             ..CamOperation::default()
         };
         // **Rough, then finish — with two cutters.** The row that clears this pocket leaves the
         // allowance its material's preset states, and the row after it takes exactly that off with
         // a different cutter. `sequence` is the rule; this only writes what it answers.
-        let (stage, leave, finish, note) = sequence(job, ordinal, floor.depth, floor.through, inner, &tool, with_alternatives, Some(&stock), cmd, &id);
+        let (stage, leave, finish, note) = sequence(job, &spec, ordinal, floor.depth, floor.through, inner, &tool, with_alternatives, Some(&stock), cmd, &id);
         if leave > 1e-9 {
             spec.cut.stock_to_leave = Some(leave);
         }
-        // The numbers a row reports are the numbers its path runs: the rough is measured again with
-        // the allowance in its own cut, so its stepover, levels and clock are not the to-size
-        // pass's.
-        let m = if leave > 1e-9 { measure(job, &spec, Some(&stock), part_map.as_ref(), cmd).unwrap_or(m) } else { m };
+        // R13-P1-07: Re-measure the roughing pass with its positive allowance; if shrinking by
+        // `leave` fails to fit, fall back cleanly to a consistent single-pass specification
+        // (`stock_to_leave = None`, no finish row) instead of pairing positive allowance with
+        // incompatible zero-allowance motion!
+        let (stage, leave, finish, note, m) = if leave > 1e-9 {
+            match measure(job, &spec, Some(&stock), part_map.as_ref(), cmd) {
+                Ok(rough_m) => (stage, leave, finish, note, rough_m),
+                Err(why) => {
+                    spec.cut.stock_to_leave = None;
+                    (
+                        "single",
+                        0.0,
+                        None,
+                        Some(format!(
+                            "this pass takes the wall to size in one pass because leaving {leave:.2} mm allowance did not fit: {why}"
+                        )),
+                        m,
+                    )
+                }
+            }
+        } else {
+            (stage, leave, finish, note, m)
+        };
         let numbers = &m.settings;
         let mut told: Vec<String> = Vec::new();
         told.extend(advice.clone());
@@ -5603,6 +6435,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                     silhouette: false,
                 }),
                 depth: Some(depth),
+                setup: site,
                 ..CamOperation::default()
             };
             let already_present = state_of(job, &probe_spec) == "present";
@@ -5911,6 +6744,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                 }),
                 depth: Some(sampled),
                 tabs: tabs.clone(),
+                setup: site,
                 ..CamOperation::default()
             };
             let pin = pinned(job, &probe);
@@ -6097,12 +6931,526 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
         );
     }
 
+    // Auto-deburr runs after final tool selection, stamping, power clamping, and ordering
+    // against staged real cutter sweeps so preview and `cam.plan.accept` certify identically.
+
     // **The spindle's watts, before the row is offered.** A plan that proposed a pass `cam.verify`
     // refuses would be a proposal nobody can post; this holds every row to the same model, and says
     // what the reduction cost (see [`hold_power`]).
     hold_power(job, &mut ops, &mut warnings);
 
-    Ok(Attempt { ops, skipped, levels, wants, warnings, stock_size, stock_from, base_stock })
+    Ok(Attempt { ops, skipped, levels, wants, warnings, stock_size, stock_from, base_stock, held_stock })
+}
+
+/// Pick the best compatible mounted deburring cutter for `cfg`, or return a clear refusal reason.
+fn pick_auto_deburr_tool<'a>(
+    job: &'a CamJob,
+    cfg: &crate::schema::cam_plan::ResolvedAutoDeburr,
+) -> std::result::Result<&'a JobTool, String> {
+    let check_tool = |t: &JobTool| -> std::result::Result<f64, String> {
+        if t.hand_loaded {
+            return Err(format!(
+                "T{} ({}) is hand-loaded (emits no M6) and cannot be switched to mid-program for auto-deburr — mount it in an ATC pocket or configure it as `manual_change`",
+                t.number, t.name
+            ));
+        }
+        let is_cone = t.tool.is_cone();
+        let is_ball = t.tool.kind == cam_core::ToolType::Ball;
+        if !is_cone && !(cfg.allow_ball && is_ball) {
+            return Err(format!(
+                "T{} ({}) is a {} cutter — auto-deburr requires a chamfer/V-bit{}",
+                t.number,
+                t.name,
+                t.shape,
+                if cfg.allow_ball { " or ball nose" } else { " (set `deburr.allow_ball: true` to allow a ball nose)" }
+            ));
+        }
+        let depth = t
+            .tool
+            .edge_break_depth(cfg.width)
+            .ok_or_else(|| {
+                format!(
+                    "T{} ({}) cannot break a {:.3} mm edge (tip flat {:.3} mm or diameter {:.3} mm is incompatible)",
+                    t.number,
+                    t.name,
+                    cfg.width,
+                    t.tool.tip_radius() * 2.0,
+                    t.tool.diameter
+                )
+            })?;
+        if let Some(waist) = t.tool.cone_depth() {
+            if depth > waist + 1e-6 {
+                return Err(format!(
+                    "T{} ({}) needs {:.3} mm of cone depth for a {:.3} mm break, exceeding its {:.3} mm cone waist",
+                    t.number, t.name, depth, cfg.width, waist
+                ));
+            }
+        }
+        if t.tool.flute_length.is_finite() && t.tool.flute_length > 0.0 && depth > t.tool.flute_length + 1e-6 {
+            return Err(format!(
+                "T{} ({}) flute length {:.2} mm is shorter than the {:.3} mm break depth",
+                t.number, t.name, t.tool.flute_length, depth
+            ));
+        }
+        Ok(depth)
+    };
+
+    if let Some(slot) = cfg.tool {
+        let Some(t) = job.tools.iter().find(|t| t.number == slot) else {
+            return Err(format!("requested deburr tool slot T{slot} is not mounted in the rack"));
+        };
+        check_tool(t)?;
+        return Ok(t);
+    }
+
+    let mut cones: Vec<(&JobTool, f64)> = Vec::new();
+    let mut balls: Vec<(&JobTool, f64)> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    for t in &job.tools {
+        if t.tool.is_cone() {
+            match check_tool(t) {
+                Ok(_) => {
+                    let tip_angle_deg = t.tool.half_angle().map_or(90.0, |h| h.to_degrees() * 2.0);
+                    let angle_err = (tip_angle_deg - 90.0).abs();
+                    let waist = t.tool.cone_depth().unwrap_or(0.0);
+                    // Prefer 90° chamfer/V-bits first, then larger waist capacity.
+                    cones.push((t, angle_err * 10.0 - waist));
+                }
+                Err(why) => notes.push(why),
+            }
+        } else if cfg.allow_ball && t.tool.kind == cam_core::ToolType::Ball {
+            match check_tool(t) {
+                Ok(_) => balls.push((t, -t.tool.diameter)),
+                Err(why) => notes.push(why),
+            }
+        }
+    }
+    cones.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.number.cmp(&b.0.number)));
+    if let Some((best, _)) = cones.first() {
+        return Ok(*best);
+    }
+    balls.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.number.cmp(&b.0.number)));
+    if let Some((best, _)) = balls.first() {
+        return Ok(*best);
+    }
+    if notes.is_empty() {
+        Err(format!(
+            "no chamfer or V-bit is mounted in the rack for auto-deburr{}",
+            if cfg.allow_ball { " (and no compatible ball nose is mounted)" } else { " (mount a 90° chamfer/V-bit or pass `deburr: { allow_ball: true }`)" }
+        ))
+    } else {
+        Err(format!("no mounted chamfer/V-bit fits a {:.3} mm break: {}", cfg.width, notes.join("; ")))
+    }
+}
+
+/// Inspect the post-machining stock edges, filter by angle/closure/reachability/clearance, and
+/// propose an automatic edge-break (`deburr`) operation covering every safe sharp edge.
+#[allow(clippy::too_many_arguments)]
+fn propose_auto_deburr(
+    s: &Session,
+    job: &CamJob,
+    site: u8,
+    cfg: &crate::schema::cam_plan::ResolvedAutoDeburr,
+    work_stock: &StockModel,
+    ops: &mut Vec<PlanOp>,
+    at: usize,
+    skipped: &mut Vec<PlanSkip>,
+    warnings: &mut Vec<String>,
+    with_alternatives: bool,
+    prior_checked_exact: bool,
+    cmd: &'static str,
+) -> Result<()> {
+    let tool = match pick_auto_deburr_tool(job, cfg) {
+        Ok(t) => t,
+        Err(why) => {
+            skipped.push(PlanSkip {
+                feature: format!("auto-deburr ({:.2} mm break)", cfg.width),
+                why,
+                ..PlanSkip::plain()
+            });
+            return Ok(());
+        }
+    };
+
+    let detach_reason: Option<String> = if job.is_rotary() {
+        if prior_checked_exact {
+            None
+        } else {
+            crate::cmd::cam::job::replay_rotary_prefix_checked(
+                s,
+                job,
+                &job.setup.operations,
+                site,
+                true,
+                true,
+                cmd,
+            )
+            .1
+        }
+    } else {
+        match crate::cmd::cam::job::check_flat_prefix_detached_with_final(s, job, site, Some(work_stock), cmd) {
+            Ok(opt) => opt,
+            Err(e) => Some(format!("attachment could not be verified ({e})")),
+        }
+    };
+    if let Some(reason) = detach_reason {
+        skipped.push(PlanSkip {
+            feature: format!("auto-deburr ({:.2} mm break)", cfg.width),
+            why: format!(
+                "an existing tabless release cut (`{reason}`) leaves the part detached or unverified on this setup, so auto-deburr refuses to run on an unheld part"
+            ),
+            ..PlanSkip::plain()
+        });
+        return Ok(());
+    }
+
+    if at < ops.len() {
+        skipped.push(PlanSkip {
+            feature: "auto-deburr outer perimeter".to_string(),
+            why: "the release cut declares no holding tabs, so auto-deburr runs before parting and skips the outer perimeter to avoid cutting a free part".to_string(),
+            ..PlanSkip::plain()
+        });
+    }
+
+    // P0-04: Extract edges from the physical near-side surface field (`near_surface_field`),
+    // sharing CAD/sweep closed-rim recovery identically across preview, accept, and rebuild.
+    let near_field = work_stock.near_surface_field();
+    let near_cell = near_field.cell_size()[0].max(1e-6);
+    let lookup = CamOperation {
+        op: "deburr".to_string(),
+        setup: site,
+        ..CamOperation::default()
+    };
+    let elsewhere = crate::cmd::cam::plan::face_area_of(s, job, &lookup, cmd)?;
+    let found = crate::cmd::cam::plan::auto_deburr_edges(
+        job,
+        site,
+        elsewhere.as_ref(),
+        &near_field,
+        tool.tool.radius().max(near_cell),
+    );
+    if found.is_empty() {
+        skipped.push(PlanSkip {
+            feature: "auto-deburr".to_string(),
+            why: "no cut edges were found in the post-machining stock for this setup".to_string(),
+            ..PlanSkip::plain()
+        });
+        return Ok(());
+    }
+
+    let base_depth = tool.tool.edge_break_depth(cfg.width).unwrap_or(0.0);
+    let top_leg = tool.tool.edge_break_legs(cfg.width).map_or(cfg.width * 0.5, |(top, _)| top);
+
+    // Pass 1: filter by closure, reachability, dihedral angle window, floor clearance, and inner room.
+    let mut candidates: Vec<crate::cmd::cam_edges::CutEdge> = Vec::new();
+    for e in found {
+        if !e.closed {
+            skipped.push(PlanSkip {
+                feature: format!("edge {} ({}, z={:.2} mm)", e.id, e.kind.as_str(), e.above),
+                why: "open edge chain cannot be closed safely without bridging across stock".to_string(),
+                ..PlanSkip::plain()
+            });
+            continue;
+        }
+        if !e.reachable {
+            skipped.push(PlanSkip {
+                feature: format!("edge {} ({}, z={:.2} mm)", e.id, e.kind.as_str(), e.above),
+                why: format!(
+                    "obstructed from above within T{}'s {:.2} mm cutter radius",
+                    tool.number,
+                    tool.tool.radius()
+                ),
+                ..PlanSkip::plain()
+            });
+            continue;
+        }
+        if e.dihedral_deg < cfg.min_angle_deg - 1e-6 || e.dihedral_deg > cfg.max_angle_deg + 1e-6 {
+            skipped.push(PlanSkip {
+                feature: format!("edge {} ({}, z={:.2} mm)", e.id, e.kind.as_str(), e.above),
+                why: format!(
+                    "dihedral angle {:.1}° is outside [{:.0}°..{:.0}°] (already chamfered/beveled or non-sharp)",
+                    e.dihedral_deg, cfg.min_angle_deg, cfg.max_angle_deg
+                ),
+                ..PlanSkip::plain()
+            });
+            continue;
+        }
+        let is_hole = matches!(e.material, crate::cmd::cam_edges::Material::Outside);
+        let prepared = cam_core::ops::deburr::offset_rims_for(&tool.tool, cfg.width, None, None, &e.rim, is_hole);
+        let req_depth = prepared
+            .iter()
+            .map(|(_, d, _)| *d)
+            .fold(base_depth, f64::max);
+        // R2-P0-05: Gate on BOTH minimum local wall height AND absolute local floor Z
+        // (`commanded_tip_z - clearance >= e.max_floor_z`) so variable-elevation rims never
+        // penetrate a shallow floor anywhere along their perimeter.
+        let wall_h = e.min_wall_mm.min((e.above - e.below).max(0.0));
+        let tip_z = e.above - req_depth;
+        if wall_h + 1e-6 < req_depth + cfg.min_wall_clearance_mm
+            || tip_z - cfg.min_wall_clearance_mm < e.max_floor_z - 1e-6
+        {
+            skipped.push(PlanSkip {
+                feature: format!("edge {} ({}, z={:.2} mm)", e.id, e.kind.as_str(), e.above),
+                why: format!(
+                    "minimum local wall height {:.2} mm / local floor z={:.2} mm is too shallow for a {:.2} mm break (tip z={:.2} mm + {:.2} mm floor clearance)",
+                    wall_h, e.max_floor_z, cfg.width, tip_z, cfg.min_wall_clearance_mm
+                ),
+                ..PlanSkip::plain()
+            });
+            continue;
+        }
+        if is_hole {
+            let reg = Region::new(vec![e.rim.clone()]);
+            // R2-P0-05: Reject topology splits (a narrow neck splitting one opening into 2+ lobes)
+            // AND tight absolute missing-area loss (never letting a 15% relative threshold hide a
+            // collapsed narrow neck between large lobes).
+            let min_clear_r = top_leg * 0.5 + 0.05;
+            let eroded = reg.erode(min_clear_r);
+            let neck_collapsed = eroded.loops().len() != 1 || {
+                let re_expanded = eroded.inflate(min_clear_r + near_cell * 0.5);
+                let orig_area = reg.area().abs().max(1e-9);
+                let missed = reg.difference(&re_expanded).map_or(orig_area, |r| r.area().abs());
+                missed > (min_clear_r * min_clear_r * 2.5).max(near_cell * near_cell * 4.0)
+            };
+            if neck_collapsed {
+                skipped.push(PlanSkip {
+                    feature: format!("edge {} ({}, z={:.2} mm)", e.id, e.kind.as_str(), e.above),
+                    why: format!(
+                        "internal opening (or a narrow neck inside it) is too narrow for T{} ({}) to cut a {:.2} mm break without hitting the opposite wall",
+                        tool.number, tool.name, cfg.width
+                    ),
+                    ..PlanSkip::plain()
+                });
+                continue;
+            }
+        }
+        candidates.push(e);
+    }
+
+    // Pass 2: if `levels == "top"`, retain only edges at the highest elevation band.
+    if !cfg.all_levels && !candidates.is_empty() {
+        let max_z = candidates.iter().map(|e| e.above).fold(f64::NEG_INFINITY, f64::max);
+        let mut kept = Vec::with_capacity(candidates.len());
+        for e in candidates {
+            if (e.above - max_z).abs() <= 0.05 {
+                kept.push(e);
+            } else {
+                skipped.push(PlanSkip {
+                    feature: format!("edge {} ({}, z={:.2} mm)", e.id, e.kind.as_str(), e.above),
+                    why: format!(
+                        "lower elevation z = {:.2} mm skipped because `deburr.levels` is `top` (highest level is z = {:.2} mm)",
+                        e.above, max_z
+                    ),
+                    ..PlanSkip::plain()
+                });
+            }
+        }
+        candidates = kept;
+    }
+
+    if candidates.is_empty() {
+        return Ok(());
+    }
+
+    // Order highest elevation first, then stable edge id.
+    candidates.sort_by(|a, b| {
+        b.above
+            .total_cmp(&a.above)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    // Count distinct 0.05 mm Z elevation bands using the same integer bucketing as `cam-core::ops::deburr`.
+    let mut bands: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
+    for e in &candidates {
+        bands.insert((e.above / 0.05).round() as i64);
+    }
+    let targets: Vec<solidcraft_doc::cam::CamEdgeTarget> = candidates
+        .iter()
+        .map(|e| {
+            let n = e.rim.len().max(1) as f64;
+            let cx = e.rim.iter().map(|p| p.x).sum::<f64>() / n;
+            let cy = e.rim.iter().map(|p| p.y).sum::<f64>() / n;
+            let is_hole = matches!(e.material, crate::cmd::cam_edges::Material::Outside);
+            let area = Region::new(vec![e.rim.clone()]).area().abs();
+            let stride = (e.rim.len() / 48).max(1);
+            let rim: Vec<[f64; 2]> = e.rim.iter().step_by(stride).map(|p| [p.x, p.y]).collect();
+            solidcraft_doc::cam::CamEdgeTarget {
+                id: e.id.clone(),
+                above: e.above,
+                dihedral_deg: e.dihedral_deg,
+                centroid: [cx, cy],
+                min_wall_mm: e.min_wall_mm,
+                is_hole,
+                area_mm2: area,
+                perimeter_mm: e.length,
+                rim,
+                min_angle_deg: Some(cfg.min_angle_deg),
+                max_angle_deg: Some(cfg.max_angle_deg),
+                min_wall_clearance_mm: Some(cfg.min_wall_clearance_mm),
+                top_level_only: !cfg.all_levels,
+            }
+        })
+        .collect();
+    let mut reserved = reserved_job_ids(job);
+    reserved.extend(ops.iter().map(|o| o.spec.id.clone()));
+    let base_id = format!("plan-{}-deburr", at + 1);
+    let base_id = if site == 0 {
+        base_id
+    } else {
+        let letter = char::from(b'a' + site.min(25));
+        format!("{letter}-{base_id}")
+    };
+    let spec_id = allocate_unique_id(&base_id, &mut reserved);
+
+    let mut spec = CamOperation {
+        id: spec_id,
+        op: "deburr".to_string(),
+        tool: Some(tool.number),
+        width: Some(cfg.width),
+        setup: site,
+        ..CamOperation::default()
+    };
+
+    let mut supported = Vec::with_capacity(candidates.len());
+    let mut last_single = None;
+    for (edge, target) in candidates.into_iter().zip(targets) {
+        plan_stage(s, cmd, "checking auto-deburr rims", supported.len())?;
+        let single = CamOperation {
+            edges: vec![edge.id.clone()],
+            edge_targets: vec![target.clone()],
+            ..spec.clone()
+        };
+        match measure_on(s, job, &single, Some(work_stock), site, cmd) {
+            Ok(m) => {
+                last_single = Some(m);
+                supported.push((edge, target));
+            }
+            Err(e) => {
+                skipped.push(PlanSkip {
+                    feature: format!("edge {} ({}, z={:.2} mm)", edge.id, edge.kind.as_str(), edge.above),
+                    why: e.to_string(),
+                    ..PlanSkip::plain()
+                });
+            }
+        }
+    }
+    if supported.is_empty() {
+        return Ok(());
+    }
+
+    let (mut candidates, mut targets): (
+        Vec<crate::cmd::cam_edges::CutEdge>,
+        Vec<solidcraft_doc::cam::CamEdgeTarget>,
+    ) = supported.into_iter().unzip();
+    spec.edges = candidates.iter().map(|e| e.id.clone()).collect();
+    spec.edge_targets = targets.clone();
+
+    let mut measured = if candidates.len() == 1 {
+        last_single
+    } else {
+        measure_on(s, job, &spec, Some(work_stock), site, cmd).ok()
+    };
+    if measured.is_none() {
+        let mut kept = Vec::new();
+        let mut kept_targets = Vec::new();
+        spec.edges.clear();
+        spec.edge_targets.clear();
+        for (edge, target) in candidates.into_iter().zip(targets) {
+            spec.edges.push(edge.id.clone());
+            spec.edge_targets.push(target.clone());
+            match measure_on(s, job, &spec, Some(work_stock), site, cmd) {
+                Ok(m) => {
+                    measured = Some(m);
+                    kept.push(edge);
+                    kept_targets.push(target);
+                }
+                Err(e) => {
+                    spec.edges.pop();
+                    spec.edge_targets.pop();
+                    skipped.push(PlanSkip {
+                        feature: format!("edge {}", edge.id),
+                        why: format!("incompatible with retained rims: {e}"),
+                        ..PlanSkip::plain()
+                    });
+                }
+            }
+        }
+        candidates = kept;
+        targets = kept_targets;
+    }
+    if candidates.is_empty() {
+        return Ok(());
+    }
+
+    let edge_ids = spec.edges.clone();
+    let bands: std::collections::BTreeSet<i64> = candidates.iter().map(|e| (e.above / 0.05).round() as i64).collect();
+    let max_surface = candidates.iter().map(|e| e.above).fold(f64::NEG_INFINITY, f64::max);
+    let dihedral_min = candidates.iter().map(|e| e.dihedral_deg).fold(f64::INFINITY, f64::min);
+    let dihedral_max = candidates.iter().map(|e| e.dihedral_deg).fold(f64::NEG_INFINITY, f64::max);
+
+    match measured.ok_or("no retained auto-deburr measurement") {
+        Ok(m) => {
+            let numbers = &m.settings;
+            let alt = if with_alternatives { alternatives(job, &spec, Some(work_stock)) } else { Vec::new() };
+            let op_depth = base_depth;
+            let plan_op = PlanOp {
+                alternatives: alt,
+                spec: spec.clone(),
+                target: Target::Deburr {
+                    edges: edge_ids,
+                    targets,
+                    all_levels: cfg.all_levels,
+                    width: cfg.width,
+                    depth: op_depth,
+                    surface: max_surface,
+                    levels: bands.len(),
+                    dihedral_min,
+                    dihedral_max,
+                    tool_slot: tool.number,
+                },
+                surface: max_surface,
+                tool_source: if cfg.tool == Some(tool.number) { "operator" } else { "plan" },
+                tool_name: tool.name.clone(),
+                tool_diameter: tool.tool.diameter,
+                rpm: numbers.rpm.unwrap_or(0.0),
+                feed: numbers.feed,
+                plunge: numbers.plunge,
+                stepdown: numbers.stepdown,
+                stepover: numbers.stepover,
+                est_seconds: m.seconds,
+                passes: m.levels,
+                holes: Vec::new(),
+                area: m.area,
+                state: state_of(job, &spec),
+                advisory: Some(format!(
+                    "auto-deburr selected {} sharp edge{} across {} level{} (angle window {:.0}°..{:.0}°, min floor clearance {:.2} mm)",
+                    candidates.len(),
+                    if candidates.len() == 1 { "" } else { "s" },
+                    bands.len(),
+                    if bands.len() == 1 { "" } else { "s" },
+                    cfg.min_angle_deg,
+                    cfg.max_angle_deg,
+                    cfg.min_wall_clearance_mm
+                )),
+                estimated: false,
+                stage: "single",
+                leave: 0.0,
+                finishes: None,
+                coverage: m.coverage.clone(),
+                motion: m.motion.clone(),
+            };
+            ops.insert(at, plan_op);
+        }
+        Err(e) => {
+            warnings.push(format!("auto-deburr could not be planned: {e}"));
+            skipped.push(PlanSkip {
+                feature: format!("auto-deburr ({} edges)", edge_ids.len()),
+                why: e.to_string(),
+                ..PlanSkip::plain()
+            });
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -9007,7 +10355,8 @@ fn level_holes(
             // in the air above the level and cuts nothing. Reading the surface first is what makes
             // the two numbers commensurate (t_b4be9a31).
             let surface = stock.surface_at(centre.x, centre.y);
-            let bottom = carried_bottom(surface, left);
+            let bottom = carried_bottom(surface, left)
+                .max(stock.deepest_surviving_depth_under(std::iter::once((centre, hole.diameter / 2.0))));
             let reach = (bottom + CLEANUP_MM).max(floor.depth).min(depth);
             if depth > reach + 1e-6 {
                 carried_note = Some(format!(
@@ -9216,16 +10565,20 @@ pub(crate) fn deeper_cut_region(job_stock: [f64; 3], region: &Region, part: &cam
 /// finest answer this build has for it.
 ///
 /// `None` is "nothing to report": the region stands above the floor somewhere, or cannot be read.
-pub(crate) fn stock_open_below(job_stock: [f64; 3], region: &Region, stock: &StockModel, floor_mm: f64) -> Option<Region> {
+pub(crate) fn stock_open_below(_job_stock: [f64; 3], region: &Region, stock: &StockModel, floor_mm: f64) -> Option<Region> {
     if !floor_mm.is_finite() || floor_mm <= 0.0 {
         return None;
     }
     let b = region.bounds()?;
-    let cell = stock.cell_mm().max(1e-3);
-    let field = crate::cmd::cam_field::Field::at_cell(job_stock, cell);
+    // R17-P0-03: Query `stock.field()` directly so cell indices `(i, j)` and physical coordinates
+    // ALWAYS match `stock` identically, even on non-integral stock dimensions (e.g. 10.24 x 200)!
+    let field = stock.field();
     let [cw, ch] = field.cell_size();
     let (nx, ny) = (field.nx, field.ny);
     let (w, h) = (field.width, field.height);
+    if nx == 0 || ny == 0 || cw <= 0.0 || ch <= 0.0 {
+        return None;
+    }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let i0 = (((b.min.x + w / 2.0) / cw).floor() as isize).max(0) as usize;
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -9243,21 +10596,31 @@ pub(crate) fn stock_open_below(job_stock: [f64; 3], region: &Region, stock: &Sto
     // The tolerance is the audit's own "already removed": ground standing within a twentieth of a
     // millimetre of the floor is the floor, and a pass over it removes nothing.
     let floor = floor_mm - crate::cmd::cam_waste::AIR_TOL_MM;
-    let inside = crate::cmd::cam::region_cell_mask(region, &field, i0, i1, j0, j1);
+    let inside = crate::cmd::cam::region_cell_mask(region, field, i0, i1, j0, j1);
     let mut mask = vec![false; nx * ny];
     let mut any = false;
     let mut any_inside = false;
     let mut all_open = true;
     for j in j0..j1 {
-        let y = -h / 2.0 + (j as f64 + 0.5) * ch;
+        let y0 = -h / 2.0 + (j as f64) * ch;
+        let y1 = y0 + ch;
         for i in i0..i1 {
-            let x = -w / 2.0 + (i as f64 + 0.5) * cw;
-            if !inside[j * nx + i] {
+            let x0 = -w / 2.0 + (i as f64) * cw;
+            let x1 = x0 + cw;
+            let cell = j * nx + i;
+            if !inside[cell] {
+                // R18-P0-05: Boundary-only cells whose box intersects `region` (e.g. a 0.20 mm
+                // uncut perimeter ring outside cleared `[-2, 2]^2`) MUST veto `all_open`!
+                if crate::cmd::cam_stock::region_overlaps_box_interior(region, x0, y0, x1, y1)
+                    && stock.conservative_depth_at_cell(cell) < floor
+                {
+                    all_open = false;
+                }
                 continue;
             }
             any_inside = true;
-            if stock.depth_at(x, y) >= floor {
-                mask[j * nx + i] = true;
+            if stock.conservative_depth_at_cell(cell) >= floor {
+                mask[cell] = true;
                 any = true;
             } else {
                 all_open = false;
@@ -9272,7 +10635,7 @@ pub(crate) fn stock_open_below(job_stock: [f64; 3], region: &Region, stock: &Sto
     if any_inside && all_open {
         return Some(region.clone());
     }
-    let loops = crate::cmd::cam_rest::outline(&mask, &field);
+    let loops = crate::cmd::cam_rest::outline(&mask, field);
     if loops.is_empty() {
         return None;
     }
@@ -9677,12 +11040,49 @@ fn choose_loads(job: &CamJob, wants: &[Want], cmd: &'static str) -> (Vec<Loading
 /// pass's, unchanged, so `needs_loading` names the smallest rack that cuts the part and the rest of
 /// the program is the one the bench already holds.
 fn keep_mounted(first: &Attempt, mut second: Attempt, wants: &[Want]) -> Attempt {
+    // R13-P0-01: Perform strict 1-to-1 stage-, depth-, allowance-, and finish-role-aware
+    // correspondence, preserving `second`'s unique IDs and parent/after links so a finishing pass
+    // can NEVER be overwritten by its own roughing pass (nor create duplicate IDs)!
+    let want_ids: std::collections::HashSet<String> = second
+        .ops
+        .iter()
+        .filter(|op| wants.iter().any(|w| matches_want(&op.target, w.loop_ordinal, w.through_centre)))
+        .map(|op| op.spec.id.clone())
+        .collect();
+    let mut used = vec![false; first.ops.len()];
     for op in second.ops.iter_mut() {
-        if wants.iter().any(|w| matches_want(&op.target, w.loop_ordinal, w.through_centre)) {
+        if want_ids.contains(&op.spec.id) {
             continue;
         }
-        if let Some(mounted) = first.ops.iter().find(|o| op_key(&o.spec) == op_key(&op.spec)) {
-            *op = mounted.clone();
+        // If this row is the finishing pass of a rougher that WAS improved by `wants`, keep the
+        // second pass's finishing row (so it stays coordinated with the new rougher cutter!).
+        if let Some(ref parent) = op.finishes
+            && want_ids.contains(parent)
+        {
+            continue;
+        }
+        let op_k = op_key(&op.spec);
+        let op_leave = op.spec.cut.stock_to_leave.unwrap_or(0.0);
+        let match_idx = first.ops.iter().enumerate().position(|(idx, cand)| {
+            !used[idx]
+                && op_key(&cand.spec) == op_k
+                && specs_geometry_equal(&cand.spec, &op.spec)
+                && cand.stage == op.stage
+                && cand.finishes.is_some() == op.finishes.is_some()
+                && (cand.spec.cut.stock_to_leave.unwrap_or(0.0) - op_leave).abs() <= 1e-4
+                && cand.spec.depth.zip(op.spec.depth).is_none_or(|(a, b)| (a - b).abs() <= 0.05)
+        });
+        if let Some(idx) = match_idx {
+            used[idx] = true;
+            let orig_id = op.spec.id.clone();
+            let orig_finishes = op.finishes.clone();
+            let orig_after = op.spec.after.clone();
+            let orig_setup = op.spec.setup;
+            *op = first.ops[idx].clone();
+            op.spec.id = orig_id;
+            op.finishes = orig_finishes;
+            op.spec.after = orig_after;
+            op.spec.setup = orig_setup;
         }
     }
     second
@@ -9785,7 +11185,7 @@ fn has_loop(target: &Target, ordinal: u64) -> bool {
         Target::Pocket { loops, .. } | Target::Drill { loops, .. } | Target::Bore { loops, .. } | Target::Finish { loops, .. } => loops.contains(&ordinal),
         Target::Engrave { loops, .. } => loops.contains(&ordinal),
         Target::Outline { loop_ordinal, .. } => *loop_ordinal == ordinal,
-        Target::Face { .. } | Target::Level { .. } | Target::Through { .. } => false,
+        Target::Face { .. } | Target::Level { .. } | Target::Through { .. } | Target::Deburr { .. } => false,
     }
 }
 
@@ -9866,8 +11266,8 @@ impl Plan {
         if total == 0 {
             return "nothing on this face needs cutting".to_string();
         }
-        let (mut face, mut drill, mut bore, mut pocket, mut finish, mut outline, mut level, mut through, mut engrave) =
-            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+        let (mut face, mut drill, mut bore, mut pocket, mut finish, mut outline, mut level, mut through, mut engrave, mut deburr) =
+            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
         for op in &self.ops {
             match op.target {
                 Target::Face { .. } => face += 1,
@@ -9880,6 +11280,7 @@ impl Plan {
                 Target::Level { .. } => level += 1,
                 Target::Through { .. } => through += 1,
                 Target::Engrave { .. } => engrave += 1,
+                Target::Deburr { .. } => deburr += 1,
             }
         }
         let mut parts: Vec<String> = Vec::new();
@@ -9922,6 +11323,12 @@ impl Plan {
                 "{through} hole{} right through the part, cut from this side to the part's own underside{}",
                 if through == 1 { "" } else { "s" },
                 if through == 1 { "" } else { "s" }
+            ));
+        }
+        if deburr > 0 {
+            parts.push(format!(
+                "{deburr} automatic edge-break / deburr pass{}",
+                if deburr == 1 { "" } else { "es" }
             ));
         }
         let priced = self.ops.iter().filter(|o| o.estimated).count();
@@ -10005,9 +11412,9 @@ impl Plan {
                     // half a millimetre.
                     depth: op.spec.depth.unwrap_or(match op.target {
                         Target::Face { skim, .. } => skim,
-                        // An engrave states its width, not a depth: the row reports the depth its
-                        // own cone reaches, so the sheet's number is the groove's.
-                        Target::Engrave { depth, .. } => depth,
+                        // An engrave or deburr states its width, not a depth: the row reports the
+                        // depth its own cutter reaches.
+                        Target::Engrave { depth, .. } | Target::Deburr { depth, .. } => depth,
                         _ => 0.0,
                     }),
                     stepdown: op.stepdown,
@@ -10115,7 +11522,7 @@ impl Plan {
                 }
             })
             .collect();
-        let est_seconds: f64 = self.ops.iter().filter(|o| o.state != "present").map(|o| o.est_seconds).sum();
+        let est_seconds: f64 = self.ops.iter().filter(|o| o.state == "proposed").map(|o| o.est_seconds).sum();
         CamPlanResult {
             body: self.body.clone(),
             setup: self.setup as u64,
@@ -10277,6 +11684,18 @@ impl PlanOp {
                 width,
                 depth,
                 self.surface_clause(*depth)
+            ),
+            Target::Deburr { edges, width, depth, levels, dihedral_min, dihedral_max, .. } => format!(
+                "auto-deburr breaks {} sharp cut edge{} ({}) across {} elevation level{} (dihedral {:.0}°..{:.0}°) with a {:.3} mm bevel ({:.3} mm deep) using {tool}",
+                edges.len(),
+                if edges.len() == 1 { "" } else { "s" },
+                edges.join(", "),
+                levels,
+                if *levels == 1 { "" } else { "s" },
+                dihedral_min,
+                dihedral_max,
+                width,
+                depth,
             ),
             Target::Bore { loops, holes, depth, through, helix } => {
                 let (fx, fy) = (plan.frame_centre[0], plan.frame_centre[1]);
@@ -10574,8 +11993,22 @@ fn narrowest_mill(job: &CamJob) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
+/// Widest milling cutter suitable for flat facing: strictly prefers `Flat` (zero floor scallops)
+/// over `Bull` over `Ball`, widest first within each tier.
 fn widest_mill(job: &CamJob) -> Option<&JobTool> {
-    mills_widest_first(job).into_iter().next()
+    let mut out = mills_widest_first(job);
+    out.sort_by(|a, b| {
+        let rank = |k: cam_core::ToolType| match k {
+            cam_core::ToolType::Flat => 0u8,
+            cam_core::ToolType::Bull => 1u8,
+            _ => 2u8,
+        };
+        rank(a.tool.kind)
+            .cmp(&rank(b.tool.kind))
+            .then_with(|| b.tool.diameter.total_cmp(&a.tool.diameter))
+            .then_with(|| a.number.cmp(&b.number))
+    });
+    out.into_iter().next()
 }
 
 /// The cutter on the shelf that would clear this pocket in materially less path than the mounted
@@ -10964,6 +12397,7 @@ fn wanted_finisher(rough: &JobTool, inner: f64) -> String {
 #[allow(clippy::too_many_arguments)]
 fn plan_finish(
     job: &CamJob,
+    rough_spec: &CamOperation,
     ordinal: u64,
     depth: f64,
     through: bool,
@@ -10975,12 +12409,25 @@ fn plan_finish(
     cmd: &'static str,
     rough_id: &str,
 ) -> std::result::Result<PlanOp, String> {
+    let rough_region = rough_spec.region.as_ref().map_or_else(
+        || CamRegion { loops: vec![ordinal], polygon: Vec::new(), sketch: None, column: false, silhouette: false },
+        |r| {
+            let mut reg = r.clone();
+            if reg.loops.is_empty() {
+                reg.loops = vec![ordinal];
+            }
+            reg
+        },
+    );
     let probe = CamOperation {
         // A row of its own, named after the pass it finishes: `plan-2-pocket-finish` reads in the
         // job, the sheet and the program as the second half of `plan-2-pocket`.
         id: format!("{rough_id}-finish"),
         op: "pocket".to_string(),
-        region: Some(CamRegion { loops: vec![ordinal], polygon: Vec::new(), sketch: None, column: false, silhouette: false }),
+        setup: rough_spec.setup,
+        face: rough_spec.face,
+        after: Some(rough_id.to_string()),
+        region: Some(rough_region),
         depth: Some(depth),
         cut: solidcraft_doc::cam::CamOverrides { stock_to_leave: Some(0.0), ..Default::default() },
         ..CamOperation::default()
@@ -11002,7 +12449,15 @@ fn plan_finish(
             2
         }
     };
-    candidates.sort_by(|a, b| rank(a).cmp(&rank(b)).then(b.tool.diameter.total_cmp(&a.tool.diameter)).then(a.number.cmp(&b.number)));
+    let fin_pin = pinned_for_stage(job, &probe, PinStage::Finish).filter(|&slot| slot != rough.number);
+    candidates.sort_by(|a, b| {
+        let pa = if fin_pin == Some(a.number) { 0 } else { 1 };
+        let pb = if fin_pin == Some(b.number) { 0 } else { 1 };
+        pa.cmp(&pb)
+            .then_with(|| rank(a).cmp(&rank(b)))
+            .then_with(|| b.tool.diameter.total_cmp(&a.tool.diameter))
+            .then_with(|| a.number.cmp(&b.number))
+    });
     let mut refused: Vec<String> = Vec::new();
     for tool in candidates {
         // The finishing cutter's own light engagement, not the rougher's: this pass exists to land
@@ -11011,9 +12466,11 @@ fn plan_finish(
         // preset knows the material, and a plastic that wants 0.45 mm does not get 1.27.
         let light = tool.tool.diameter * FINISH_STEPOVER;
         let preset = tool.settings.stepover;
+        let fin_tool_source = if fin_pin == Some(tool.number) { "operator" } else { "plan" };
         let spec = CamOperation {
             id: probe.id.clone(),
             tool: Some(tool.number),
+            tool_source: fin_tool_source.to_string(),
             cut: solidcraft_doc::cam::CamOverrides {
                 stock_to_leave: Some(0.0),
                 stepover: Some(if preset > 1e-9 { light.min(preset) } else { light }),
@@ -11047,7 +12504,7 @@ fn plan_finish(
                     spec,
                     target: Target::Finish { loops: vec![ordinal], area: m.area, depth, through, leave },
                     surface: 0.0,
-                    tool_source: "plan",
+                    tool_source: fin_tool_source,
                     tool_name: tool.name.clone(),
                     tool_diameter: tool.tool.diameter,
                     rpm: numbers.rpm.unwrap_or(0.0),
@@ -11111,6 +12568,7 @@ fn plan_finish(
 #[allow(clippy::too_many_arguments)]
 fn sequence(
     job: &CamJob,
+    rough_spec: &CamOperation,
     ordinal: u64,
     depth: f64,
     through: bool,
@@ -11125,7 +12583,7 @@ fn sequence(
     if allowance.mm <= 1e-9 {
         return ("single", 0.0, None, Some(format!("this pass takes the wall to size — {}", allowance.why)));
     }
-    match plan_finish(job, ordinal, depth, through, inner, rough, allowance.mm, with_alternatives, stock, cmd, rough_id) {
+    match plan_finish(job, rough_spec, ordinal, depth, through, inner, rough, allowance.mm, with_alternatives, stock, cmd, rough_id) {
         Ok(finish) => (
             "rough",
             allowance.mm,
@@ -11189,32 +12647,623 @@ fn short(text: &str) -> String {
 ///
 /// An operator's choice is kept across a replan: once they have said "I want T2 on that pocket",
 /// the planner re-derives around it and never quietly puts its own cutter back.
-fn pinned(job: &CamJob, spec: &CamOperation) -> Option<i64> {
-    let key = op_key(spec);
+/// R12-P0-07: Directional material-coverage predicate.
+///
+/// An existing committed operation `existing` satisfies proposed `candidate` iff:
+/// 1. They target the same geometric feature (`op_key` matches),
+/// 2. `existing` leaves no more radial stock than `candidate` demands (`exist_leave <= cand_leave + 1e-4`),
+///    so a completed finish pass (`0.0 mm`) covers an earlier roughing pass (`0.25 mm`), whereas a
+///    roughing pass leaving wall allowance NEVER falsely marks the finishing pass as `"present"`, and
+/// 3. For depth-specified cuts (e.g. pockets), when both specify an explicit floor depth, `existing`
+///    reaches at least `candidate`'s depth (`exist_depth + 0.05 >= cand_depth`), so a shallower
+///    committed pocket never masks a deeper pocket request on the same loop.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PinStage {
+    Any,
+    Rough,
+    Finish,
+}
+
+fn is_finish_spec(o: &CamOperation) -> bool {
+    (o.after.is_some() || o.id.ends_with("-finish")) && o.cut.stock_to_leave.unwrap_or(0.0) <= 1e-4
+}
+
+/// R13-P0-06: Complete directional material-coverage predicate across ALL operation kinds.
+///
+/// An existing committed operation `existing` satisfies proposed `candidate` iff:
+/// 1. They target the same geometric feature (`op_key` matches — including canonical stated hole
+///    groups, polygon geometry, sketch IDs, loops, edge targets, and bevel widths),
+/// 2. `existing` leaves no more radial stock than `candidate` demands (`exist_leave <= cand_leave + 1e-4`),
+/// 3. For EVERY depth-bearing operation (`pocket`, `drill`, `bore`, `contour`, `adaptive`, `trace`,
+///    `face`, `rest`), whenever `candidate.depth` is specified, `existing` demonstrates depth
+///    `>= cand_depth - 0.05` (via explicit `existing.depth` or actual executed `-op.min_z()` in
+///    `job.operations`), so a shallower drill/bore/pocket/contour NEVER masks a deeper request!
+/// Compute wrapped sorted merged arc-length retained-material intervals in `[0, total]` for a
+/// holding-tab configuration on a loop of perimeter `total` mm (matching `contour::tab_spans`).
+fn wrapped_tab_intervals(t: &solidcraft_doc::cam::CamTabs, total: f64) -> Vec<(f64, f64)> {
+    if total <= 1e-6 || t.count == 0 || t.width <= 1e-6 {
+        return Vec::new();
+    }
+    let half = t.width * 0.5;
+    if t.width >= total {
+        return vec![(0.0, total)];
+    }
+    let first = (t.start_deg / 360.0) * total;
+    let count = usize::try_from(t.count).unwrap_or(0).min(1024);
+    let mut raw: Vec<(f64, f64)> = Vec::with_capacity(count * 2);
+    for i in 0..count {
+        #[allow(clippy::cast_precision_loss)]
+        let centre = (first + (i as f64) * total / (count as f64)).rem_euclid(total);
+        let a = centre - half;
+        let b = centre + half;
+        if a < 0.0 {
+            raw.push((0.0, b.min(total)));
+            raw.push(((a + total).max(0.0), total));
+        } else if b > total {
+            raw.push((a.max(0.0), total));
+            raw.push((0.0, (b - total).min(total)));
+        } else {
+            raw.push((a, b));
+        }
+    }
+    raw.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(raw.len());
+    for (a, b) in raw {
+        if b - a <= 1e-9 {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && a <= last.1 + 1e-6
+        {
+            last.1 = last.1.max(b);
+        } else {
+            merged.push((a, b));
+        }
+    }
+    merged
+}
+
+/// Resolve the physical contour loop perimeter(s) for `spec` from `job` so tab retained-material
+/// masks can be compared in exact arc-length millimetres (R15-P1-01).
+fn contour_perimeters_for(job: &CamJob, spec: &CamOperation) -> Vec<f64> {
+    let ring_len = |pts: &[P2]| -> f64 {
+        let n = pts.len();
+        if n < 2 {
+            return 0.0;
+        }
+        (0..n).map(|i| pts[i].dist(pts[(i + 1) % n])).sum()
+    };
+    let mut out = Vec::new();
+    if let Some(reg) = spec.region.as_ref() {
+        if reg.silhouette {
+            for lp in job.outer.loops() {
+                let len = ring_len(lp);
+                if len > 1e-6 {
+                    out.push(len);
+                }
+            }
+            return out;
+        }
+        if !reg.polygon.is_empty() {
+            let pts: Vec<P2> = reg.polygon.iter().map(|&[x, y]| P2::new(x, y)).collect();
+            let len = ring_len(&pts);
+            if len > 1e-6 {
+                out.push(len);
+            }
+            return out;
+        }
+        if !reg.loops.is_empty() {
+            for &ord in &reg.loops {
+                if let Some(idx) = usize::try_from(ord).ok().and_then(|i| i.checked_sub(1))
+                    && let Some(pts) = job.loops.loop_at(idx)
+                {
+                    let len = ring_len(pts);
+                    if len > 1e-6 {
+                        out.push(len);
+                    }
+                }
+            }
+            return out;
+        }
+    }
+    if spec.face.is_none() || spec.face == Some(job.face as u64) {
+        for lp in job.outer.loops() {
+            let len = ring_len(lp);
+            if len > 1e-6 {
+                out.push(len);
+            }
+        }
+    }
+    out
+}
+
+fn tabs_mask_contained(
+    job: &CamJob,
+    candidate: &CamOperation,
+    et: &solidcraft_doc::cam::CamTabs,
+    ct: &solidcraft_doc::cam::CamTabs,
+) -> bool {
+    // R15-P1-01: Strict height containment (zero 0.05 mm excess slack).
+    if et.height > ct.height + 1e-4 {
+        return false;
+    }
+    let perims = contour_perimeters_for(job, candidate);
+    if perims.is_empty() {
+        // Fallback when loop perimeter cannot be resolved: require exact match within 1e-4.
+        let d_deg = (et.start_deg - ct.start_deg).rem_euclid(360.0);
+        let ang_diff = d_deg.min(360.0 - d_deg);
+        return et.count == ct.count && et.width <= ct.width + 1e-4 && ang_diff <= 1e-4;
+    }
+    // Every retained arc-length bridge `[ea, eb]` left by `existing` MUST lie completely inside
+    // some permitted bridge `[ca, cb]` of `candidate` (within `1e-4 mm` numerical epsilon) on
+    // EVERY loop perimeter!
+    for total in perims {
+        let e_spans = wrapped_tab_intervals(et, total);
+        let c_spans = wrapped_tab_intervals(ct, total);
+        for (ea, eb) in e_spans {
+            let covered = c_spans.iter().any(|&(ca, cb)| ca - 1e-4 <= ea && eb <= cb + 1e-4);
+            if !covered {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Exact cyclic + orientation-invariant polygon comparison within `tol_mm` (R16-P1-04).
+fn exact_polygons_match(a: &[[f64; 2]], b: &[[f64; 2]], tol_mm: f64) -> bool {
+    let clean = |pts: &[[f64; 2]]| -> Vec<[f64; 2]> {
+        let mut out: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
+        for &p in pts {
+            if out.last().is_none_or(|q| (p[0] - q[0]).hypot(p[1] - q[1]) > 1e-6) {
+                out.push(p);
+            }
+        }
+        if out.len() > 1
+            && (out[0][0] - out[out.len() - 1][0]).hypot(out[0][1] - out[out.len() - 1][1]) <= 1e-6
+        {
+            out.pop();
+        }
+        out
+    };
+    let pa = clean(a);
+    let pb = clean(b);
+    let n = pa.len();
+    if n != pb.len() {
+        return false;
+    }
+    if n == 0 {
+        return true;
+    }
+    for shift in 0..n {
+        if (0..n).all(|i| {
+            let qa = pa[i];
+            let qb = pb[(i + shift) % n];
+            (qa[0] - qb[0]).hypot(qa[1] - qb[1]) <= tol_mm
+        }) {
+            return true;
+        }
+        if (0..n).all(|i| {
+            let qa = pa[i];
+            let qb = pb[(shift + n - i) % n];
+            (qa[0] - qb[0]).hypot(qa[1] - qb[1]) <= tol_mm
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Exact order-independent hole-set comparison within `tol_mm` (R16-P1-04).
+fn exact_holes_match(
+    a: &[solidcraft_doc::cam::CamHolePoint],
+    b: &[solidcraft_doc::cam::CamHolePoint],
+    tol_mm: f64,
+) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut used = vec![false; b.len()];
+    for ha in a {
+        let Some(pos) = b.iter().enumerate().position(|(j, hb)| {
+            !used[j]
+                && (ha.at[0] - hb.at[0]).hypot(ha.at[1] - hb.at[1]) <= tol_mm
+                && (ha.diameter - hb.diameter).abs() <= tol_mm
+        }) else {
+            return false;
+        };
+        used[pos] = true;
+    }
+    true
+}
+
+/// Exact authored trace-path comparison within `tol_mm` (R16-P1-04).
+fn exact_paths_match(
+    a: &[solidcraft_doc::cam::CamPathPiece],
+    b: &[solidcraft_doc::cam::CamPathPiece],
+    tol_mm: f64,
+) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).all(|(sa, sb)| match (sa, sb) {
+        (
+            solidcraft_doc::cam::CamPathPiece::Line { from: fa, to: ta },
+            solidcraft_doc::cam::CamPathPiece::Line { from: fb, to: tb },
+        ) => (fa[0] - fb[0]).hypot(fa[1] - fb[1]) <= tol_mm && (ta[0] - tb[0]).hypot(ta[1] - tb[1]) <= tol_mm,
+        (
+            solidcraft_doc::cam::CamPathPiece::Arc { centre: ca, radius: ra, start_deg: sa0, sweep_deg: swa },
+            solidcraft_doc::cam::CamPathPiece::Arc { centre: cb, radius: rb, start_deg: sb0, sweep_deg: swb },
+        ) => {
+            (ca[0] - cb[0]).hypot(ca[1] - cb[1]) <= tol_mm
+                && (ra - rb).abs() <= tol_mm
+                && (sa0 - sb0).abs() <= 0.01
+                && (swa - swb).abs() <= 0.01
+        }
+        _ => false,
+    })
+}
+
+fn op_key_for(job: &CamJob, spec: &CamOperation) -> (u8, String, Option<u64>, Vec<u64>, String) {
+    let mut k = op_key(spec);
+    if k.1 == "contour" {
+        let side_word = match crate::cmd::cam::plan::effective_contour_side(job, spec) {
+            Some(cam_core::ops::contour::Side::Outside) => "outside",
+            Some(cam_core::ops::contour::Side::Inside) => "inside",
+            None => "unresolved",
+        };
+        k.4 = k.4.replace(":side=implicit", &format!(":side={side_word}"));
+    }
+    k
+}
+
+/// Required facing footprint for `setup` derived strictly from the job's part/blank geometry
+/// (NEVER from a prior operation's own clipped segments!).
+///
+/// R26-P0-04 coordinate contract:
+/// - When `is_setup_view` is `true`, `job` is ALREADY the setup-local view returned by
+///   `plan_view_of` (whose `job.region` is ALREADY transformed into setup `setup`'s frame!), so
+///   flat setups use `job.region` directly without double-mirroring and rotary setups clip
+///   `job.region` directly against `blank_bounds_at(a)`.
+/// - When `is_setup_view` is `false`, `job` is the canonical setup-0 `CamJob`, so flat `setup > 0`
+///   mirrors `job.region` ONCE into setup `setup`'s frame.
+/// R27-P1-04: Unified facing residual tolerance shared across eligibility, coverage, and diagnostics.
+const FACE_RESIDUAL_TOL_MM: f64 = 0.015;
+
+fn required_face_region(job: &CamJob, setup: u8, is_setup_view: bool) -> Region {
+    if job.is_rotary() {
+        let a = job.setup.index_of(usize::from(setup));
+        let bb = job.blank_bounds_at(a);
+        let blank_reg = Region::rect(bb);
+        if is_setup_view {
+            if let Ok(clipped) = job.region.intersection(&blank_reg)
+                && clipped.area().abs() > 1e-4
+            {
+                return clipped;
+            }
+        }
+        let (x0, x1) = job.region.bounds().map_or((bb.min.x, bb.max.x), |rb| {
+            let lx = rb.min.x.max(bb.min.x);
+            let rx = rb.max.x.min(bb.max.x);
+            if rx > lx + 1e-3 { (lx, rx) } else { (bb.min.x, bb.max.x) }
+        });
+        let a_mod = a.rem_euclid(180.0);
+        if a_mod <= 1e-3 || (180.0 - a_mod) <= 1e-3 {
+            if let Ok(clipped) = job.region.intersection(&blank_reg)
+                && clipped.area().abs() > 1e-4
+            {
+                return clipped;
+            }
+        }
+        let rad = a.to_radians();
+        let half_py = 0.5 * (job.part_size[1] * rad.cos().abs() + job.part_size[2] * rad.sin().abs());
+        let cy = 0.5 * (bb.min.y + bb.max.y);
+        let y0 = (cy - half_py).max(bb.min.y);
+        let y1 = (cy + half_py).min(bb.max.y);
+        if y1 > y0 + 1e-3 {
+            return Region::new(vec![vec![
+                P2::new(x0, y0),
+                P2::new(x1, y0),
+                P2::new(x1, y1),
+                P2::new(x0, y1),
+            ]]);
+        }
+        return blank_reg;
+    }
+    if setup > 0 && !is_setup_view {
+        let placement = job.setup.placement(usize::from(setup));
+        let (mx, my) = crate::cmd::cam_flip::stock_axes(&job.frame, job.stock.size[2], placement.mirrors_y());
+        if mx || my {
+            let flip_w = mx ^ my;
+            return Region::new(
+                job.region
+                    .loops()
+                    .iter()
+                    .map(|lp| {
+                        let mut pts: Vec<P2> = lp
+                            .iter()
+                            .map(|pt| P2::new(if mx { -pt.x } else { pt.x }, if my { -pt.y } else { pt.y }))
+                            .collect();
+                        if flip_w {
+                            pts.reverse();
+                        }
+                        pts
+                    })
+                    .collect(),
+            );
+        }
+    }
+    job.region.clone()
+}
+
+fn spec_covered_by(job: &CamJob, candidate: &CamOperation, existing: &CamOperation) -> bool {
+    spec_covered_by_with_stock(job, candidate, existing, None, false)
+}
+
+fn spec_covered_by_with_stock(
+    job: &CamJob,
+    candidate: &CamOperation,
+    existing: &CamOperation,
+    live_stock: Option<&StockModel>,
+    is_setup_view: bool,
+) -> bool {
+    let kind = candidate.op.trim().to_ascii_lowercase();
+    if kind == "contour" {
+        let Some(c_side) = crate::cmd::cam::plan::effective_contour_side(job, candidate) else {
+            return false;
+        };
+        let Some(e_side) = crate::cmd::cam::plan::effective_contour_side(job, existing) else {
+            return false;
+        };
+        if c_side != e_side {
+            return false;
+        }
+    }
+    if op_key_for(job, existing) != op_key_for(job, candidate) {
+        return false;
+    }
+    // R16-P1-04 & R17-P1-02: Verify exact geometry & region semantics via shared predicate.
+    if !specs_geometry_equal(candidate, existing) {
+        return false;
+    }
+    let cand_leave = candidate.cut.stock_to_leave.unwrap_or(0.0).max(0.0);
+    let exist_leave = existing.cut.stock_to_leave.unwrap_or(0.0).max(0.0);
+    if exist_leave > cand_leave + 1e-4 {
+        return false;
+    }
+    // R23-P0-06 & R24-P0-04: Facing operations encode removal depth in `skim` (leaving `depth: None`).
+    // Compare absolute removal floor depths AND, for non-flat (Bull/Ball/Cone), keep-out-clipped,
+    // or rotary facing passes, verify actual swept floor coverage across `job.region` so a Bull
+    // facing pass that leaves corner-radius scallops NEVER suppresses an unfinished flat skim!
+    if kind == "face" {
+        let a = job.setup.index_of(usize::from(candidate.setup));
+        // R30-P2-01: Resolve required and existing facing depths from actual overstock / authoritative
+        // motion (NEVER `job.allowance` fallback!).
+        let resolve_face_depth = |op_spec: &CamOperation| -> Option<f64> {
+            let a = job.setup.index_of(usize::from(op_spec.setup));
+            let from = if job.is_rotary() { job.blank_top_at(a) } else { 0.0 };
+            if let Some(s) = op_spec.skim.or(op_spec.depth).filter(|v| v.is_finite() && *v > 0.0) {
+                return Some((-from + s).abs());
+            }
+            if !job.is_rotary() {
+                let seat = crate::cmd::cam::part_offset_of(job, op_spec.setup).get(2).copied().unwrap_or(0.0);
+                let avail = job.stock.size[2] - job.part_size[2] - seat;
+                return (avail.is_finite() && avail > 0.0).then_some(avail);
+            }
+            None
+        };
+        let Some(required_depth) = resolve_face_depth(candidate) else {
+            return false;
+        };
+        let existing_op = job.operations.iter().find(|op| op.id == existing.id);
+        let existing_depth = existing_op
+            .map(|op| -op.min_z())
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .or_else(|| resolve_face_depth(existing));
+        match existing_depth {
+            Some(ed) if ed + 1e-4 >= required_depth => {}
+            _ => return false,
+        }
+        let existing_tool = job
+            .placement
+            .get(existing.id.as_str())
+            .and_then(|pl| job.tool_for(Some(pl.tool)))
+            .or_else(|| job.tool_for(existing.tool));
+        let non_flat = existing_tool.is_some_and(|t| {
+            !matches!(
+                crate::cmd::cam_field::Tip::of(&t.tool),
+                crate::cmd::cam_field::Tip::Flat
+            )
+        });
+        // R25-P0-04: Require swept physical floor verification on ALL non-flat, rotary, AND keep-out
+        // setups against the REQUIRED setup footprint derived from `job` (never `op_ran.segments`!).
+        if non_flat || job.is_rotary() || !job.setup.keepouts.is_empty() {
+            let Some(op_ran) = existing_op else {
+                return false;
+            };
+            let Some(tool_ran) = existing_tool else {
+                return false;
+            };
+            let r = tool_ran.tool.radius();
+            if !r.is_finite() || r <= 0.0 || op_ran.segments.is_empty() {
+                return false;
+            }
+            let check_region = required_face_region(job, candidate.setup, is_setup_view);
+            let highest = if let Some(ls) = live_stock {
+                ls.highest_surface_in(&check_region)
+            } else {
+                let tip = crate::cmd::cam_field::Tip::of(&tool_ran.tool);
+                let mut probe = StockModel::blank_of(job, a);
+                probe.cut_operation(&op_ran.segments, r, tip);
+                probe.highest_surface_in(&check_region)
+            };
+            // `highest_surface_in` returns Z (negative down from 0), so cut depth = `-highest`.
+            if !highest.is_finite() || (-highest) + FACE_RESIDUAL_TOL_MM < required_depth {
+                return false;
+            }
+        }
+    }
+    let depth_bearing = matches!(
+        kind.as_str(),
+        "pocket" | "drill" | "bore" | "contour" | "adaptive" | "trace" | "face" | "rest"
+    );
+    if depth_bearing && let Some(cd) = candidate.depth {
+        let effective_ed = existing.depth.or_else(|| {
+            job.operations
+                .iter()
+                .find(|op| op.id == existing.id)
+                .map(|op| -op.min_z())
+                .filter(|d| d.is_finite())
+        });
+        // R16-P0-05: For through-cuts (`cd >= stock_z - 1e-3`), require physical breakthrough within
+        // numerical epsilon `1e-4 mm` so a 9.96 mm drill NEVER marks a 10.00 mm through-drill present!
+        let stock_z = job.stock_envelope()[2];
+        let is_through = stock_z > 1e-4 && cd >= stock_z - 1e-3;
+        let depth_tol = if is_through { 1e-4 } else { 0.05 };
+        match effective_ed {
+            Some(ed) if ed + depth_tol >= cd => {}
+            _ => return false,
+        }
+    }
+    // R14-P0-06 & R15-P1-01: Physical tab retained-material mask containment — every bridge left
+    // standing by `existing` must lie physically inside the bridges permitted by `candidate`!
+    if kind == "contour" {
+        let exist_tabs = existing
+            .tabs
+            .as_ref()
+            .filter(|t| t.count > 0 && t.width > 1e-4 && t.height > 1e-4);
+        let cand_tabs = candidate
+            .tabs
+            .as_ref()
+            .filter(|t| t.count > 0 && t.width > 1e-4 && t.height > 1e-4);
+        match (exist_tabs, cand_tabs) {
+            (Some(_), None) => return false,
+            (Some(et), Some(ct)) => {
+                if !tabs_mask_contained(job, candidate, et, ct) {
+                    return false;
+                }
+            }
+            (None, _) => {}
+        }
+    }
+    true
+}
+
+/// R17-P1-02: Single authoritative exact geometry identity predicate shared by `spec_covered_by`,
+/// `pinned_for_stage`, `keep_mounted`, and `propose_auto_deburr` so 0.10 mm quantized `op_key`
+/// buckets are NEVER treated as geometric equality on sub-0.10 mm displaced polygons/holes/paths!
+pub(crate) fn specs_geometry_equal(a: &CamOperation, b: &CamOperation) -> bool {
+    let a_col = a.region.as_ref().is_some_and(|r| r.column);
+    let b_col = b.region.as_ref().is_some_and(|r| r.column);
+    if a_col != b_col {
+        return false;
+    }
+    let a_poly = a.region.as_ref().map_or(&[][..], |r| r.polygon.as_slice());
+    let b_poly = b.region.as_ref().map_or(&[][..], |r| r.polygon.as_slice());
+    if (!a_poly.is_empty() || !b_poly.is_empty()) && !exact_polygons_match(a_poly, b_poly, 1e-3) {
+        return false;
+    }
+    if (!a.holes.is_empty() || !b.holes.is_empty()) && !exact_holes_match(&a.holes, &b.holes, 1e-3) {
+        return false;
+    }
+    if (!a.path.is_empty() || !b.path.is_empty()) && !exact_paths_match(&a.path, &b.path, 1e-3) {
+        return false;
+    }
+    true
+}
+
+fn pinned_for_stage(job: &CamJob, spec: &CamOperation, stage: PinStage) -> Option<i64> {
+    let key = op_key_for(job, spec);
     job.setup
         .operations
         .iter()
-        .find(|o| op_key(o) == key && o.tool_source == "operator")
+        .find(|o| {
+            !job.declined_ids.contains(&o.id)
+                && op_key_for(job, o) == key
+                && specs_geometry_equal(spec, o)
+                && o.tool_source == "operator"
+                && match stage {
+                    PinStage::Any => true,
+                    PinStage::Rough => !is_finish_spec(o),
+                    PinStage::Finish => is_finish_spec(o),
+                }
+        })
         .and_then(|o| o.tool)
         .filter(|slot| job.tools.iter().any(|t| t.number == *slot))
 }
 
-/// `proposed` unless the job already holds an operation for the same feature.
+fn pinned(job: &CamJob, spec: &CamOperation) -> Option<i64> {
+    pinned_for_stage(job, spec, PinStage::Any)
+}
+
+/// `proposed` unless the job already holds an active (non-declined) operation that satisfies this
+/// feature (including wall allowance, hole group coordinates, and effective depth coverage).
 fn state_of(job: &CamJob, spec: &CamOperation) -> &'static str {
-    let key = op_key(spec);
-    if job.setup.operations.iter().any(|o| op_key(o) == key) { "present" } else { "proposed" }
+    state_of_with_stock(job, spec, None, false)
+}
+
+fn state_of_with_stock(
+    job: &CamJob,
+    spec: &CamOperation,
+    live_stock: Option<&StockModel>,
+    is_setup_view: bool,
+) -> &'static str {
+    if job
+        .setup
+        .operations
+        .iter()
+        .any(|o| !job.declined_ids.contains(&o.id) && spec_covered_by_with_stock(job, spec, o, live_stock, is_setup_view))
+    {
+        "present"
+    } else {
+        "proposed"
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn cached_outline_is_tabless(plan: &Plan, op_id: &str) -> Option<bool> {
+    plan.ops.iter().find(|o| o.spec.id == op_id).and_then(|o| match &o.target {
+        Target::Outline { tabs: None, .. } => Some(true),
+        Target::Outline { tabs: Some(t), .. } => Some(t.count == 0 || t.width <= 0.0),
+        _ => None,
+    })
+}
+
+/// R27-P2-02: Verify `cached_outline_is_tabless` distinguishes a tabbed outline ID and a tabless
+/// outline ID inside the SAME `Plan` (never blindly inspecting only the first `Target::Outline`!).
+#[cfg(test)]
+pub(crate) fn assert_two_outline_tabless_lookup(template: &Plan) {
+    let base_op = template.ops.iter().find(|o| matches!(o.target, Target::Outline { .. })).expect("template outline op");
+    let mut tabbed = base_op.clone();
+    tabbed.spec.id = "outline-tabbed".to_string();
+    if let Target::Outline { ref mut tabs, .. } = tabbed.target {
+        *tabs = Some(solidcraft_doc::cam::CamTabs { count: 4, width: 4.0, height: 1.5, start_deg: 0.0 });
+    }
+    let mut tabless = base_op.clone();
+    tabless.spec.id = "outline-tabless".to_string();
+    if let Target::Outline { ref mut tabs, .. } = tabless.target {
+        *tabs = None;
+    }
+    let mut two = template.clone();
+    two.ops = vec![tabbed, tabless];
+    assert_eq!(cached_outline_is_tabless(&two, "outline-tabbed"), Some(false));
+    assert_eq!(cached_outline_is_tabless(&two, "outline-tabless"), Some(true));
+    assert_eq!(cached_outline_is_tabless(&two, "missing-outline"), None);
+}
+
+#[cfg(test)]
+pub(crate) fn state_of_for_test(job: &CamJob, spec: &CamOperation) -> &'static str {
+    state_of(job, spec)
 }
 
 /// **The operation that already covers this feature**, when the job holds one: the job's own id
 /// for it, which for an operation the operator added by hand is his name and not the plan's.
-///
-/// The ledger names an operation so the operator can find it — in `cam.job`, on the Toolpaths list,
-/// in a note he wrote. A `present` entry that named the proposer's id (`plan-2-pocket`) would point
-/// at a row the job does not hold: the level would read as covered and the operation it credited
-/// would not exist. [`state_of`] answers whether; this answers which.
 fn covered_by(job: &CamJob, spec: &CamOperation) -> Option<String> {
-    let key = op_key(spec);
-    job.setup.operations.iter().find(|o| op_key(o) == key).map(|o| o.id.clone())
+    job.setup
+        .operations
+        .iter()
+        .find(|o| !job.declined_ids.contains(&o.id) && spec_covered_by(job, spec, o))
+        .map(|o| o.id.clone())
 }
 
 /// What makes two operations "the same feature": the **setup** it runs in, the kind, the **face** it
@@ -11228,30 +13277,187 @@ fn covered_by(job: &CamJob, spec: &CamOperation) -> Option<String> {
 /// operator could never plan the release cut the first setup's advisory tells him to make. The face
 /// is part of it because a level pocket names no loop: two of them on two different shelves are the
 /// same `pocket` with no loops, and without the face the second would read as "already in the job".
+/// Canonical quantized closed-loop signature normalized across cyclic vertex shifts and
+/// forward/reverse winding, distinguishing reflected/rotated shapes with identical area/bbox.
+fn canonical_rim_signature(rim: &[[f64; 2]]) -> String {
+    if rim.is_empty() {
+        return String::new();
+    }
+    let mut pts: Vec<(i64, i64)> = rim
+        .iter()
+        .map(|p| ((p[0] * 10.0).round() as i64, (p[1] * 10.0).round() as i64))
+        .collect();
+    // Deduplicate adjacent identical quantized vertices and closing duplicate.
+    pts.dedup();
+    if pts.len() > 1 && pts.first() == pts.last() {
+        pts.pop();
+    }
+    if pts.is_empty() {
+        return String::new();
+    }
+    // Linear-time Booth minimal cyclic rotation (O(N), zero quadratic copying).
+    let best_cyclic = |seq: &[(i64, i64)]| -> Vec<(i64, i64)> {
+        let n = seq.len();
+        if n <= 1 {
+            return seq.to_vec();
+        }
+        let mut f = vec![usize::MAX; 2 * n];
+        let mut k = 0usize;
+        for j in 1..(2 * n) {
+            let sj = seq[j % n];
+            let mut i = f[j - k - 1];
+            while i != usize::MAX && sj != seq[(k + i + 1) % n] {
+                if sj < seq[(k + i + 1) % n] {
+                    k = j - i - 1;
+                }
+                i = f[i];
+            }
+            if sj != seq[(k + i.wrapping_add(1)) % n] {
+                if sj < seq[k % n] {
+                    k = j;
+                }
+                f[j - k] = usize::MAX;
+            } else {
+                f[j - k] = i.wrapping_add(1);
+            }
+        }
+        let start = k % n;
+        let mut rot = Vec::with_capacity(n);
+        rot.extend_from_slice(&seq[start..]);
+        rot.extend_from_slice(&seq[..start]);
+        rot
+    };
+    let fwd = best_cyclic(&pts);
+    let mut rev_pts = pts;
+    rev_pts.reverse();
+    let rev = best_cyclic(&rev_pts);
+    let chosen = if fwd <= rev { fwd } else { rev };
+    let mut out = String::new();
+    for (k, (x, y)) in chosen.iter().enumerate() {
+        if k > 0 {
+            out.push('|');
+        }
+        out.push_str(&format!("{x},{y}"));
+    }
+    out
+}
+
 fn op_key(spec: &CamOperation) -> (u8, String, Option<u64>, Vec<u64>, String) {
     // **The form of the region is part of the feature.** A `contour` round the part's own ring and a
     // `contour` round the whole face both name no loops, and they are not the same cut: without a
     // word for the silhouette here, accepting a release row would tell the planner the face was
     // already covered.
-    let form = spec.region.as_ref().map_or("", |r| {
+    let form = spec.region.as_ref().map_or_else(String::new, |r| {
         if r.silhouette {
-            "silhouette"
-        } else if r.sketch.is_some() {
-            "sketch"
+            "silhouette".to_string()
+        } else if let Some(sk) = r.sketch {
+            format!("sketch={sk}")
         } else if !r.polygon.is_empty() {
-            "polygon"
+            format!("polygon={}", canonical_rim_signature(&r.polygon))
         } else {
-            "loops"
+            "loops".to_string()
         }
     });
+    let holes_sig = if !spec.holes.is_empty() {
+        let mut pts: Vec<(i64, i64, i64)> = spec
+            .holes
+            .iter()
+            .map(|h| {
+                (
+                    (h.at[0] * 100.0).round() as i64,
+                    (h.at[1] * 100.0).round() as i64,
+                    (h.diameter * 1000.0).round() as i64,
+                )
+            })
+            .collect();
+        pts.sort_unstable();
+        let mut s = String::from(":holes=");
+        for (k, (x, y, d)) in pts.iter().enumerate() {
+            if k > 0 {
+                s.push(';');
+            }
+            s.push_str(&format!("{x},{y},{d}"));
+        }
+        s
+    } else {
+        String::new()
+    };
+    let op_lc = spec.op.trim().to_ascii_lowercase();
+    let side_sig = match op_lc.as_str() {
+        "contour" => format!(
+            ":side={}",
+            spec.side
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "implicit".to_string())
+        ),
+        "trace" => format!(
+            ":side={}",
+            spec.side
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "on".to_string())
+        ),
+        _ => String::new(),
+    };
+    let col_sig = if spec.region.as_ref().is_some_and(|r| r.column) { ":col=1" } else { "" };
+    let path_sig = if !spec.path.is_empty() {
+        let mut s = String::from(":path=");
+        for (k, seg) in spec.path.iter().enumerate() {
+            if k > 0 {
+                s.push(';');
+            }
+            match seg {
+                solidcraft_doc::cam::CamPathPiece::Line { from, to } => {
+                    s.push_str(&format!("L:{:.3},{:.3}->{:.3},{:.3}", from[0], from[1], to[0], to[1]));
+                }
+                solidcraft_doc::cam::CamPathPiece::Arc { centre, radius, start_deg, sweep_deg } => {
+                    s.push_str(&format!(
+                        "A:{:.3},{:.3},r{:.3},s{:.2},w{:.2}",
+                        centre[0], centre[1], radius, start_deg, sweep_deg
+                    ));
+                }
+            }
+        }
+        s
+    } else {
+        String::new()
+    };
     (
         spec.setup,
-        spec.op.trim().to_ascii_lowercase(),
+        op_lc,
         spec.face,
         spec.region.as_ref().map(|r| r.loops.clone()).unwrap_or_default(),
         format!(
-            "{}{form}",
-            spec.hole_diameter.map_or_else(String::new, |d| format!("{d:.4}"))
+            "{}{form}{col_sig}{side_sig}{holes_sig}{path_sig}{}{}",
+            spec.hole_diameter.map_or_else(String::new, |d| format!("{d:.4}")),
+            if !spec.edge_targets.is_empty() {
+                let mut sigs: Vec<String> = spec
+                    .edge_targets
+                    .iter()
+                    .map(|t| {
+                        let rim_sig = canonical_rim_signature(&t.rim);
+                        format!(
+                            "{}:{:.1},{:.1},{:.1},{:.0},{:.1}:{rim_sig}",
+                            u8::from(t.is_hole),
+                            t.above,
+                            t.centroid[0],
+                            t.centroid[1],
+                            t.area_mm2,
+                            t.perimeter_mm,
+                        )
+                    })
+                    .collect();
+                sigs.sort();
+                format!(":targets={}", sigs.join(";"))
+            } else if spec.edges.is_empty() {
+                String::new()
+            } else {
+                format!(":edges={}", spec.edges.join(","))
+            },
+            spec.width.map_or_else(String::new, |w| format!(":w={w:.4}")),
         ),
     )
 }
