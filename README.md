@@ -1,3 +1,9 @@
+> **Fork & Attribution Notice:** This repository is a development fork cloned from [Tangency Labs' SolidCraft](https://github.com/tangency-labs/solidcraft) (`MIT OR Apache-2.0`) with integrated CAM software added by RotorSync (2.5D & 4th-axis indexed rotary toolpath planning, auto-deburring, stock simulation/verification, and G-code post-processing).
+>
+> This is **not** an official Tangency Labs release. All upstream copyright notices and licenses ([`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE), and [`LICENSE-BRAND`](LICENSE-BRAND)) remain in effect; SolidCraft's name, logo, and icons remain subject to `LICENSE-BRAND` and are retained here solely for development, testing, and contributing back.
+
+---
+
 <p align="center">
   <img src="assets/icons/app/linux/exports/hicolor/256x256/apps/io.tangencylabs.solidcraft.png" width="96" height="96" alt="SolidCraft" />
 </p>
