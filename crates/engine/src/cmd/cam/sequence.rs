@@ -192,16 +192,43 @@ impl Cut {
     }
 }
 
-/// Walk `order` from a pristine blank, applying each row's cut in turn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RotaryRole {
+    Bulk,
+    Profile,
+    CheckNeck,
+}
+
+pub(crate) fn rotary_role(op: &str, outside: bool) -> RotaryRole {
+    if outside {
+        RotaryRole::Profile
+    } else if matches!(
+        op.trim().to_ascii_lowercase().as_str(),
+        "pocket" | "rest" | "adaptive" | "slot" | "trace" | "surface" | "rough3d" | "waterline" | "parallel" | "pencil"
+    ) {
+        RotaryRole::CheckNeck
+    } else {
+        RotaryRole::Bulk
+    }
+}
+
+/// Walk the reference order once, identifying neck cuts on the material they actually meet.
 ///
 /// Returns what each row met, **indexed by the caller's row index** — not by position — so two
 /// different orders can be compared row by row.
-fn walk(rows: usize, order: &[usize], blank: [f64; 3], advance: &mut dyn FnMut(&mut StockModel, usize)) -> Vec<Cut> {
-    let mut stock = StockModel::blank(blank);
+fn walk(rows: usize, order: &[usize], start: &StockModel, advance: &mut dyn FnMut(&mut StockModel, usize), roles: &mut [RotaryRole]) -> Vec<Cut> {
+    use crate::cmd::cam_hold::Sections;
+    let mut stock = start.clone();
     let mut cuts = vec![Cut::default(); rows];
     for &row in order {
         let before = stock.field().depth.clone();
+        let sections = (roles.get(row) == Some(&RotaryRole::CheckNeck)).then(|| Sections::read(&stock));
         advance(&mut stock, row);
+        if let Some(before) = sections
+            && before.neck_after(&Sections::read(&stock)).is_some()
+        {
+            roles[row] = RotaryRole::Profile;
+        }
         cuts[row] = Cut::of(&before, &stock.field().depth);
     }
     cuts
@@ -393,7 +420,49 @@ pub fn sequence(rows: &[Row], blank: [f64; 3], advance: impl FnMut(&mut StockMod
 
 /// **The pass, on a program that already holds rows.** `movable` says which rows may move; the
 /// rest keep their positions (see [`grouped`]). Everything else is [`sequence`].
-pub fn sequence_with(rows: &[Row], blank: [f64; 3], mut advance: impl FnMut(&mut StockModel, usize), movable: &[bool]) -> Order {
+pub fn sequence_with(rows: &[Row], blank: [f64; 3], advance: impl FnMut(&mut StockModel, usize), movable: &[bool]) -> Order {
+    sequence_from(rows, &StockModel::blank(blank), advance, movable, Vec::new())
+}
+
+/// Sort entire rough/finish units, never individual members, even if only the
+/// finish carries tabs. Preserve the cutter preference within each phase.
+fn phased(rows: &[Row], roles: &[RotaryRole], candidate: &[usize], movable: &[bool]) -> Vec<usize> {
+    let first_release = rows.iter().position(|r| r.release);
+    let last_cut = rows.iter().rposition(|r| !r.deburr);
+    let phase = |i: usize| {
+        if rows[i].deburr && (first_release.is_some_and(|r| i > r) || last_cut.is_some_and(|r| i > r)) {
+            3
+        } else if rows[i].release {
+            2
+        } else {
+            u8::from(roles[i] == RotaryRole::Profile)
+        }
+    };
+    let mut units = Vec::new();
+    for &i in candidate {
+        if !movable[i] || rows[i].after.is_some() {
+            continue;
+        }
+        let mut unit = vec![i];
+        unit.extend((0..rows.len()).filter(|&j| movable[j] && rows[j].after == Some(i)));
+        units.push(unit);
+    }
+    units.sort_by_key(|unit| unit.iter().map(|&i| phase(i)).max().unwrap_or(0));
+    if units.iter().map(Vec::len).sum::<usize>() != movable.iter().filter(|&&m| m).count() {
+        return (0..rows.len()).collect();
+    }
+    let mut stream = units.into_iter().flatten();
+    (0..rows.len()).map(|i| if movable[i] { stream.next().unwrap_or(i) } else { i }).collect()
+}
+
+pub(crate) fn sequence_from(
+    rows: &[Row],
+    start: &StockModel,
+    mut advance: impl FnMut(&mut StockModel, usize),
+    movable: &[bool],
+    mut roles: Vec<RotaryRole>,
+) -> Order {
+    let rotary = !roles.is_empty();
     let n = rows.len();
     let mut movable = movable.to_vec();
     // A row whose partner cannot move cannot move either: splitting a pair is the one reorder this
@@ -403,6 +472,18 @@ pub fn sequence_with(rows: &[Row], blank: [f64; 3], mut advance: impl FnMut(&mut
             && !movable.get(anchor).copied().unwrap_or(true)
         {
             movable[row] = false;
+        }
+    }
+    if rotary {
+        for (i, row) in rows.iter().enumerate() {
+            if let Some(anchor) = row.after {
+                if anchor >= i || rows[anchor].after.is_some() || !movable[i] || !movable[anchor] {
+                    movable[i] = false;
+                    if let Some(m) = movable.get_mut(anchor) {
+                        *m = false;
+                    }
+                }
+            }
         }
     }
     let movable = &movable[..];
@@ -415,10 +496,20 @@ pub fn sequence_with(rows: &[Row], blank: [f64; 3], mut advance: impl FnMut(&mut
         refused: None,
         moved: false,
     };
-    if n < 3 || movable.iter().filter(|m| **m).count() < 2 {
+    if (!rotary && n < 3) || movable.iter().filter(|m| **m).count() < 2 {
         return order;
     }
-    let candidates = grouped_candidates(rows, &before, movable);
+    let mut candidates = grouped_candidates(rows, &before, movable);
+    let mut reference = None;
+    if rotary {
+        reference = Some(walk(n, &before, start, &mut advance, &mut roles));
+        candidates.push(before.clone()); // phase-only fallback if tool grouping conflicts with stock
+        for c in &mut candidates {
+            *c = phased(rows, &roles, c, movable);
+        }
+        candidates.sort_by_key(|c| tool_changes(c.iter().map(|&i| rows[i].tool)));
+        candidates.dedup();
+    }
     let Some(first_candidate) = candidates.first() else {
         return order;
     };
@@ -429,7 +520,7 @@ pub fn sequence_with(rows: &[Row], blank: [f64; 3], mut advance: impl FnMut(&mut
     // What each row meets as it was planned. This is the reading every candidate order is held
     // to; it is the same model `cam.plan` measured the rows against and the same one
     // `cam.plan.accept` advances when it plans them again.
-    let planned = walk(n, &before, blank, &mut advance);
+    let planned = reference.unwrap_or_else(|| walk(n, &before, start, &mut advance, &mut roles));
     let mut first_refusal: Option<Refusal> = None;
     for (ci, candidate) in candidates.into_iter().enumerate() {
         if candidate == before {
@@ -444,11 +535,11 @@ pub fn sequence_with(rows: &[Row], blank: [f64; 3], mut advance: impl FnMut(&mut
         let changes = tool_changes(candidate.iter().map(|&i| rows[i].tool));
         // Primary (`ci == 0`) is always tried (e.g. moving a release cut to the end); fallback
         // tool-group permutations are only taken when they strictly reduce tool changes.
-        if ci > 0 && changes >= order.changes_before {
+        if !rotary && ci > 0 && changes >= order.changes_before {
             continue;
         }
         // The candidate, compared as it runs: the first cell whose material moved is the refusal.
-        let mut stock = StockModel::blank(blank);
+        let mut stock = start.clone();
         let mut last: Vec<Option<usize>> = vec![None; stock.field().depth.len()];
         let mut failed: Option<Refusal> = None;
         for &row in &candidate {
@@ -569,6 +660,52 @@ mod tests {
     fn square(size: f64) -> Region {
         let h = size / 2.0;
         Region::new(vec![vec![P2::new(-h, -h), P2::new(h, -h), P2::new(h, h), P2::new(-h, h)]])
+    }
+
+    #[test]
+    fn rotary_two_rows_and_whole_profile_pair() {
+        let start = StockModel::blank([60., 12., 10.]);
+        let profile = rotary_role("contour", true);
+        assert!(!release_cut("contour", Some("outside"), Some(4.), false, 10.));
+        for bulk in ["pocket", "bore"] {
+            let order = sequence_from(
+                &rows(&[1, 1]),
+                &start,
+                |stock, i| {
+                    stock.cut_region(&square_at(if i == 0 { -10. } else { 10. }, 0., 3.), 4.);
+                },
+                &[true; 2],
+                vec![profile, rotary_role(bulk, false)],
+            );
+            assert_eq!(order.after, ["op-1", "op-0"]);
+        }
+        let mut pair = rows(&[1, 1, 2, 2]);
+        pair[2].after = Some(1);
+        let order = sequence_from(&pair, &start, |_, _| {}, &[true; 4], vec![RotaryRole::Bulk, RotaryRole::Bulk, profile, RotaryRole::Bulk]);
+        assert_eq!(&order.after[2..], ["op-1", "op-2"]);
+        assert!(order.changes_after > order.changes_before);
+    }
+
+    #[test]
+    fn rotary_neck_pocket_preserves_its_stock_dependencies() {
+        let start = StockModel::blank([60., 12., 10.]);
+        for separate in [true, false] {
+            let pass = sequence_from(
+                &rows(&[1, 1]),
+                &start,
+                |stock, i| {
+                    if i == 0 {
+                        stock.cut_region(&square_at(-10., 0., 13.), 6.);
+                    } else {
+                        stock.cut_region(&square_at(if separate { 10. } else { -10. }, 0., 4.), 7.);
+                    }
+                },
+                &[true; 2],
+                vec![RotaryRole::CheckNeck, RotaryRole::Bulk],
+            );
+            assert_eq!(pass.moved, separate);
+            assert_eq!(pass.refused.is_some(), !separate);
+        }
     }
 
     #[test]

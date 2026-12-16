@@ -117,15 +117,25 @@ pub(super) fn order(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
     let pinned = job.setup.order_pinned;
+    let orig_rotary = job.is_rotary();
     let radii: Vec<f64> = rows.iter().map(|r| job.tools.iter().find(|t| t.number == r.tool).map_or(0.0, |t| t.tool.diameter / 2.0)).collect();
     let tips: Vec<crate::cmd::cam_field::Tip> = rows
         .iter()
         .map(|r| job.tools.iter().find(|t| t.number == r.tool).map_or(crate::cmd::cam_field::Tip::Flat, |t| crate::cmd::cam_field::Tip::of(&t.tool)))
         .collect();
     let segments: Vec<&[cam_core::model::Segment]> = slots.iter().map(|pos| job.operations[*pos].segments.as_slice()).collect();
-    let pass = sequence::sequence(&rows, job.stock_envelope(), |stock: &mut StockModel, i| {
-        stock.cut_operation(segments[i], radii[i], tips[i]);
-    });
+    let advance = |stock: &mut StockModel, i: usize| stock.cut_operation(segments[i], radii[i], tips[i]);
+    let pass = if job.is_rotary() {
+        let start = super::job::start_stock(s, job, setup, CMD)?;
+        let roles = rows.iter().map(|row| {
+            let spec = spec_by_id[row.id.as_str()];
+            let outside = super::job::is_outside_contour_in_job(job, spec, job.placement.get(row.id.as_str()));
+            sequence::rotary_role(&spec.op, outside)
+        }).collect();
+        sequence::sequence_from(&rows, &start, advance, &vec![true; rows.len()], roles)
+    } else {
+        sequence::sequence(&rows, job.stock_envelope(), advance)
+    };
     let apply = q.apply.unwrap_or(false);
     let force = q.force.unwrap_or(false);
     let advice = q.advice.unwrap_or(false);
@@ -153,7 +163,7 @@ pub(super) fn order(s: &mut Session, p: &Value) -> Result<Value> {
         applied = true;
         write_setup(s);
     }
-    let mut view = view_of(&pass, pinned && !force, advice);
+    let mut view = view_of(&pass, pinned && !force, advice, orig_rotary);
     if applied {
         view.words = format!("{} — applied: the program runs in this order now", view.words);
     } else if apply && pinned && !force {
@@ -200,10 +210,14 @@ fn apply_order_to_setup(setup: &mut solidcraft_doc::cam::CamSetup, pass: &sequen
 }
 
 /// The pass as a reply: the counts either way, and the sentence the panel and the setup sheet print.
-pub(crate) fn view_of(pass: &sequence::Order, pinned: bool, advice: bool) -> CamPlanOrderView {
+pub(crate) fn view_of(pass: &sequence::Order, pinned: bool, advice: bool, rotary: bool) -> CamPlanOrderView {
     let words = match (&pass.refused, pinned) {
         (Some(r), _) => format!("the run order was left as it is — grouping would have changed what a row cuts, so it was refused: {}", r.words),
         (None, true) if !advice => "the run order was set by hand and was left alone".to_string(),
+        (None, _) if rotary => format!(
+            "Rotary order with bulk cuts before profiling where stock permits, {} tool change(s) (previously {}): {}",
+            pass.changes_after, pass.changes_before, pass.after.join(" → ")
+        ),
         (None, true) => format!(
             "the run order was set by hand and was left alone; one block per cutter, the same {} operations would need {} tool change(s) instead of {}",
             pass.after.len(),

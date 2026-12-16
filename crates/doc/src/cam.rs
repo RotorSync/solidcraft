@@ -1332,6 +1332,9 @@ pub struct CamTool {
     /// before a job could hold several tools — means the job's own [`CamCut`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cut: Option<CamCut>,
+    /// Step fields explicitly set on this rack row. Absent on legacy racks with unknown provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_pins: Option<Vec<String>>,
     /// This cutter is **fitted by hand**, not fetched from the ATC: the operator chucks it and
     /// zeroes Z before the run, and the program must not stop for it.
     ///
@@ -1380,6 +1383,7 @@ impl Default for CamTool {
             library: String::new(),
             material: String::new(),
             cut: None,
+            step_pins: None,
             hand_loaded: false,
         }
     }
@@ -2521,6 +2525,7 @@ mod tests {
                 library: "o-flute-bits/spiral-o-metal-6-25mm-dlc".to_string(),
                 material: "Aluminum".to_string(),
                 cut: Some(CamCut { feed: 500.0, plunge: 200.0, stepdown: 0.2, stepover: 1.5 }),
+                step_pins: None,
                 hand_loaded: false,
             },
             CamTool {

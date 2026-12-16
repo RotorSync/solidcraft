@@ -3511,3 +3511,39 @@ fn grazing_fixture_on_arc_bulge_is_a_failure() {
     m.arc_pad = arc_padding(m.from, m.to, [0., 0.]);
     assert!(check(&program));
 }
+
+#[test]
+fn cam_wave3_partial_cells_before_tabs_change_the_tab_rectangle_even_at_equal_depth() {
+    let mut ops = one_op(1.0, 2.0);
+    ops.extend(one_op(1.0, 2.0));
+    ops[1].tab_height = Some(1.0);
+    let program = Program { moves: Vec::new(), ops, tools: vec![tool(Some(17.0))], spindle: None };
+    let mut full = Field::at_cell(STOCK, 0.5);
+    let mut mixed = full.clone();
+    assert_eq!(verification_sweep(&program, Some(&full)), VerificationSweep::Full);
+
+    // The rougher has already cut this pad to the tab top. A retrace
+    // changes no depths, but would establish missing rim coverage.
+    let pad = [0.0, 0.0, -5.0];
+    let radius = 3.175;
+    assert!(full.sweep_reference(pad, pad, radius, crate::cmd::cam_field::Tip::Flat).is_some());
+    mixed.sweep_verification_depth(pad, pad, radius, crate::cmd::cam_field::Tip::Flat);
+    assert_eq!(full.depth, mixed.depth);
+    assert!(!full.non_disc_intervals.is_empty());
+    assert!(mixed.non_disc_intervals.is_empty());
+
+    // The contour reaches its floor away from the pad, then retraces it.
+    let floor = [-12.0, 0.0, -6.0];
+    let tabs_after = |field: &mut Field| {
+        let cut = field.sweep(floor, floor, radius, crate::cmd::cam_field::Tip::Flat).unwrap();
+        let rect = field.sweep(pad, pad, radius, crate::cmd::cam_field::Tip::Flat).map_or(cut, |r| cut.union(r));
+        let mut tabs = HashMap::new();
+        plant_tabs(&mut tabs, &program, 1, Some(rect), floor[2], field);
+        tabs
+    };
+    let actual = tabs_after(&mut full);
+    let spurious = tabs_after(&mut mixed);
+    assert_eq!(full.depth, mixed.depth);
+    assert!(actual.is_empty());
+    assert!(!spurious.is_empty());
+}

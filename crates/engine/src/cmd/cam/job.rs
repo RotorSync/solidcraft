@@ -127,6 +127,7 @@ fn reprice_rack_material(setup: &mut solidcraft_doc::cam::CamSetup, old: &str, n
         let own = t.material.trim();
         if own.is_empty() || family(own) == old_family {
             t.cut = None;
+            t.step_pins = None;
             if !own.is_empty() {
                 t.material.clear();
             }
@@ -616,7 +617,15 @@ pub(crate) fn job_create(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let mut resolved = Vec::with_capacity(list.len());
             for (i, p) in list.iter().enumerate() {
-                resolved.push(tool_from_param(i, p, &cut, &material, CMD)?);
+                let mut row = tool_from_param(i, p, &cut, &material, CMD)?;
+                // Inherited numbers travel as parameters, but aren't fresh operator pins.
+                if inherited.is_some() && p.stepover.is_some()
+                    && let Some(old) = s.cam.as_ref()
+                    && let Some(prev) = old.setup.tools().into_iter().find(|t| t.number == p.number)
+                {
+                    row.step_pins = prev.step_pins;
+                }
+                resolved.push(row);
             }
             let first = resolved.first().cloned().ok_or_else(|| bad("cam.job.create", "tools is an empty list"))?;
             (first, resolved)
@@ -1370,6 +1379,12 @@ pub(super) fn tool_from_param(
         cut: Some(solidcraft_doc::cam::CamCut { feed, plunge, stepdown, stepover }),
         // Stated by the caller, never derived: a cutter is hand-loaded because somebody chucks it,
         // and no library entry, preset or machine profile can decide that.
+        step_pins: Some(
+            [("stepover", p.stepover), ("stepdown", p.stepdown)]
+                .into_iter()
+                .filter_map(|(key, v)| v.map(|_| key.to_owned()))
+                .collect(),
+        ),
         hand_loaded: p.hand_loaded,
     })
 }
@@ -15584,6 +15599,7 @@ pub(super) fn plan_job(s: &Session, setup: &solidcraft_doc::cam::CamSetup, known
         placement: BTreeMap::new(),
         rebuild_declines: Vec::new(),
         declined_ids: std::collections::BTreeSet::new(),
+        program_revision: std::sync::Arc::new(()),
         verify_cache: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         warnings,
         next_id,
@@ -16669,6 +16685,9 @@ fn plan_setup_over_excluding_inner(
 /// posted over a failed check. One place, because a job that changed and a sheet still saying
 /// `(AIR CUT …)` or `POSTED OVER A FAILED CHECK` would be the sheet describing a file nobody has.
 pub(crate) fn job_changed(s: &mut Session) {
+    if let Some(job) = &mut s.cam {
+        job.program_revision = std::sync::Arc::new(());
+    }
     s.cam_sim = None;
     s.cam_air = None;
     s.cam_post_override = None;

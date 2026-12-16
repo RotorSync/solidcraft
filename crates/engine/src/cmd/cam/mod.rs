@@ -280,6 +280,9 @@ pub struct CamJob {
     /// Typed set of derived-level operation IDs declined during settlement, independent of
     /// operator-facing skip diagnostics so `skips_spent` never erases active exclusions.
     pub declined_ids: std::collections::BTreeSet<String>,
+    /// Identity of this resolved program (including motion and placements).
+    /// Clones share it until a rebuild or an in-place edit calls job_changed.
+    pub(crate) program_revision: std::sync::Arc<()>,
     /// Per-session cache of `run_verify` results keyed by document state, operation signatures,
     /// setup, cell size, stock envelope, limit, and air-cut lift. Avoids repeating multi-minute
     /// heightfield verifications when `cam.verify`, `cam.setup.sheet`, and `cam.gcode.export` run

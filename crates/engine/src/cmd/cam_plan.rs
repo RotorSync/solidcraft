@@ -99,6 +99,8 @@
 //! * `auto_load: false`, or a plan whose every operation is pinned, is the mounted-rack planner
 //!   byte for byte — the behaviour every program cut before this existed was planned with.
 
+use std::sync::{Arc, Weak};
+
 use cam_core::geom::P2;
 use cam_core::model::Operation;
 use cam_core::ops::bore::Hole;
@@ -1107,7 +1109,7 @@ fn hold_power(job: &CamJob, ops: &mut [PlanOp], warnings: &mut Vec<String>) {
                 if chip_now < chip_before && chip_now < band.lo {
                     said.push_str(&format!(
                         ". Its tooth load falls with it, from {chip_before:.4} to {chip_now:.4} mm, and that is under the {lo:.3} mm floor of the {} band \
-                         the operator's own report judges the cut by: if the teeth rub at these numbers, raise the rpm (which buys the chip back at the \
+                         the operator's own report judges the cut by: if the teeth rub at these numbers, lower the rpm (which buys the chip back at the \
                          same feed) or take the row in a narrower stepover",
                         band.name,
                         lo = band.lo
@@ -1126,7 +1128,77 @@ fn hold_power(job: &CamJob, ops: &mut [PlanOp], warnings: &mut Vec<String>) {
     }
 }
 
-/// The material the job cuts, as a sentence a finding or a plan row can name.
+/// Defaults belong only to newly proposed operations.
+fn planned_op(kind: &str) -> CamOperation {
+    CamOperation {
+        op: kind.to_owned(),
+        corner_feed: matches!(kind, "contour" | "pocket" | "rest"),
+        smart_seam: kind == "contour",
+        ..CamOperation::default()
+    }
+}
+
+// A level with room to run off its edge is open. Through holes and closed recesses
+// bounded by standing walls keep their slotting preset.
+fn open_ground(ground: &Region, part: Option<&cam_verify::Target>, floor: f64) -> bool {
+    let Some(part) = part else { return false };
+    ground.loops().iter().enumerate().any(|(i, ring)| {
+        !ground.is_hole(i)
+            && ring.iter().zip(ring.iter().cycle().skip(1)).any(|(&a, &b)| {
+                let d = b - a;
+                let length = a.dist(b);
+                if length < 0.5 {
+                    return false;
+                }
+                let mid = (a + b) * 0.5;
+                let offset = P2::new(-d.y, d.x) * (0.25 / length);
+                [mid + offset, mid - offset].iter().any(|&pt| {
+                    let top = part.at(pt.x, pt.y);
+                    !ground.contains(pt) && (!top.is_finite() || top <= floor + TOP_EPS)
+                })
+            })
+    })
+}
+
+fn plastic_steps(material: &str) -> Option<(f64, f64, f64)> {
+    let m = material.to_ascii_lowercase();
+    Some(if m.contains("cpvc") {
+        (0.60, 0.30, 0.45)
+    } else if m.contains("pvc") {
+        (0.60, 0.35, 0.50)
+    } else if ["delrin", "acetal", "pom", "hdpe"].iter().any(|k| m.contains(k)) {
+        (0.65, 0.40, 0.50)
+    } else if m.contains("acryl") || m.contains("pmma") {
+        (0.55, 0.25, 0.40)
+    } else {
+        return None;
+    })
+}
+
+fn plastic_roughing_defaults(job: &CamJob, tool: &JobTool, facing: bool) -> solidcraft_doc::cam::CamOverrides {
+    let mut cut = solidcraft_doc::cam::CamOverrides::default();
+    let Some((width, depth, pocket)) = plastic_steps(&job.material) else { return cut };
+    if !tool.tool.is_flat() || !matches!(crate::cmd::cam_field::Tip::of(&tool.tool), crate::cmd::cam_field::Tip::Flat) {
+        return cut;
+    }
+    let setup = &job.setup;
+    let rack = setup.tools.iter().find(|t| t.number == tool.number).unwrap_or(&setup.tool);
+    let pinned = |field: &str| rack.step_pins.as_ref().map_or(rack.cut.is_some(), |pins| pins.iter().any(|k| k == field));
+    let d = tool.tool.diameter;
+    if !pinned("stepover") {
+        cut.stepover =
+            Some(if setup.cut_typed.iter().any(|k| k == "stepover") { setup.cut.stepover } else { d * if facing { width } else { pocket } });
+    }
+    if facing && !pinned("stepdown") {
+        cut.stepdown = Some(if setup.cut_typed.iter().any(|k| k == "stepdown") {
+            setup.cut.stepdown
+        } else {
+            (depth * d).min(job.stock.size[2]).min(tool.tool.flute_length)
+        });
+    }
+    cut
+}
+
 fn op_material(job: &CamJob) -> String {
     let m = job.material.trim();
     if m.is_empty() { "the blank".to_string() } else { m.replace('_', " ") }
@@ -1593,6 +1665,8 @@ pub struct Plan {
     /// Base stock entering this setup, retained so `cam.plan.set` and `cam.plan.accept`
     /// recompute `waste` transactionally instead of serving stale cached air metrics (R22-P1-03).
     pub(crate) base_stock: StockModel,
+    // Shared by plan snapshots. Only a successful, still-held prefix can be resumed.
+    prefix: Option<Arc<StagedPrefix>>,
 }
 
 /// A floor read under a feature, and whether it is the end of the part or a surface to leave.
@@ -1825,6 +1899,7 @@ fn plan_set(s: &mut Session, p: &Value) -> Result<Value> {
     let mut stock = plan_start_stock(s, job, current_spec.setup, CMD)?;
     let mut set_replay_notes: Vec<String> = Vec::new();
     replay_held_rows(s, job, current_spec.setup, &mut stock, &mut set_replay_notes, CMD);
+    let held_stock = job.is_rotary().then(|| stock.clone());
     for row in plan.ops.iter().take(position) {
         if row.state == "proposed" {
             take_target(&mut stock, job, setup_body.as_ref(), &row.target, &row.motion, row.tool_diameter, row.spec.tool);
@@ -1861,6 +1936,10 @@ fn plan_set(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut spec = current_spec.clone();
     let mut tool_source = tool_source0;
+    let recheck_power = q.tool.is_some()
+        && current_stage != "finish"
+        && matches!(spec.op.as_str(), "face" | "pocket")
+        && plastic_steps(&job.material).is_some();
     if let Some(tool_slot) = q.tool {
         if !job.tools.iter().any(|t| t.number == tool_slot) {
             let slots: Vec<String> = job.tools.iter().map(|t| format!("T{} ({})", t.number, t.name)).collect();
@@ -1886,6 +1965,23 @@ fn plan_set(s: &mut Session, p: &Value) -> Result<Value> {
                     rough.spec.id, rough.spec.id
                 ),
             ));
+        }
+        if recheck_power && let Some(tool) = job.tool_for(Some(tool_slot)) {
+            // A derived power limit belongs to the old cutter. Keep operator pins.
+            let pinned = |field: &str| spec.cut_typed.iter().any(|k| k == field);
+            if spec.power_feed.take().is_some_and(|feed| spec.cut.feed == Some(feed)) && !pinned("feed") {
+                spec.cut.feed = None;
+            }
+            let facing = matches!(current.target, Target::Face { .. });
+            let defaults = plastic_roughing_defaults(job, tool, facing);
+            if !pinned("stepdown") {
+                spec.cut.stepdown = defaults.stepdown;
+            }
+            let open = matches!(&current.target, Target::Level { planned, depth, .. }
+                if open_ground(planned, part_under(s, job, spec.setup, None, CMD).as_ref(), -*depth));
+            if (facing || open) && !pinned("stepover") {
+                spec.cut.stepover = defaults.stepover;
+            }
         }
         spec.tool = Some(tool_slot);
         tool_source = "operator";
@@ -2011,9 +2107,9 @@ fn plan_set(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let remeasure = |probe: &CamOperation| match &stepped_rest {
         Some((face, clear, part)) => measure_level(job, probe, &stock, face, &clear.region, part.as_ref(), CMD),
-        None => measure_on(s, job, probe, Some(&stock), spec.setup, CMD),
+        None => measure_on(s, job, probe, Some(&stock), probe.setup, CMD),
     };
-    let m = match remeasure(&spec) {
+    let mut m = match remeasure(&spec) {
         Ok(m) => m,
         Err(e) => {
             // Refused by name, with the widest cutter in the rack that does fit: a swap that cannot
@@ -2045,15 +2141,12 @@ fn plan_set(s: &mut Session, p: &Value) -> Result<Value> {
     let slot = spec.tool.unwrap_or_default();
     let (name, diameter) = job.tool_for(Some(slot)).map_or_else(|| (String::new(), 0.0), |t| (t.name.clone(), t.tool.diameter));
     let numbers = m.settings;
-    let alternatives = alternatives(job, &spec, Some(&stock));
     let Some(rough_pos) = staged_plan.ops.iter().position(|o| o.spec.id == q.id) else {
         return Err(bad(CMD, "the plan changed while it was being re-tooled"));
     };
     if let Some(op) = staged_plan.ops.get_mut(rough_pos) {
         op.est_seconds = m.seconds;
         op.passes = m.levels;
-        op.holes = m.holes;
-        op.area = m.area;
         op.tool_source = tool_source;
         op.tool_name = name;
         op.tool_diameter = diameter;
@@ -2062,7 +2155,29 @@ fn plan_set(s: &mut Session, p: &Value) -> Result<Value> {
         op.plunge = numbers.plunge;
         op.stepdown = numbers.stepdown;
         op.stepover = numbers.stepover;
-        op.alternatives = alternatives;
+        op.spec = spec;
+        if recheck_power {
+            // Replace only this row's old power note, including for setup-prefixed IDs.
+            staged_plan.warnings.retain(|warning| {
+                if warning.contains(" was cut back from a ")
+                    && let Some(prefix) = op.advisory.as_deref().and_then(|a| a.strip_suffix(warning.as_str()))
+                {
+                    op.advisory = Some(prefix.trim_end().to_owned()).filter(|s| !s.is_empty());
+                    return false;
+                }
+                true
+            });
+            hold_power(job, std::slice::from_mut(op), &mut staged_plan.warnings);
+            if op.stepdown != numbers.stepdown || op.feed != numbers.feed {
+                // The finish, hold and waste passes must see the limited motion.
+                m = remeasure(&op.spec)?;
+                op.est_seconds = m.seconds;
+                op.passes = m.levels;
+            }
+        }
+        op.holes = m.holes;
+        op.area = m.area;
+        op.alternatives = alternatives(job, &op.spec, Some(&stock));
         op.stage = stage;
         op.leave = leave;
         if let Target::Level { planned, estimate, .. } = &mut op.target {
@@ -2072,7 +2187,6 @@ fn plan_set(s: &mut Session, p: &Value) -> Result<Value> {
         }
         op.motion = m.motion;
         op.coverage = m.coverage;
-        op.spec = spec;
     }
     let mut stock_for_finish = stock.clone();
     if let Some(updated_rough) = staged_plan.ops.get(rough_pos) {
@@ -2164,8 +2278,8 @@ fn plan_set(s: &mut Session, p: &Value) -> Result<Value> {
     // to meet. So the order is proved again on the new cutter rather than reported from the old
     // one: a count that said "2 tool changes" after a re-tool that made it 3 would be a claim
     // nobody could check.
-    if staged_plan.order_by_cutter {
-        let order = plan_order(job, setup_body.as_ref(), &mut staged_plan.ops, false);
+    if staged_plan.order_by_cutter && !staged_plan.order.pinned {
+        let order = plan_order(job, setup_body.as_ref(), &mut staged_plan.ops, false, held_stock.as_ref().unwrap_or(&stock));
         staged_plan.order = order;
     }
     // R8-P1-01: Refresh `plan.hold` after re-tooling/re-ordering (when hold checks are enabled)
@@ -2177,39 +2291,119 @@ fn plan_set(s: &mut Session, p: &Value) -> Result<Value> {
             min_area_mm2: staged_plan.hold.min_area_mm2,
         };
         let hold_target = part_under(s, job, site_u8, None, CMD);
-        if let Some(refreshed_hold) = hold_pass(s, job, setup_body.as_ref(), hold_target.as_ref(), site_u8, &staged_plan.ops, hold_limits, CMD) {
+        if let Some(refreshed_hold) = hold_pass(
+            s, job, setup_body.as_ref(), hold_target.as_ref(), site_u8, &staged_plan.ops, hold_limits, &mut staged_plan.warnings, CMD,
+        ) {
             staged_plan.hold = refreshed_hold;
         }
     }
     // R22-P1-03: Recompute `waste` transactionally after editing tools, feeds, or allowance!
     let site_u8 = u8::try_from(staged_plan.setup).unwrap_or(0);
     staged_plan.waste = waste_view(job, site_u8, &staged_plan.ops, &staged_plan.base_stock);
+    staged_plan.prefix = None;
     let view = staged_plan.view();
     s.cam_plan = Some(staged_plan);
     to_value(view)
 }
 
+// Only these parts of a row affect staging. In particular a level rest can
+// retire, and auto-deburr remaps its target descriptors against the live stock.
+#[derive(Debug, PartialEq)]
+struct StageInput {
+    spec: CamOperation,
+    state: &'static str,
+    tool_source: &'static str,
+    level: bool,
+    deburr: Option<(u64, Vec<solidcraft_doc::cam::CamEdgeTarget>)>,
+}
+
+impl StageInput {
+    fn of(row: &PlanOp) -> Self {
+        Self {
+            spec: row.spec.clone(),
+            state: row.state,
+            tool_source: row.tool_source,
+            level: matches!(row.target, Target::Level { .. }),
+            deburr: match &row.target {
+                Target::Deburr { width, targets, .. } => Some((width.to_bits(), targets.clone())),
+                _ => None,
+            },
+        }
+    }
+}
+
+#[derive(Debug)]
+struct StagedPrefix {
+    revision: u64,
+    doc_writes: u64,
+    doc: Weak<solidcraft_doc::Document>,
+    world: Weak<solidcraft_doc::ModelState>,
+    program: Weak<()>,
+    setup: solidcraft_doc::cam::CamSetup,
+    request: String,
+    // machine.set can change the live profile without writing a new setup.
+    machine: crate::machine::MachineProfile,
+    stock: [u64; 3],
+    sketches: Vec<u64>,
+    site: u8,
+    mount: Vec<solidcraft_doc::cam::CamTool>,
+    rows: Vec<StageInput>,
+    // Counts input rows, including present rows and rests retired during staging.
+    end: usize,
+    staged: StagedRows,
+}
+
+impl StagedPrefix {
+    fn matches(&self, s: &Session, job: &CamJob, plan: &Plan, wanted: &[String], mount: &[Loading]) -> bool {
+        usize::from(self.site) == plan.setup
+            && self.revision == s.revision
+            && self.doc_writes == s.doc_writes
+            && self.doc.ptr_eq(&Arc::downgrade(&s.doc))
+            && s.cached_world_state().is_some_and(|world| self.world.ptr_eq(&Arc::downgrade(&world)))
+            && self.program.ptr_eq(&Arc::downgrade(&job.program_revision))
+            && self.setup == job.setup
+            && self.request == plan.key
+            && self.machine == job.machine
+            && self.stock == job.stock.size.map(f64::to_bits)
+            && self.sketches.iter().eq(job.sketch_regions.keys())
+            && self.mount.iter().eq(mount.iter().map(|l| &l.tool))
+            && plan.ops.iter().filter(|op| op.state == "proposed").map(|op| &op.spec.id).eq(wanted)
+            && self.rows.len() == plan.ops.len()
+            && self.rows.iter().zip(&plan.ops).all(|(saved, row)| *saved == StageInput::of(row))
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static STAGE_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[derive(Clone, Debug)]
 struct StagedRows {
     job: CamJob,
     stock: StockModel,
-    built: Vec<(usize, Operation, OpPlacement, CamOperation)>,
+    // The job already owns the motion and placement. Keep only the plan indices
+    // of the specs appended to setup.operations, in append order.
+    built: Vec<usize>,
+    active_contours: Vec<(CamOperation, Operation)>,
     notes: Vec<String>,
     released: Option<String>,
 }
 
-fn stage_rows(
+fn start_staging(
     s: &Session,
     job: &CamJob,
     site: u8,
-    rows: &[PlanOp],
     mount: &[Loading],
+    held: Option<StockModel>,
     cmd: &'static str,
-    select: impl Fn(&PlanOp) -> Option<String>,
 ) -> Result<StagedRows> {
+    #[cfg(test)]
+    STAGE_WORK.with(|work| work.set((work.get().0 + 1, work.get().1)));
     // P1-F: Keep any widened rack strictly local inside `staged` until ALL acceptance checks,
     // edge remapping, release-barrier checks, and hand-loaded checks succeed — so a failed accept
     // never mutates `s.cam` or the tool rack!
-    let mut staged = if !mount.is_empty() {
+    let staged = if !mount.is_empty() {
         let mut setup = job.setup.clone();
         for l in mount {
             setup.tools.push(l.tool.clone());
@@ -2224,8 +2418,11 @@ fn stage_rows(
     };
 
     let blank_z = staged.stock_envelope()[2];
-    let mut built: Vec<(usize, Operation, OpPlacement, CamOperation)> = Vec::new();
-    let mut stock = plan_start_stock(s, &staged, site, cmd)?;
+    let replay = held.is_none();
+    let mut stock = match held {
+        Some(stock) => stock,
+        None => plan_start_stock(s, &staged, site, cmd)?,
+    };
     let mut replay_notes: Vec<String> = Vec::new();
     let mut active_contours: Vec<(CamOperation, Operation)> = Vec::new();
     // R7-P0-01 & R7-P0-04: Check existing operations strictly up through `site` in execution order
@@ -2250,7 +2447,9 @@ fn stage_rows(
             ));
         }
     }
-    replay_held_rows(s, &staged, site, &mut stock, &mut replay_notes, cmd);
+    if replay {
+        replay_held_rows(s, &staged, site, &mut stock, &mut replay_notes, cmd);
+    }
     for existing_op in &staged.operations {
         if let Some(es) = staged.setup.operations.iter().find(|o| o.id == existing_op.id && o.setup == site)
             && crate::cmd::cam::job::is_outside_contour_in_job(&staged, es, staged.placement.get(&existing_op.id))
@@ -2269,17 +2468,49 @@ fn stage_rows(
             ),
         ));
     }
+    Ok(StagedRows {
+        job: staged,
+        stock,
+        built: Vec::new(),
+        active_contours,
+        notes: replay_notes,
+        released: None,
+    })
+}
+
+fn stage_rows(
+    s: &Session,
+    start: StagedRows,
+    site: u8,
+    rows: &[PlanOp],
+    from: usize,
+    cmd: &'static str,
+    select: impl Fn(&PlanOp) -> Option<String>,
+) -> Result<StagedRows> {
+    debug_assert!(start.released.is_none());
+    if from == rows.len() {
+        return Ok(start);
+    }
+    let StagedRows { job: mut staged, mut stock, mut built, mut active_contours, notes: mut replay_notes, .. } = start;
+    let blank_z = staged.stock_envelope()[2];
+    let first_spec = staged.setup.operations.len() - built.len();
     let mut floor_cache = None;
     let mut accepted_tabless_release: Option<String> = None;
     let pre_batch_stock = stock.clone();
-    let pre_batch_contours = active_contours.clone();
-    let mut batch_events: Vec<(CamOperation, Operation, OpPlacement, Option<super::cam::FaceArea>, bool)> = Vec::new();
+    let pre_batch_contours = active_contours.len();
+    // A resumed prefix already passed the release check. If the suffix
+    // detaches, replay only its events from this exact stock and contour set.
+    // The appended operations own their motion even on the slow replay path.
+    let batch_start = staged.operations.len();
+    let mut batch_events: Vec<(CamOperation, OpPlacement, Option<FaceArea>, bool)> = Vec::new();
 
-    for (index, op) in rows.iter().enumerate() {
+    for (index, op) in rows.iter().enumerate().skip(from) {
         let Some(reason) = select(op) else {
             continue;
         };
         plan_stage(s, cmd, &format!("taking `{}` into the job", op.spec.id), built.len())?;
+        #[cfg(test)]
+        STAGE_WORK.with(|work| work.set((work.get().0, work.get().1 + 1)));
         let mut spec = op.spec.clone();
         if spec.setup != site {
             return Err(bad(
@@ -2332,7 +2563,7 @@ fn stage_rows(
         // only on a positive empty-stock reading after its actual reference.
         let automatic_rest = matches!(op.target, Target::Level { .. })
             && spec.op == "rest"
-            && built.iter().any(|(_, _, _, prior)| crate::cmd::cam_rest::is_level_reference(&spec, prior));
+            && staged.setup.operations[first_spec..].iter().any(|prior| crate::cmd::cam_rest::is_level_reference(&spec, prior));
         let (operation, placement, resolved_face) = if spec.member_faces.is_empty() && !automatic_rest {
             let (op, place) = plan_proposed_on_face(s, &staged, &spec, Some(&stock), cmd)?;
             (op, place, None)
@@ -2354,11 +2585,10 @@ fn stage_rows(
                 Planned::Cleared(why) => return Err(bad(cmd, why)),
             }
         };
-        let actual_motion = operation.segments.clone();
         staged.placement.insert(operation.id.clone(), placement.clone());
-        staged.operations.push(operation.clone());
+        staged.operations.push(operation);
         staged.setup.operations.push(spec.clone());
-        built.push((index, operation, placement.clone(), spec.clone()));
+        built.push(index);
         // R2-P0-03: Advance acceptance stock via `take_material` with the actual built motion &
         // placement so proposal, acceptance, and rebuild stock models stay identical!
         let area = if resolved_face.is_some() { resolved_face } else if spec.face.is_some() {
@@ -2368,13 +2598,13 @@ fn stage_rows(
         } else {
             None
         };
-        crate::cmd::cam::take_material(&mut stock, &staged, &spec, &placement, area.as_ref(), &actual_motion);
         if let Some(last_op) = staged.operations.last() {
+            crate::cmd::cam::take_material(&mut stock, &staged, &spec, &placement, area.as_ref(), &last_op.segments);
             let is_outer = crate::cmd::cam::job::is_outside_contour_in_job(&staged, &spec, Some(&placement));
             if is_outer {
                 active_contours.push((spec.clone(), last_op.clone()));
             }
-            batch_events.push((spec.clone(), last_op.clone(), placement, area, is_outer));
+            batch_events.push((spec, placement, area, is_outer));
         }
     }
 
@@ -2393,10 +2623,10 @@ fn stage_rows(
         )
         .is_some()
     {
-        let first_outer = if !pre_batch_contours.is_empty() {
+        let first_outer = if pre_batch_contours != 0 {
             Some(0usize)
         } else {
-            batch_events.iter().position(|e| e.4)
+            batch_events.iter().position(|e| e.3)
         };
         if first_outer == Some(batch_events.len() - 1) {
             // Only the very last op in the batch is an outside contour, so nothing followed it.
@@ -2404,8 +2634,8 @@ fn stage_rows(
         } else {
             // Replay the batch sequentially to pinpoint the first detaching op and refuse any op after it!
             let mut r_stock = pre_batch_stock;
-            let mut r_contours = pre_batch_contours;
-            for (b_spec, b_op, b_place, b_area, b_outer) in &batch_events {
+            let mut r_contours = active_contours[..pre_batch_contours].to_vec();
+            for ((b_spec, b_place, b_area, b_outer), b_op) in batch_events.iter().zip(&staged.operations[batch_start..]) {
                 if let Some(ref rel_id) = accepted_tabless_release {
                     return Err(bad(
                         cmd,
@@ -2439,6 +2669,7 @@ fn stage_rows(
         job: staged,
         stock,
         built,
+        active_contours,
         notes: replay_notes,
         released: accepted_tabless_release,
     })
@@ -2458,7 +2689,7 @@ fn plan_accept(s: &mut Session, p: &Value) -> Result<Value> {
             "the job has changed since the plan was made: run `cam.plan` again — accepting this one would post operations for a job that is no longer the one on screen",
         ));
     }
-    let Some(job) = s.cam.clone() else {
+    let Some(job) = s.cam.as_ref() else {
         return Err(bad(
             CMD,
             "there is no CAM job to take operations into: run `cam.plan`, which creates one when it is given a face and a material",
@@ -2569,31 +2800,32 @@ fn plan_accept(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|l| l.cuts.iter().any(|c| wanted.contains(c)))
         .cloned()
         .collect();
-    let orig_job_for_rebuild = job.clone();
     let site = u8::try_from(plan.setup).unwrap_or(0);
-    let StagedRows {
-        job: mut staged,
-        mut built,
-        notes: mut replay_notes,
-        ..
-    } = stage_rows(
-        s,
-        &job,
-        site,
-        &plan.ops,
-        &mount,
-        CMD,
-        |op| wanted.contains(&op.spec.id).then(|| op.reason(&plan)),
-    )?;
+    let (start, from) = if let Some(prefix) = plan.prefix.as_ref().filter(|p| p.matches(s, job, &plan, &wanted, &mount)) {
+        plan_stage(s, CMD, "taking the staged operations into the job", prefix.staged.built.len())?;
+        let mut start = prefix.staged.clone();
+        // Preview stages without prose. Install the same reasons as a fresh accept
+        // before planning the suffix and before derived-level gouge settlement.
+        let first = start.job.setup.operations.len() - start.built.len();
+        for (&index, spec) in start.built.iter().zip(&mut start.job.setup.operations[first..]) {
+            spec.reason = plan.ops[index].reason(&plan);
+        }
+        (start, prefix.end)
+    } else {
+        (start_staging(s, job, site, &mount, None, CMD)?, 0)
+    };
+    let StagedRows { job: staged, built, mut notes, .. } = stage_rows(s, start, site, &plan.ops, from, CMD, |op| {
+        wanted.contains(&op.spec.id).then(|| op.reason(&plan))
+    })?;
     // R8-P0-02B: Route EVERY acceptance batch (including final-index rotary and flat-flip batches)
     // through canonical setup-grouped `plan_setup_over` so cross-setup holding boundaries,
     // physical connectivity, downstream carried stock, and hand-loaded order are ALWAYS enforced
     // identically with full atomic rollback on error!
-    let resume_at = if mount.is_empty() { orig_job_for_rebuild.setup.operations.len() } else { 0 };
+    let resume_at = if mount.is_empty() { job.setup.operations.len() } else { 0 };
     let mut rebuilt = crate::cmd::cam::job::plan_setup_over(
         s,
         &staged.setup,
-        Some(&orig_job_for_rebuild),
+        Some(job),
         resume_at,
         Some(staged.machine.clone()),
         CMD,
@@ -2601,11 +2833,7 @@ fn plan_accept(s: &mut Session, p: &Value) -> Result<Value> {
     // R9-P1-03: Accepting operations changes the program on `site` and every later setup, so
     // invalidate obsolete skips, per-place acceptances, and residual readings from `site` onward.
     crate::cmd::cam::job::invalidate_from_setup(&mut rebuilt, site);
-    staged = rebuilt;
-    built.sort_by_key(|(index, _, _, _)| *index);
-    let mut notes: Vec<String> = Vec::new();
-    notes.append(&mut replay_notes);
-    for (_, _, _, spec) in &built {
+    for spec in &staged.setup.operations[staged.setup.operations.len() - built.len()..] {
         notes.push(format!(
             "{} {} · T{} · {:.2} mm deep · {}",
             spec.id,
@@ -2615,8 +2843,8 @@ fn plan_accept(s: &mut Session, p: &Value) -> Result<Value> {
             spec.reason
         ));
     }
-    let prev_cam_for_rollback = s.cam.clone();
-    s.cam = Some(staged);
+    drop(staged);
+    let prev_cam_for_rollback = s.cam.replace(rebuilt);
     job_changed(s);
     // Settle any derived level row whose rebuilt path `cam.verify` charges with a gouge right away,
     // BEFORE persisting skips, residuals, or the document, rolling back the session on error.
@@ -2705,6 +2933,7 @@ fn plan_accept(s: &mut Session, p: &Value) -> Result<Value> {
     // proposal, settled declines become `declined` (never re-offered as retryable duplicates), and
     // the proposal's fingerprint of the job is refreshed so a second accept is not refused as stale.
     if let Some(cached) = s.cam_plan.as_mut() {
+        cached.prefix = None;
         for op in cached.ops.iter_mut() {
             if accepted.contains(&op.spec.id) {
                 op.state = "present";
@@ -2740,6 +2969,7 @@ fn plan_accept(s: &mut Session, p: &Value) -> Result<Value> {
             min_area_mm2: cached_snap.hold.min_area_mm2,
         };
         let hold_target = part_under(s, &live_job, setup_u8, None, CMD);
+        let mut warnings = cached_snap.warnings;
         if let Some(refreshed_hold) = hold_pass(
             s,
             &live_job,
@@ -2748,10 +2978,12 @@ fn plan_accept(s: &mut Session, p: &Value) -> Result<Value> {
             setup_u8,
             &cached_snap.ops,
             hold_limits,
+            &mut warnings,
             CMD,
         ) && let Some(cached) = s.cam_plan.as_mut()
         {
             cached.hold = refreshed_hold;
+            cached.warnings = warnings;
         }
     }
     let machine = crate::cmd::machine::active(s)?;
@@ -3099,7 +3331,7 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
             words: "the run order in the job was set by hand, so the proposal keeps it".to_string(),
         }
     } else {
-        plan_order(job, setup_body.as_ref(), &mut pass.ops, pinned)
+        plan_order(&plan, setup_body.as_ref(), &mut pass.ops, pinned, &pass.held_stock)
     };
     if mode != "feature" && mode != "group" && !mode.is_empty() {
         return Err(bad(
@@ -3108,9 +3340,10 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
         ));
     }
     order.pinned = pinned;
-    if let Some(ref deburr_input) = q.deburr
-        && let Some(cfg) = deburr_input.resolve().map_err(|msg| bad(cmd, msg))?
-    {
+    let mut prefix = None;
+    'deburr: {
+        let Some(input) = &q.deburr else { break 'deburr };
+        let Some(cfg) = input.resolve().map_err(|msg| bad(cmd, msg))? else { break 'deburr };
         let at = pass
             .ops
             .iter()
@@ -3128,16 +3361,29 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
             .filter(|l| pass.ops.iter().any(|op| op.state == "proposed" && l.cuts.contains(&op.spec.id)))
             .cloned()
             .collect();
-        let prefix = stage_rows(
-            s,
-            job,
-            site,
-            &pass.ops[..at],
-            &mount_for_deburr,
-            cmd,
-            |op| (op.state == "proposed").then(String::new),
-        );
-        match prefix {
+        // choose_loads already resolved each proposed cutter on its final slot.
+        // Mirror CamSetup::tools(): the legacy singleton is used only when
+        // the explicit list is empty *after* appending the proposed mounts.
+        let legacy_replaced = job.setup.tools.is_empty() && !mount_for_deburr.is_empty();
+        let rack = job.tools.iter().filter(|_| !legacy_replaced).chain(mount_for_deburr.iter().map(|l| &l.job_tool));
+        let tool = match pick_auto_deburr_tool(rack, &cfg) {
+            Ok(tool) => tool,
+            Err(why) => {
+                pass.skipped.push(PlanSkip {
+                    feature: format!("auto-deburr ({:.2} mm break)", cfg.width),
+                    why,
+                    ..PlanSkip::plain()
+                });
+                break 'deburr;
+            }
+        };
+        // On flat A plan_view_of is just a clone. The first attempt already
+        // ran plan_start_stock + replay_held_rows on exactly this mounted job.
+        let held = (site == 0 && !job.is_rotary() && mount_for_deburr.is_empty()).then_some(first_unstamped.held_stock);
+        let preview = start_staging(s, job, site, &mount_for_deburr, held, cmd).and_then(|start| {
+            stage_rows(s, start, site, &pass.ops[..at], 0, cmd, |op| (op.state == "proposed").then(String::new))
+        });
+        match preview {
             Ok(staged) if staged.released.is_none() => {
                 let old_len = pass.ops.len();
                 propose_auto_deburr(
@@ -3145,6 +3391,7 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
                     &staged.job,
                     site,
                     &cfg,
+                    tool,
                     &staged.stock,
                     &mut pass.ops,
                     at,
@@ -3176,6 +3423,27 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
                         pass.ops.len(),
                         order.changes_after
                     );
+                }
+                // Even a prefix with no new cuts can carry an expensive
+                // replay of already committed rows into a deburr-only accept.
+                if let Some(world) = s.cached_world_state() {
+                    prefix = Some(Arc::new(StagedPrefix {
+                        revision: s.revision,
+                        doc_writes: s.doc_writes,
+                        doc: Arc::downgrade(&s.doc),
+                        world: Arc::downgrade(&world),
+                        program: Arc::downgrade(&job.program_revision),
+                        setup: job.setup.clone(),
+                        request: plan_key(q),
+                        machine: job.machine.clone(),
+                        stock: job.stock.size.map(f64::to_bits),
+                        sketches: job.sketch_regions.keys().copied().collect(),
+                        site,
+                        mount: mount_for_deburr.iter().map(|l| l.tool.clone()).collect(),
+                        rows: pass.ops.iter().map(StageInput::of).collect(),
+                        end: at,
+                        staged,
+                    }));
                 }
             }
             Ok(staged) => {
@@ -3234,7 +3502,7 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
         min_area_mm2: q.hold.as_ref().and_then(|h| h.min_area_mm2).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(defaults.min_area_mm2),
     };
     let hold_target = part_under(s, job, site, None, cmd);
-    let hold = hold_pass(s, job, setup_body.as_ref(), hold_target.as_ref(), site, &pass.ops, limits, cmd).unwrap_or_else(|| {
+    let hold = hold_pass(s, &plan, setup_body.as_ref(), hold_target.as_ref(), site, &pass.ops, limits, &mut warnings, cmd).unwrap_or_else(|| {
         crate::schema::cam_plan::CamPlanHoldView {
             min_bridge_mm: limits.min_bridge_mm,
             min_area_mm2: limits.min_area_mm2,
@@ -3277,6 +3545,7 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
         hold,
         waste,
         base_stock: pass.base_stock,
+        prefix,
     })
 }
 
@@ -3287,6 +3556,72 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
 /// is rebuilt whenever a row changes. A millimetre still resolves a 2 mm bridge (the smallest the
 /// default minimum allows) into two cells and a released part into none.
 const HOLD_CELL_MM: f64 = 1.0;
+const FLEX_LIMIT_MM: f64 = 0.03;
+
+// Approximate room-temperature axial moduli in N/mm² for screening only.
+// Prefer the matching document material card (Pa), assuming stock X is material X.
+fn axial_modulus(s: &Session, material: &str) -> Option<f64> {
+    if let Some(card) = s.doc.user_material(material.trim()).and_then(|m| m.physical_card.as_ref())
+        && let Ok(value) = card.card().directional_modulus([1., 0., 0.])
+    {
+        return Some(value.young_modulus_pa / 1e6);
+    }
+    let m = material.to_ascii_lowercase();
+    [
+        ("cpvc", 3500.),
+        ("pvc", 3000.),
+        ("acetal", 3000.),
+        ("delrin", 3000.),
+        ("pom", 3000.),
+        ("hdpe", 900.),
+        ("acryl", 3100.),
+        ("pmma", 3100.),
+        ("alumin", 69000.),
+        ("6061", 69000.),
+        ("7075", 69000.),
+    ]
+    .into_iter()
+    .find_map(|(key, e)| m.contains(key).then_some(e))
+}
+
+// Average tangential force P/v is a load proxy, not a peak cutting force.
+// A helical bore can slot. Drilling thrust isn't represented by the milling model.
+fn milling_force(job: &CamJob, op: &PlanOp) -> Option<f64> {
+    if op.estimated || op.motion.is_empty() || op.tool_diameter <= 0. || op.spec.op == "drill" {
+        return None;
+    }
+    let kc = cam_verify::power_for(&job.material)?.kc;
+    let ae = if op.spec.op == "bore" { op.tool_diameter } else { cam_verify::engagement_of(&op.spec.op, op.tool_diameter, op.stepover) };
+    let depth = match op.target {
+        Target::Face { skim, .. } => skim,
+        _ => op.spec.depth.map_or(op.stepdown, |d| d.abs() + op.surface),
+    };
+    let watts = cam_verify::cut_power(op.stepdown.min(depth), ae, op.feed, kc);
+    // An omitted operation RPM inherits the mounted cutter's speed.
+    let rpm = if op.rpm > 0. { op.rpm } else { job.tool_for(op.spec.tool)?.tool.rpm };
+    let speed = std::f64::consts::PI * op.tool_diameter * rpm / 60_000.;
+    (watts > 0. && speed > 0.).then(|| watts / speed)
+}
+
+fn cantilever_job(job: &CamJob) -> bool {
+    job.setup.rotary.as_ref().is_some_and(|r| !r.tailstock)
+}
+
+fn rotary_advice(warnings: &mut Vec<String>, cross: bool, worst: Option<(&str, f64, f64)>) {
+    warnings.retain(|w| !w.starts_with("Rotary neck:") && !w.starts_with("Rotary flex:"));
+    if cross {
+        warnings.push(
+            "Rotary neck: an earlier index thins the support before later bulk cuts. Revisit that angle for profiling after bulk removal.".into(),
+        );
+    }
+    if let Some((id, length, delta)) = worst
+        && delta > FLEX_LIMIT_MM
+    {
+        warnings.push(format!(
+            "Rotary flex: `{id}` at {length:.1} mm stickout, estimated {delta:.3} mm. Cut bulk first, leave 0.15 mm radial for a light outer finish, then repeat at zero offset (spring pass)."
+        ));
+    }
+}
 
 /// **Walk the program's own rows and ask, after each, what still holds the part to the blank.**
 ///
@@ -3306,6 +3641,7 @@ fn hold_pass(
     site: u8,
     ops: &[PlanOp],
     limits: crate::cmd::cam_hold::Limits,
+    warnings: &mut Vec<String>,
     cmd: &'static str,
 ) -> Option<crate::schema::cam_plan::CamPlanHoldView> {
     let Some(part) = part else { return None };
@@ -3313,8 +3649,24 @@ fn hold_pass(
         return None;
     }
     let mut stock = plan_start_stock(s, job, site, cmd).ok()?;
+    use crate::cmd::cam_hold::Sections;
+    let cantilever = cantilever_job(job);
+    let modulus = cantilever.then(|| axial_modulus(s, &job.material)).flatten();
+    let prior_neck = if cantilever && site > 0 {
+        let blank = StockModel::blank_of(job, job.setup.index_of(usize::from(site)));
+        Sections::read(&blank).neck_after(&Sections::read(&stock))
+    } else {
+        None
+    };
+    let mut cross = false;
+    let mut worst_flex: Option<(&str, f64, f64)> = None;
     let mut hold_replay_notes: Vec<String> = Vec::new();
     replay_held_rows(s, job, site, &mut stock, &mut hold_replay_notes, cmd);
+    let mut sections = cantilever.then(|| Sections::read(&stock));
+    let later_bulk = cantilever && job.setup.operations.iter().any(|spec| {
+        spec.setup > site && matches!(spec.op.as_str(), "face" | "bore" | "drill" | "pocket" | "adaptive")
+            && job.operations.iter().any(|o| o.id == spec.id)
+    });
     let footprint = |x: f64, y: f64| part.at(x, y).is_finite();
     let mut rows: Vec<crate::schema::cam_plan::CamPlanHoldRowView> = Vec::with_capacity(ops.len());
     let mut first_unheld: Option<String> = None;
@@ -3324,6 +3676,22 @@ fn hold_pass(
             continue;
         }
         take_target(&mut stock, job, setup_body, &op.target, &op.motion, op.tool_diameter, op.spec.tool);
+        if let Some(before) = sections.as_mut() {
+            let after = Sections::read(&stock);
+            if let Some(index) = before.last_cut(&after) {
+                let neck = before.neck_after(&after);
+                let bulk = matches!(op.spec.op.as_str(), "face" | "pocket" | "drill" | "bore" | "adaptive") && op.stage != "finish";
+                cross |= (bulk && neck.is_none() && prior_neck.is_some_and(|i| i < index)) || (later_bulk && neck.is_some() && op.spec.op != "face");
+                if let Some(e) = modulus
+                    && let Some(force) = milling_force(job, op)
+                    && let Some((l, delta)) = before.flex(index, force, e)
+                    && worst_flex.is_none_or(|(_, _, d)| delta > d)
+                {
+                    worst_flex = Some((&op.spec.id, l, delta));
+                }
+            }
+            *before = after;
+        }
         let reading = crate::cmd::cam_hold::read(&stock, &footprint, HOLD_CELL_MM, limits);
         if std::env::var_os("SC_HOLD_DEBUG").is_some() {
             let (nx, ny) = stock.grid();
@@ -3350,6 +3718,7 @@ fn hold_pass(
             words: format!("after `{}`: {}", op.spec.id, reading.words),
         });
     }
+    rotary_advice(warnings, cross, worst_flex);
     // R12-P1-02: Single shared intentional-release predicate across both accepted and proposed
     // branches: only a tabless `Target::Outline` parting cut that genuinely disconnects the part
     // qualifies for `"released at the end"`. A connected tabbed outline that fails the operator's
@@ -3492,6 +3861,7 @@ fn plan_order(
     body: Option<&ModelBody>,
     ops: &mut [PlanOp],
     pinned: bool,
+    held_stock: &StockModel,
 ) -> CamPlanOrderView {
     let rows: Vec<sequence::Row> = ops
         .iter()
@@ -3507,15 +3877,20 @@ fn plan_order(
         })
         .collect();
     let movable: Vec<bool> = ops.iter().map(|o| o.state == "proposed").collect();
-    let pass = sequence::sequence_with(
-        &rows,
-        job.stock_envelope(),
-        |stock: &mut StockModel, i| {
-            let op = &ops[i];
+    let advance = |stock: &mut StockModel, i: usize| {
+        let op = &ops[i];
+        if !job.is_rotary() || movable[i] {
             take_target(stock, job, body, &op.target, &op.motion, op.tool_diameter, op.spec.tool);
-        },
-        &movable,
-    );
+        }
+    };
+    let pass = if job.is_rotary() {
+        let roles = ops.iter().map(|op| {
+            sequence::rotary_role(&op.spec.op, crate::cmd::cam::job::is_outside_contour_in_job(job, &op.spec, None))
+        }).collect();
+        sequence::sequence_from(&rows, held_stock, advance, &movable, roles)
+    } else {
+        sequence::sequence_with(&rows, job.stock_envelope(), advance, &movable)
+    };
     // Take the pass's order, by id: the permutation is a permutation, so every row is still here.
     if pass.moved {
         let mut taken: Vec<Option<PlanOp>> = ops.iter().map(|_| None).collect();
@@ -3535,7 +3910,7 @@ fn plan_order(
             }
         }
     }
-    crate::cmd::cam::order::view_of(&pass, pinned, false)
+    crate::cmd::cam::order::view_of(&pass, pinned, false, job.is_rotary())
 }
 
 /// The job as one setup sees it.
@@ -4757,6 +5132,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                     }
                     None => "plan",
                 };
+                spec.cut = plastic_roughing_defaults(job, job.tool_for(spec.tool).unwrap_or(tool), true);
                 match measure(job, &spec, Some(&stock), part_map.as_ref(), cmd) {
                     Ok(m) => {
                         let numbers = &m.settings;
@@ -5864,11 +6240,10 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
         {
             let probe_check = CamOperation {
                 id: format!("plan-{}-pocket", ops.len() + 1),
-                op: "pocket".to_string(),
                 region: Some(CamRegion { loops: vec![ordinal], polygon: Vec::new(), sketch: None, column, silhouette: false }),
                 depth: Some(floor.depth),
                 setup: site,
-                ..CamOperation::default()
+                ..planned_op("pocket")
             };
             let already_here = state_of(job, &probe_check) == "present";
             // R13-P2-01: When the job holds an active roughing pocket on this loop leaving a
@@ -5977,13 +6352,12 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
         // A cutter the operator pinned on this feature is tried first, and kept if it fits.
         let probe = CamOperation {
             id: format!("plan-{}-pocket", ops.len() + 1),
-            op: "pocket".to_string(),
             // `column` is written only where the mouth is proven empty at every height
             // ([`mouth_truth`]): a row that cuts a void is priced and accepted as one.
             region: Some(CamRegion { loops: vec![ordinal], polygon: Vec::new(), sketch: None, column, silhouette: false }),
             depth: Some(floor.depth),
             setup: site,
-            ..CamOperation::default()
+            ..planned_op("pocket")
         };
         let pin = pinned_for_stage(job, &probe, PinStage::Rough);
         let mut candidates = mills_widest_first(job);
@@ -6074,13 +6448,12 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
             let id = format!("plan-{}-pocket", ops.len() + 1);
             let mut spec = CamOperation {
                 id: id.clone(),
-                op: "pocket".to_string(),
                 tool: Some(tool.number),
                 region: Some(CamRegion { loops: vec![ordinal], polygon: Vec::new(), sketch: None, column, silhouette: false }),
                 depth: Some(floor.depth),
                 cut: solidcraft_doc::cam::CamOverrides { stepover: coarser, ..Default::default() },
                 setup: site,
-                ..CamOperation::default()
+                ..planned_op("pocket")
             };
             // The sequence is the same one a measured pocket gets: a priced row is still a rough,
             // and the allowance it leaves is still the finishing pass's number. Pricing the
@@ -6218,12 +6591,11 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
         let id = format!("plan-{}-pocket", ops.len() + 1);
         let mut spec = CamOperation {
             id: id.clone(),
-            op: "pocket".to_string(),
             tool: Some(tool.number),
             region: Some(CamRegion { loops: vec![ordinal], polygon: Vec::new(), sketch: None, column, silhouette: false }),
             depth: Some(floor.depth),
             setup: site,
-            ..CamOperation::default()
+            ..planned_op("pocket")
         };
         // **Rough, then finish — with two cutters.** The row that clears this pocket leaves the
         // allowance its material's preset states, and the row after it takes exactly that off with
@@ -6422,7 +6794,6 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
             let id = format!("plan-{}-through", ops.len() + 1);
             let probe_spec = CamOperation {
                 id: id.clone(),
-                op: "pocket".to_string(),
                 tool: None,
                 region: Some(CamRegion {
                     loops: Vec::new(),
@@ -6433,7 +6804,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                 }),
                 depth: Some(depth),
                 setup: site,
-                ..CamOperation::default()
+                ..planned_op("pocket")
             };
             let already_present = state_of(job, &probe_spec) == "present";
             // **Nothing standing means somebody already took it.** Probe the interior core (clear
@@ -6724,7 +7095,6 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
             if !skip_outline {
             let probe = CamOperation {
                 id: format!("plan-{}-contour", ops.len() + 1),
-                op: "contour".to_string(),
                 side: Some("outside".to_string()),
                 region: Some(CamRegion {
                     loops: if ordinal == 0 { Vec::new() } else { vec![ordinal] },
@@ -6742,7 +7112,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                 depth: Some(sampled),
                 tabs: tabs.clone(),
                 setup: site,
-                ..CamOperation::default()
+                ..planned_op("contour")
             };
             let pin = pinned(job, &probe);
             let mut candidates = mills_widest_first(job);
@@ -6941,7 +7311,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
 
 /// Pick the best compatible mounted deburring cutter for `cfg`, or return a clear refusal reason.
 fn pick_auto_deburr_tool<'a>(
-    job: &'a CamJob,
+    mut tools: impl Iterator<Item = &'a JobTool>,
     cfg: &crate::schema::cam_plan::ResolvedAutoDeburr,
 ) -> std::result::Result<&'a JobTool, String> {
     let check_tool = |t: &JobTool| -> std::result::Result<f64, String> {
@@ -6993,7 +7363,7 @@ fn pick_auto_deburr_tool<'a>(
     };
 
     if let Some(slot) = cfg.tool {
-        let Some(t) = job.tools.iter().find(|t| t.number == slot) else {
+        let Some(t) = tools.find(|t| t.number == slot) else {
             return Err(format!("requested deburr tool slot T{slot} is not mounted in the rack"));
         };
         check_tool(t)?;
@@ -7003,7 +7373,7 @@ fn pick_auto_deburr_tool<'a>(
     let mut cones: Vec<(&JobTool, f64)> = Vec::new();
     let mut balls: Vec<(&JobTool, f64)> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
-    for t in &job.tools {
+    for t in tools {
         if t.tool.is_cone() {
             match check_tool(t) {
                 Ok(_) => {
@@ -7048,6 +7418,7 @@ fn propose_auto_deburr(
     job: &CamJob,
     site: u8,
     cfg: &crate::schema::cam_plan::ResolvedAutoDeburr,
+    tool: &JobTool,
     work_stock: &StockModel,
     ops: &mut Vec<PlanOp>,
     at: usize,
@@ -7057,18 +7428,6 @@ fn propose_auto_deburr(
     prior_checked_exact: bool,
     cmd: &'static str,
 ) -> Result<()> {
-    let tool = match pick_auto_deburr_tool(job, cfg) {
-        Ok(t) => t,
-        Err(why) => {
-            skipped.push(PlanSkip {
-                feature: format!("auto-deburr ({:.2} mm break)", cfg.width),
-                why,
-                ..PlanSkip::plain()
-            });
-            return Ok(());
-        }
-    };
-
     let detach_reason: Option<String> = if job.is_rotary() {
         if prior_checked_exact {
             None
@@ -7790,7 +8149,6 @@ fn reconcile_open_columns(
         let id = format!("plan-{}-void", ops.len() + 1);
         let spec = CamOperation {
             id: id.clone(),
-            op: "pocket".to_string(),
             tool: Some(tool.number),
             region: Some(CamRegion {
                 loops: Vec::new(),
@@ -7800,7 +8158,7 @@ fn reconcile_open_columns(
                 silhouette: false,
             }),
             depth: Some(depth),
-            ..CamOperation::default()
+            ..planned_op("pocket")
         };
         let carried_word = if stock.carried() {
             format!("this is the material setup {before} left standing in it from the other side, and ")
@@ -8986,14 +9344,13 @@ fn level_finish_row(
         }
         let spec = CamOperation {
             id: format!("plan-{}-rest", ops.len() + 1),
-            op: "rest".to_string(),
             face: Some(face_index as u64),
             member_faces: members.to_vec(),
             tool: Some(tool.number),
             reference_tool: Some(last.number),
             depth: Some(depth),
             setup: site,
-            ..CamOperation::default()
+            ..planned_op("rest")
         };
         let t_measure = std::time::Instant::now();
         let measured = if members.is_empty() {
@@ -9105,14 +9462,13 @@ fn level_finish_row(
     );
     let spec = CamOperation {
         id: format!("plan-{}-rest", ops.len() + 1),
-        op: "rest".to_string(),
         face: Some(face_index as u64),
         member_faces: members.to_vec(),
         tool: Some(tool.number),
         reference_tool: Some(last.number),
         depth: Some(depth),
         setup: site,
-        ..CamOperation::default()
+        ..planned_op("rest")
     };
     push_op(
         ops,
@@ -9682,7 +10038,6 @@ fn blank_levels(
             .collect();
         let probe = CamOperation {
             id: format!("plan-{}-pocket", ops.len() + 1),
-            op: "pocket".to_string(),
             face: Some(index as u64),
             member_faces: group.members.clone(),
             depth: Some(depth),
@@ -9691,7 +10046,7 @@ fn blank_levels(
             // side B's level 45 faces down there, so every row of a carried setup was refused
             // ("face 45 … does not face up") and the level's openings were never planned.
             setup: site,
-            ..CamOperation::default()
+            ..planned_op("pocket")
         };
         let resolved = if group.members.is_empty() {
             cleared_elsewhere(s, job, &probe, Some(face), Some(stock), cmd)
@@ -9718,6 +10073,8 @@ fn blank_levels(
             eprintln!("STEP-UNION face {index} z {z:.6} members {:?} area {:.6} mm2", group.members, level_cleared.area().abs());
         }
         let ground = if stepped { &level_cleared } else { &face.region };
+        let open = plastic_steps(&job.material).is_some() && open_ground(ground, part.as_ref(), -depth);
+        let level_step = |tool: &JobTool| open.then(|| plastic_roughing_defaults(job, tool, false).stepover).flatten();
         let area_mm2 = ground.area().abs();
         let inner = ground.max_inscribed_point().map_or(0.0, |(_, r)| r);
         let read_ms = t_level.elapsed().as_secs_f64() * 1000.0;
@@ -9849,7 +10206,9 @@ fn blank_levels(
             } else {
                 (inner, area_mm2)
             };
-            let work = pocket_work(area_here, inner, tool.tool.diameter, &tool.settings, travel);
+            let step = level_step(tool);
+            let settings = Settings { stepover: step.unwrap_or(tool.settings.stepover), ..tool.settings };
+            let work = pocket_work(area_here, inner, tool.tool.diameter, &settings, travel);
             // Over the planning budget: priced, not dropped — the same bargain the face's own
             // pockets get, and the path is made when the operator accepts the row.
             //
@@ -9896,7 +10255,7 @@ fn blank_levels(
                     let spec = CamOperation {
                         tool: Some(tool.number),
                         cut: solidcraft_doc::cam::CamOverrides {
-                            stepover: work.within_budget_stepover(inner, tool.tool.diameter),
+                            stepover: if open { step } else { work.within_budget_stepover(inner, tool.tool.diameter) },
                             ..Default::default()
                         },
                         ..probe.clone()
@@ -9920,7 +10279,8 @@ fn blank_levels(
                 priced = Some((tool, work));
                 break;
             }
-            let spec = CamOperation { tool: Some(tool.number), ..probe.clone() };
+            let mut spec = CamOperation { tool: Some(tool.number), ..probe.clone() };
+            spec.cut.stepover = step;
             let t_measure = std::time::Instant::now();
             let measured = if stepped {
                 measure_level(job, &spec, stock, face, &level_cleared, part.as_ref(), cmd)
@@ -10001,7 +10361,8 @@ fn blank_levels(
         let shown_ground = ground.clone();
         match (chosen, priced) {
             (Some((tool, m)), _) => {
-                let spec = CamOperation { tool: Some(tool.number), ..probe };
+                let mut spec = CamOperation { tool: Some(tool.number), ..probe };
+                spec.cut.stepover = level_step(tool);
                 let op_id = covered_by(job, &spec).unwrap_or_else(|| spec.id.clone());
                 let op_state = state_of(job, &spec);
                 push_op(ops, stock, job, Some(body), PlanOp {
@@ -10057,7 +10418,7 @@ fn blank_levels(
                 ledger.push(level_row(index, z, area_mm2, op_state, op_id));
             }
             (None, Some((tool, work))) => {
-                let coarser = work.within_budget_stepover(inner, tool.tool.diameter);
+                let coarser = if open { level_step(tool) } else { work.within_budget_stepover(inner, tool.tool.diameter) };
                 let stepover = coarser.unwrap_or(work.stepover);
                 let settings = Settings { stepover, ..tool.settings };
                 let settled = pocket_work(area_mm2, inner, tool.tool.diameter, &settings, travel);
@@ -12607,14 +12968,13 @@ fn plan_finish(
         // A row of its own, named after the pass it finishes: `plan-2-pocket-finish` reads in the
         // job, the sheet and the program as the second half of `plan-2-pocket`.
         id: format!("{rough_id}-finish"),
-        op: "pocket".to_string(),
         setup: rough_spec.setup,
         face: rough_spec.face,
         after: Some(rough_id.to_string()),
         region: Some(rough_region),
         depth: Some(depth),
         cut: solidcraft_doc::cam::CamOverrides { stock_to_leave: Some(0.0), ..Default::default() },
-        ..CamOperation::default()
+        ..planned_op("pocket")
     };
     // Which cutters may finish this wall, best first. A finishing pass is never run with the
     // rougher — that is the whole point of the sequence — so the roughing slot is excluded before
@@ -15623,4 +15983,355 @@ mod cutter_disc_tests {
         );
     }
 
+}
+
+
+#[cfg(test)]
+mod cam_wave3 {
+    use super::*;
+    use crate::cmd::cam_hold::Sections;
+    use serde_json::json;
+
+    fn block() -> Session {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":40, "width":20, "height":8, "body_name":"Block"})).unwrap();
+        s.selection = vec![crate::Sel::Body { name: "Block".into() }];
+        s
+    }
+
+    fn deburr_job(chamfer: bool) -> Session {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":40, "width":40, "height":10, "body_name":"Plate"})).unwrap();
+        s.selection = vec![crate::Sel::Body { name: "Plate".into() }];
+        s.execute(
+            "cam.job.create",
+            &json!({"material":"aluminum_6061", "face_allowance":0.5, "stock":[50.0,50.0,10.5]}),
+        )
+        .unwrap();
+        if chamfer {
+            s.execute(
+                "cam.tools.set",
+                &json!({"tools":[
+                    {"number":1, "diameter":3.175, "shank":3.175, "flute_length":20.0, "overall_length":45.0,
+                     "rpm":12000.0, "feed":400.0, "plunge":150.0, "stepdown":2.0, "stepover":1.6},
+                    {"number":2, "kind":"chamfer", "diameter":6.0, "shank":6.0, "tip_angle":90.0,
+                     "tip_diameter":0.0, "flute_length":20.0, "overall_length":50.0,
+                     "rpm":12000.0, "feed":400.0, "plunge":150.0, "stepdown":1.0, "stepover":0.4}
+                ]}),
+            )
+            .unwrap();
+        }
+        s
+    }
+
+    #[test]
+    fn missing_deburr_tool_only_adds_the_original_refusal_and_never_stages() {
+        let mut s = deburr_job(false);
+        s.execute("cam.plan", &json!({"auto_load":false})).unwrap();
+        let mut expected = s.cam_plan.clone().unwrap();
+        assert!(expected.ops.iter().any(|op| op.state == "proposed"));
+        expected.skipped.push(PlanSkip {
+            feature: "auto-deburr (0.30 mm break)".into(),
+            why: "no chamfer or V-bit is mounted in the rack for auto-deburr (mount a 90° chamfer/V-bit or pass `deburr: { allow_ball: true }`)".into(),
+            ..PlanSkip::plain()
+        });
+        STAGE_WORK.with(|work| work.set((0, 0)));
+        let actual = s.execute("cam.plan", &json!({"auto_load":false,"deburr":true})).unwrap();
+        assert_eq!(STAGE_WORK.with(|work| work.get()), (0, 0));
+        assert_eq!(actual, to_value(expected.view()).unwrap());
+        assert!(s.cam_plan.as_ref().unwrap().prefix.is_none());
+    }
+
+    fn assert_same_stock(left: &StockModel, right: &StockModel) {
+        let (a, b) = (left.field(), right.field());
+        assert_eq!(a.depth, b.depth);
+        assert_eq!(a.end, b.end);
+        assert_eq!(a.cover, b.cover);
+        assert_eq!(a.split_bands, b.split_bands);
+        for i in 0..a.depth.len() {
+            assert_eq!(a.non_disc_intervals.get(&i), b.non_disc_intervals.get(&i));
+        }
+        assert_eq!(a.checksum(), b.checksum());
+    }
+
+    #[test]
+    fn cached_prefix_and_fresh_accept_match_including_motion_stock_and_findings() {
+        let mut cached = deburr_job(true);
+        let mut fresh = deburr_job(true);
+        let params = json!({"auto_load":false,"deburr":true});
+        cached.execute("cam.plan", &params).unwrap();
+        fresh.execute("cam.plan", &params).unwrap();
+        let plan = cached.cam_plan.as_ref().unwrap();
+        let prefix = plan.prefix.as_ref().unwrap();
+        assert!(!prefix.staged.built.is_empty());
+        assert_eq!(plan.ops[prefix.end].spec.op, "deburr");
+        let count = plan.ops.iter().filter(|op| op.state == "proposed").count();
+        let suffix = plan.ops[prefix.end..].iter().filter(|op| op.state == "proposed").count();
+        assert_eq!(suffix, 1);
+
+        // Check the actual cached material before the mandatory rebuild can
+        // mask a difference in the stock used for remapping deburr edges.
+        let cmd = "cam.plan.accept";
+        let start = start_staging(&cached, cached.cam.as_ref().unwrap(), 0, &[], None, cmd).unwrap();
+        let direct = stage_rows(&cached, start, 0, &plan.ops[..prefix.end], 0, cmd, |op| {
+            (op.state == "proposed").then(|| op.reason(plan))
+        }).unwrap();
+        assert_eq!(direct.built, prefix.staged.built);
+        assert_eq!(direct.notes, prefix.staged.notes);
+        assert_eq!(direct.released, prefix.staged.released);
+        assert_same_stock(&direct.stock, &prefix.staged.stock);
+        drop(direct);
+
+        fresh.cam_plan.as_mut().unwrap().prefix = None;
+        STAGE_WORK.with(|work| work.set((0, 0)));
+        let reused = cached.execute("cam.plan.accept", &json!({})).unwrap();
+        assert_eq!(STAGE_WORK.with(|work| work.replace((0, 0))), (0, suffix));
+        let reference = fresh.execute("cam.plan.accept", &json!({})).unwrap();
+        assert_eq!(STAGE_WORK.with(|work| work.get()), (1, count));
+        assert_eq!(reused, reference);
+        assert!(cached.cam_plan.as_ref().unwrap().prefix.is_none());
+        let a = cached.cam.as_ref().unwrap();
+        let b = fresh.cam.as_ref().unwrap();
+        assert_eq!(a.setup, b.setup);
+        assert_eq!(format!("{:?}", a.operations), format!("{:?}", b.operations));
+        assert_eq!(format!("{:?}", a.placement), format!("{:?}", b.placement));
+        let stock = |s: &Session, job: &CamJob| {
+            let mut stock = plan_start_stock(s, job, 0, "cam.plan.accept").unwrap();
+            replay_held_rows(s, job, 0, &mut stock, &mut Vec::new(), "cam.plan.accept");
+            stock
+        };
+        let (a_stock, b_stock) = (stock(&cached, a), stock(&fresh, b));
+        assert_same_stock(&a_stock, &b_stock);
+        let verify = json!({"cell_mm":0.2});
+        let a_report = cached.execute("cam.verify", &verify).unwrap();
+        let b_report = fresh.execute("cam.verify", &verify).unwrap();
+        assert!(a_report["findings"].is_array());
+        assert_eq!(a_report["findings"], b_report["findings"]);
+    }
+
+    #[test]
+    fn prefix_requires_all_rows_in_order_unchanged_specs_and_the_original_job() {
+        let mut s = deburr_job(true);
+        s.execute("cam.plan", &json!({"auto_load":false,"deburr":true})).unwrap();
+        let plan = s.cam_plan.clone().unwrap();
+        let prefix = plan.prefix.as_ref().unwrap();
+        let job = s.cam.as_ref().unwrap();
+        let ids: Vec<_> = plan.ops.iter().filter(|op| op.state == "proposed").map(|op| op.spec.id.clone()).collect();
+        assert!(ids.len() >= 2);
+        assert!(prefix.matches(&s, job, &plan, &ids, &[]));
+        assert!(!prefix.matches(&s, job, &plan, &ids[..1], &[]));
+        let mut reversed = ids.clone();
+        reversed.reverse();
+        assert!(!prefix.matches(&s, job, &plan, &reversed, &[]));
+        let mut edited = plan.clone();
+        edited.ops.swap(0, 1);
+        assert!(!prefix.matches(&s, job, &edited, &ids, &[]));
+        let mut edited = plan.clone();
+        edited.ops[prefix.staged.built[0]].spec.cut.feed = Some(123.456);
+        assert!(!prefix.matches(&s, job, &edited, &ids, &[]));
+        let mut changed = job.clone();
+        changed.setup.safe_z += 0.5;
+        assert!(!prefix.matches(&s, &changed, &plan, &ids, &[]));
+        let mut changed = job.clone();
+        changed.stock.size[0] += 0.5;
+        assert!(!prefix.matches(&s, &changed, &plan, &ids, &[]));
+        s.revision += 1;
+        assert!(!prefix.matches(&s, s.cam.as_ref().unwrap(), &plan, &ids, &[]));
+        s.revision -= 1;
+        let mut changed = s.cam.as_ref().unwrap().clone();
+        changed.machine.name.push_str(" (edited)");
+        assert!(!prefix.matches(&s, &changed, &plan, &ids, &[]));
+
+        // A program change invalidates the prefix even if the setup is
+        // identical. Restore this fixture so the partial accept tests only IDs.
+        let old_job = s.cam.clone();
+        job_changed(&mut s);
+        assert!(!prefix.matches(&s, s.cam.as_ref().unwrap(), &plan, &ids, &[]));
+        s.cam = old_job;
+        assert!(prefix.matches(&s, s.cam.as_ref().unwrap(), &plan, &ids, &[]));
+
+        // Even the first row alone must take the ordinary transactional path.
+        STAGE_WORK.with(|work| work.set((0, 0)));
+        s.execute("cam.plan.accept", &json!({"ids":[ids[0]]})).unwrap();
+        assert_eq!(STAGE_WORK.with(|work| work.get()), (1, 1));
+        assert!(s.cam_plan.as_ref().unwrap().prefix.is_none());
+    }
+
+    #[test]
+    fn complete_prefix_is_reused_even_when_no_rim_passes_clearance() {
+        let mut s = deburr_job(true);
+        s.execute("cam.plan", &json!({"auto_load":false, "deburr":{"min_wall_clearance_mm":100.0}})).unwrap();
+        let plan = s.cam_plan.as_ref().unwrap();
+        assert_eq!(plan.prefix.as_ref().unwrap().end, plan.ops.len());
+        assert!(plan.ops.iter().all(|op| op.spec.op != "deburr"));
+        STAGE_WORK.with(|work| work.set((0, 0)));
+        s.execute("cam.plan.accept", &json!({})).unwrap();
+        assert_eq!(STAGE_WORK.with(|work| work.get()), (0, 0));
+    }
+
+    #[test]
+    fn plastic_retool_rechecks_power_and_replaces_the_warning() {
+        let mut s = block();
+        s.execute(
+            "cam.job.create",
+            &json!({"material":"CPVC","face_allowance":2.0,"stock":[54.,34.,10.],"tools":[
+                {"number":1,"diameter":3.175,"feed":1000.,"rpm":12000.},
+                {"number":2,"diameter":6.,"shank":6.,"feed":1000.,"rpm":12000.}
+            ]}),
+        )
+        .unwrap();
+        // A 10 W test spindle can drive the smaller cutter at its preset but not the larger one.
+        s.cam.as_mut().unwrap().machine.spindle.power_w = 10.;
+        s.execute("cam.plan", &json!({"auto_load":false})).unwrap();
+        let id = s.cam_plan.as_ref().unwrap().ops.iter().find(|o| o.spec.op == "face").unwrap().spec.id.clone();
+        for slot in [1, 2, 1] {
+            s.execute("cam.plan.set", &json!({"id":id,"tool":slot})).unwrap();
+            let plan = s.cam_plan.as_ref().unwrap();
+            let row = plan.ops.iter().find(|o| o.spec.id == id).unwrap();
+            let power = cam_verify::power_of("CPVC", "face", row.tool_diameter, row.stepdown, row.stepover, row.feed, Some(10.)).unwrap();
+            assert!(!power.fails(), "{power:?}");
+            assert_eq!(row.spec.cut.stepdown, Some(row.stepdown));
+            let note = format!("`{id}` was cut back");
+            assert_eq!(plan.warnings.iter().filter(|w| w.starts_with(&note)).count(), usize::from(slot == 2));
+            assert_eq!(row.advisory.as_deref().is_some_and(|a| a.contains(&note)), slot == 2);
+            if slot == 2 {
+                assert!(row.stepdown < 1.8);
+                assert!(row.motion.iter().any(|seg| (seg.to()[2] + row.stepdown).abs() < 1e-6));
+            }
+        }
+    }
+
+    #[test]
+    fn switching_material_releases_old_step_pins() {
+        let mut s = block();
+        s.execute("cam.job.create", &json!({"material":"PVC","tools":[
+            {"number":1,"diameter":3.175,"stepover":0.8,"stepdown":0.6}
+        ]})).unwrap();
+        assert!(s.cam.as_ref().unwrap().setup.tools[0].step_pins.is_some());
+        s.execute("cam.job.set", &json!({"material":"CPVC"})).unwrap();
+        let job = s.cam.as_ref().unwrap();
+        let rack = &job.setup.tools[0];
+        assert!(rack.cut.is_none() && rack.step_pins.is_none());
+        let face = plastic_roughing_defaults(job, &job.tools[0], true);
+        assert_eq!((face.stepover, face.stepdown), (Some(3.175 * 0.60), Some(3.175 * 0.30)));
+    }
+
+    #[test]
+    fn plastic_steps_and_pins() {
+        let mut s = block();
+        s.execute(
+            "cam.job.create",
+            &json!({"material":"CPVC", "tools":[
+                {"number":1, "library":"o-flute-bits/spiral-o-3-175-17mm"},
+                {"number":2, "diameter":3.175, "stepover":0.8, "stepdown":0.6}
+            ]}),
+        )
+        .unwrap();
+        let job = s.cam.as_mut().unwrap();
+        for (mat, w, h, r) in [
+            ("CPVC", 0.60, 0.30, 0.45),
+            ("PVC", 0.60, 0.35, 0.50),
+            ("Acetal", 0.65, 0.40, 0.50),
+            ("Delrin", 0.65, 0.40, 0.50),
+            ("HDPE", 0.65, 0.40, 0.50),
+            ("Acrylic", 0.55, 0.25, 0.40),
+        ] {
+            job.material = mat.into();
+            let tool = &job.tools[0];
+            let face = plastic_roughing_defaults(job, tool, true);
+            assert_eq!(face.stepover, Some(3.175 * w));
+            assert_eq!(face.stepdown, Some(3.175 * h));
+            let pocket = plastic_roughing_defaults(job, tool, false);
+            assert_eq!(pocket.stepover, Some(3.175 * r));
+            assert_eq!(pocket.stepdown, None);
+            assert!(plastic_roughing_defaults(job, &job.tools[1], true).is_empty());
+        }
+        job.setup.tools[0].step_pins = None;
+        assert!(plastic_roughing_defaults(job, &job.tools[0], true).is_empty());
+    }
+
+    #[test]
+    fn open_level_uses_roughing_width_and_respects_pinned_steps() {
+        let mut s = block();
+        s.execute("solid.box", &json!({"length":10,"width":10,"height":2,"corner":[10,5,8],"body_name":"Boss"})).unwrap();
+        s.execute("solid.combine", &json!({"target":"Block","tools":["Boss"],"operation":"join"})).unwrap();
+        s.selection = vec![crate::Sel::Body { name: "Block".into() }];
+        s.execute(
+            "cam.job.create",
+            &json!({"material":"CPVC","face_allowance":0.5,"stock":[48.,28.,10.5],"tools":[
+                {"number":1,"library":"o-flute-bits/spiral-o-3-175-17mm"},
+                {"number":2,"diameter":3.175,"stepover":0.8,"stepdown":0.6}
+            ]}),
+        )
+        .unwrap();
+        s.execute("cam.plan", &json!({"auto_load":false})).unwrap();
+        let ops = &s.cam_plan.as_ref().unwrap().ops;
+        let level = ops.iter().find(|o| matches!(o.target, Target::Level { .. }) && o.spec.op == "pocket").unwrap();
+        assert_eq!(level.spec.cut.stepover, Some(3.175 * 0.45));
+        let id = level.spec.id.clone();
+        s.execute("cam.plan.set", &json!({"id":id,"tool":2})).unwrap();
+        let changed = s.cam_plan.as_ref().unwrap().ops.iter().find(|o| o.spec.id == id).unwrap();
+        assert_eq!((changed.stepover, changed.stepdown), (0.8, 0.6));
+    }
+
+    #[test]
+    fn proposals_keep_wall_flags_on_accept() {
+        let mut s = block();
+        s.execute("solid.box", &json!({"length":12,"width":10,"height":5,"corner":[10,5,5],"body_name":"Pocket"})).unwrap();
+        s.execute("solid.combine", &json!({"target":"Block","tools":["Pocket"],"operation":"cut"})).unwrap();
+        s.selection = vec![crate::Sel::Body { name: "Block".into() }];
+        s.execute(
+            "cam.job.create",
+            &json!({"material":"CPVC","stock":[50.,30.,8.5],"face_allowance":0.5,
+            "tools":[{"number":1,"library":"o-flute-bits/spiral-o-3-175-17mm"}]}),
+        )
+        .unwrap();
+        s.execute("cam.plan", &json!({"auto_load":false})).unwrap();
+        let ops = &s.cam_plan.as_ref().unwrap().ops;
+        let face = ops.iter().find(|o| o.spec.op == "face").unwrap();
+        assert_eq!(face.spec.cut.stepover, Some(3.175 * 0.6));
+        assert!(milling_force(s.cam.as_ref().unwrap(), face).unwrap() > 0.);
+        let proposed: Vec<_> = ops.iter().filter(|o| o.state == "proposed").map(|o| o.spec.clone()).collect();
+        for kind in ["contour", "pocket"] {
+            let op = proposed.iter().find(|o| o.op == kind).unwrap();
+            assert!(op.corner_feed);
+            assert_eq!(op.smart_seam, kind == "contour");
+        }
+        s.execute("cam.plan.accept", &json!({})).unwrap();
+        for expected in proposed {
+            let op = s.cam.as_ref().unwrap().setup.operations.iter().find(|o| o.id == expected.id).unwrap();
+            assert_eq!((op.corner_feed, op.smart_seam), (expected.corner_feed, expected.smart_seam));
+            assert_eq!(op.cut.stepover, expected.cut.stepover);
+        }
+    }
+
+    #[test]
+    fn carried_neck_flex_and_tailstock() {
+        let mut s = block();
+        s.execute(
+            "cam.job.create",
+            &json!({"material":"CPVC","rotary":{"shape":"square","side":22.,"length":60.},
+            "placements":[{"a_deg":0.},{"a_deg":90.}],"tool_diameter":3.175}),
+        )
+        .unwrap();
+        let job = s.cam.as_mut().unwrap();
+        assert!(cantilever_job(job));
+        let raw = StockModel::blank_of(job, 90.);
+        let mut cuts = StockModel::blank(job.stock_envelope());
+        cuts.cut_disc(P2::new(-10., 0.), 13., 17.);
+        let carried = StockModel::carried_from_rotary(job, &[(0., cuts.field().clone())], 90., 1);
+        let before = Sections::read(&raw);
+        let after = Sections::read(&carried);
+        let neck = before.neck_after(&after).expect("A0 neck survives rotation");
+        let last = carried.grid().0 - 1;
+        let (l, delta) = after.flex(last, 20., 3500.).unwrap();
+        let mut warnings = Vec::new();
+        rotary_advice(&mut warnings, neck < last, Some(("outer", l, delta)));
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("earlier index") && warnings[1].contains("spring pass"));
+        rotary_advice(&mut warnings, false, Some(("outer", l, 0.03)));
+        assert!(warnings.is_empty());
+        job.setup.rotary.as_mut().unwrap().tailstock = true;
+        assert!(!cantilever_job(job));
+    }
 }

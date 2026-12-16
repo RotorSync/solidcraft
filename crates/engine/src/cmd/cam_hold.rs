@@ -599,3 +599,108 @@ mod tests {
         assert!(!reading.held(absurd), "a job may ask for more than the profile gives: {} — {}", reading.words, absurd.words());
     }
 }
+
+
+/// Remaining YZ sections, measured from the negative-X jaw plane. Each interval
+/// is a rectangle, including its own centroidal inertia (important on thin webs).
+pub(crate) struct Sections {
+    dx: f64,
+    area: Vec<f64>,
+    inertia: Vec<f64>,
+    compliance: Vec<[f64; 3]>,
+}
+
+impl Sections {
+    pub(crate) fn read(stock: &StockModel) -> Self {
+        let field = stock.field();
+        let [dx, dy] = field.cell_size();
+        let (nx, ny) = stock.grid();
+        let mut area = Vec::with_capacity(nx);
+        let mut inertia = Vec::with_capacity(nx);
+        let mut compliance = Vec::with_capacity(nx);
+        let mut sums = [0.0; 3];
+        for i in 0..nx {
+            let (mut a, mut sy, mut sz, mut yy, mut zz, mut yz) = (0., 0., 0., 0., 0., 0.);
+            for j in 0..ny {
+                let y = field.cell_centre(i, j)[1];
+                stock.for_each_cell_interval(j * nx + i, |lo, hi| {
+                    let h = hi - lo;
+                    let z = -0.5 * (lo + hi);
+                    let da = dy * h;
+                    a += da;
+                    sy += da * y;
+                    sz += da * z;
+                    yy += da * (y * y + dy * dy / 12.);
+                    zz += da * (z * z + h * h / 12.);
+                    yz += da * y * z;
+                });
+            }
+            let moment = if a > 0.0 {
+                let iy = zz - sz * sz / a;
+                let iz = yy - sy * sy / a;
+                let iyz = yz - sy * sz / a;
+                0.5 * (iy + iz - (iy - iz).hypot(2. * iyz))
+            } else {
+                0.0
+            };
+            area.push(a);
+            inertia.push(moment);
+            // Integrate 1, x and x² over each constant-section slice exactly.
+            // Stop at a severed section. Attachment is judged independently.
+            if moment > 1e-9 && compliance.len() == i {
+                let x = (i as f64 + 0.5) * dx;
+                let w = dx / moment;
+                sums[0] += w;
+                sums[1] += x * w;
+                sums[2] += (x * x + dx * dx / 12.) * w;
+                compliance.push(sums);
+            }
+        }
+        Self { dx, area, inertia, compliance }
+    }
+
+    /// A localized loss of at least half the bending stiffness with a stiffer
+    /// section beyond it. Uniform facing and a cut at the free end don't qualify.
+    pub(crate) fn neck_after(&self, after: &Self) -> Option<usize> {
+        let mut beyond: f64 = 0.;
+        let mut neck = None;
+        for (i, (&old, &new)) in self.inertia.iter().zip(&after.inertia).enumerate().rev() {
+            if new > 0. && new <= old * 0.5 && new < beyond * 0.5 {
+                neck = Some(i);
+            }
+            beyond = beyond.max(new);
+        }
+        neck
+    }
+
+    pub(crate) fn last_cut(&self, after: &Self) -> Option<usize> {
+        self.area.iter().zip(&after.area).rposition(|(a, b)| a - b > 1e-8)
+    }
+
+    /// Force in N, E in N/mm². Evaluate at the outboard edge of the last engaged slice.
+    pub(crate) fn flex(&self, index: usize, force: f64, e: f64) -> Option<(f64, f64)> {
+        let [a, b, c] = *self.compliance.get(index)?;
+        let l = (index + 1) as f64 * self.dx;
+        let delta = force / e * (l * l * a - 2. * l * b + c);
+        (delta.is_finite() && delta >= 0.).then_some((l, delta))
+    }
+}
+
+#[cfg(test)]
+mod rotary_beam_tests {
+    use super::*;
+
+    #[test]
+    fn rectangular_beam_and_neck() {
+        let mut stock = StockModel::blank([60., 12., 8.]);
+        let before = Sections::read(&stock);
+        let i = 12. * 8_f64.powi(3) / 12.;
+        let (l, flex) = before.flex(stock.grid().0 - 1, 5., 3500.).unwrap();
+        assert!((l - 60.).abs() < 1e-8);
+        assert!((flex - 5. * l.powi(3) / (3. * 3500. * i)).abs() < 1e-9);
+        stock.cut_disc(cam_core::geom::P2::new(-15., 0.), 7., 5.);
+        let after = Sections::read(&stock);
+        assert!(before.neck_after(&after).unwrap() < before.last_cut(&after).unwrap());
+        assert!(after.flex(stock.grid().0 - 1, 5., 3500.).unwrap().1 > flex);
+    }
+}

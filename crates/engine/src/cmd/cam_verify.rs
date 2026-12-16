@@ -243,7 +243,7 @@ pub fn band_for(material: &str) -> Option<Band> {
         Some(PVC_BAND)
     } else if m.contains("abs") {
         Some(ABS_BAND)
-    } else if ["plastic", "acryl", "delrin", "pom", "hdpe", "petg", "polycarbon", "polycarb"].iter().any(|k| m.contains(k)) {
+    } else if ["plastic", "acryl", "delrin", "acetal", "pom", "hdpe", "petg", "polycarbon", "polycarb"].iter().any(|k| m.contains(k)) {
         Some(PLASTIC_BAND)
     } else {
         None
@@ -408,7 +408,7 @@ pub fn power_for(material: &str) -> Option<PowerConstant> {
         Some(PVC_POWER)
     } else if m.contains("abs") {
         Some(ABS_POWER)
-    } else if ["plastic", "acryl", "pmma", "delrin", "pom", "hdpe", "petg", "polycarbon", "polycarb", "nylon", "pa6"]
+    } else if ["plastic", "acryl", "pmma", "delrin", "acetal", "pom", "hdpe", "petg", "polycarbon", "polycarb", "nylon", "pa6"]
         .iter()
         .any(|k| m.contains(k))
     {
