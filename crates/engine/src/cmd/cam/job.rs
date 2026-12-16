@@ -1648,6 +1648,7 @@ pub(crate) fn execution_order(ops: &[solidcraft_doc::cam::CamOperation]) -> Vec<
     order
 }
 
+#[cfg(test)]
 pub(crate) fn op_detaches_part(
     spec: &solidcraft_doc::cam::CamOperation,
     op: &Operation,
@@ -1661,6 +1662,7 @@ pub(crate) fn op_detaches_part(
 
 /// R17-P1-03: Evaluates contour detachment honoring the authoritative `resolved_side` when known
 /// (so an alternate-face outside contour on a recessed-primary job is NEVER discarded as inside!).
+#[cfg(test)]
 pub(crate) fn op_detaches_part_with_side(
     spec: &solidcraft_doc::cam::CamOperation,
     op: &Operation,
@@ -5769,6 +5771,7 @@ fn oblique_ball_slab_region(
 /// stationary `Tip::Ball` plunge (hemisphere sphere circle + affine cylindrical shank) clipped to
 /// `[x_lo, x_hi] × [y_lo, y_hi]` and optional source-frame `clip_reg`. Zero X/Y sampling — catches
 /// even `0.002 mm` tangent circles right at the critical depth!
+#[cfg(test)]
 pub(crate) fn oblique_ball_slice_region(
     oc: crate::cmd::cam_field::ObliqueCut,
     zm: f64,
@@ -5846,6 +5849,7 @@ enum TargetQuery<'a> {
         spans: &'a [Vec<WitnessedSpan>],
         mesh: Option<&'a RotaryMeshTarget>,
     },
+    #[cfg(test)]
     BareIntervals(&'a [Vec<(f64, f64)>]),
     #[cfg(test)]
     SliceProbe {
@@ -5882,6 +5886,7 @@ pub(crate) fn test_cell_raw_slices(
     (e, i, o, stats)
 }
 
+#[cfg(test)]
 pub(crate) fn stock_witnessed_intervals_attachment(
     stock_after: &StockModel,
     target_witnessed: &[Vec<WitnessedSpan>],
@@ -5897,6 +5902,7 @@ pub(crate) fn stock_witnessed_intervals_attachment(
 
 /// R28-P0-02: Full rotary mesh attachment check retaining the spatial triangle index for reverse
 /// stock-to-CAD ray attribution of unmatched raw fragments between witness rays!
+#[cfg(test)]
 pub(crate) fn stock_rotary_mesh_attachment(
     stock_after: &StockModel,
     turned: &[[[f64; 3]; 3]],
@@ -5914,6 +5920,7 @@ pub(crate) fn stock_rotary_mesh_attachment_with_stats(
     stock_rotary_mesh_attachment_inner(stock_after, turned, is_rotary)
 }
 
+#[cfg(test)]
 fn stock_rotary_mesh_attachment_inner(
     stock_after: &StockModel,
     turned: &[[[f64; 3]; 3]],
@@ -5946,6 +5953,7 @@ fn stock_rotary_mesh_attachment_inner(
     (att, stats)
 }
 
+#[cfg(test)]
 pub(crate) fn stock_intervals_attachment(
     stock_after: &StockModel,
     target_intervals: &[Vec<(f64, f64)>],
@@ -6545,6 +6553,7 @@ fn stock_queries_attachment_ex(
         let (len_ok, any_hit) = match q {
             TargetQuery::FlatComponent { cells, .. } => (cells.iter().all(|&k| k < n_cells), !cells.is_empty()),
             TargetQuery::RotaryWitnessed { spans: w, .. } => (w.len() == n_cells, w.iter().any(|v| !v.is_empty())),
+            #[cfg(test)]
             TargetQuery::BareIntervals(iv) => (iv.len() == n_cells, iv.iter().any(|v| !v.is_empty())),
             #[cfg(test)]
             TargetQuery::SliceProbe { ci, cj, .. } => (*ci < nx && *cj < ny, true),
@@ -10469,6 +10478,7 @@ fn stock_queries_attachment_ex(
                 }
                 (None, true, *mesh)
             }
+            #[cfg(test)]
             TargetQuery::BareIntervals(iv) => {
                 for k in 0..n_cells {
                     if iv[k].is_empty() {
@@ -14493,6 +14503,7 @@ fn stock_part_attachment_inner(
 }
 
 /// Backwards-compatible boolean wrapper for unit tests (`true` when detached or indeterminate).
+#[cfg(test)]
 pub(crate) fn stock_part_detached(
     stock_after: &StockModel,
     part_region: &Region,

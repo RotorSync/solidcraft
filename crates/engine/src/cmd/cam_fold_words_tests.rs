@@ -12,7 +12,6 @@
 
 use serde_json::{Value, json};
 
-use super::*;
 use crate::Session;
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {

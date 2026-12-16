@@ -47,6 +47,7 @@ pub struct Row<'a> {
 
 /// One row's reading. Lengths in mm, times in seconds.
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct RowWaste {
     pub id: String,
     /// Cutting travel (feed moves below the stock's top), mm.
@@ -83,6 +84,7 @@ impl RowWaste {
 
 /// One setup's reading: the rows in run order and the totals they add to.
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct Audit {
     pub rows: Vec<RowWaste>,
     /// Cutting feed moves below the stock's top across the whole program, mm and seconds.
@@ -163,18 +165,23 @@ fn step_of(radius: f64) -> f64 {
 /// `start` is the block the setup received (the blank, or the previous setup's cut stock) and is
 /// cloned rather than consumed, because the caller's own model is what it measured its rows with.
 pub fn audit(start: &StockModel, rows: &[Row<'_>], inherit: &StockModel) -> Audit {
-    let mut stock = start.clone();
-    let mut out = Audit::default();
     // **Diagnostic, off unless asked for.** `SC_CAM_WASTE_OWNERS=1` has every wasted sample named
     // against the row that last lowered that cell, so a proposal's air can be attributed to the
     // operation that removed the material instead of guessed at. It costs a clone and a diff per
     // row, which is why it is not the default path.
-    let trace = std::env::var_os("SC_CAM_WASTE_OWNERS").is_some();
+    audit_rows(start, rows, inherit, std::env::var_os("SC_CAM_WASTE_OWNERS").is_some())
+}
+
+fn audit_rows(start: &StockModel, rows: &[Row<'_>], inherit: &StockModel, trace: bool) -> Audit {
+    let mut stock = start.clone();
+    let mut out = Audit::default();
+    let last_measured = rows.iter().rposition(|row| !row.segments.is_empty());
     let (trace_nx, trace_ny, trace_w, trace_h, trace_cw, trace_ch) = {
         let f = stock.field();
         (f.nx, f.ny, f.width, f.height, f.cell_size()[0], f.cell_size()[1])
     };
-    let mut owner: Vec<u32> = vec![u32::MAX; stock.field().depth.len()];
+    let owner_cells = if trace { stock.field().depth.len() } else { 0 };
+    let mut owner: Vec<u32> = vec![u32::MAX; owner_cells];
     let mut owner_depth: Vec<f64> = vec![f64::NEG_INFINITY; owner.len()];
     let mut blame: std::collections::BTreeMap<(usize, usize), f64> = std::collections::BTreeMap::new();
     for (row_index, row) in rows.iter().enumerate() {
@@ -317,6 +324,11 @@ pub fn audit(start: &StockModel, rows: &[Row<'_>], inherit: &StockModel) -> Audi
         out.inherited_mm += stat.inherited_mm;
         out.inherited_seconds += stat.inherited_seconds;
         out.rows.push(stat);
+        // Trailing unmeasured rows never read the stock. Only the owner diff
+        // needs the final cut, and the caller never receives this private clone.
+        if !trace && Some(row_index) == last_measured {
+            continue;
+        }
         // The row's own material comes off before the next row is read: one state, the same one
         // the simulator and the checker advance.
         let before = if trace { Some(stock.field().depth.clone()) } else { None };
@@ -362,4 +374,36 @@ pub fn cutting_length(moves: &[Move]) -> f64 {
         out += (m.to[0] - m.from[0]).hypot(m.to[1] - m.from[1]).hypot(m.to[2] - m.from[2]);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn untraced_audit_matches_all_cuts_with_empty_and_repeated_rows() {
+        let blank = StockModel::blank([16.0, 8.0, 6.0]);
+        let moves = [
+            Segment::Rapid { to: [-6.0, 0.0, -2.0] },
+            Segment::Feed { to: [6.0, 0.0, -2.0], feed: 900.0, air_reentry: false },
+        ];
+        let rows = [
+            Row { id: "rough", segments: &moves, radius: 1.5, tip: Tip::Flat, feed: 900.0 },
+            Row { id: "estimate", segments: &[], radius: 1.5, tip: Tip::Flat, feed: 900.0 },
+            Row { id: "repeat", segments: &moves, radius: 1.0, tip: Tip::Flat, feed: 900.0 },
+            Row { id: "later", segments: &[], radius: 1.0, tip: Tip::Flat, feed: 900.0 },
+        ];
+        for len in 0..=rows.len() {
+            let prefix = &rows[..len];
+            let reference = audit_rows(&blank, prefix, &blank, true);
+            assert_eq!(audit_rows(&blank, prefix, &blank, false), reference);
+            assert_eq!(audit(&blank, prefix, &blank), reference);
+        }
+        let result = audit_rows(&blank, &rows, &blank, false);
+        assert_eq!(result.unmeasured, ["estimate", "later"]);
+        assert_eq!(result.rows[0].over_mm, 0.0);
+        assert!(result.rows[2].over_mm > 0.0);
+        assert_eq!(result.rows[2].over_mm, result.rows[2].cutting_mm);
+        assert_eq!(result.rows[2].inherited_mm, 0.0);
+    }
 }

@@ -796,6 +796,10 @@ pub(super) fn prepare_add(
         lead_in: lead_doc(cmd, "lead_in", q.lead_in.as_ref())?,
         lead_out: lead_doc(cmd, "lead_out", q.lead_out.as_ref())?,
         overlap: q.overlap.unwrap_or(0.0),
+        corner_feed: q.corner_feed.unwrap_or_default(),
+        smart_seam: q.smart_seam.unwrap_or_default(),
+        finish_leads: q.finish_leads.unwrap_or_default(),
+        power_feed: None,
         ramp_angle: q.ramp_angle,
         blocks,
         tabs: q.tabs.as_ref().map(|t| solidcraft_doc::cam::CamTabs {
@@ -1323,6 +1327,9 @@ pub(super) fn toolpath_set(s: &mut Session, p: &Value) -> Result<Value> {
             || q.clear_lead_in
             || q.lead_out.is_some()
             || q.clear_lead_out
+            || q.corner_feed.is_some()
+            || q.smart_seam.is_some()
+            || q.finish_leads.is_some()
             || q.overlap.is_some()
             || q.ramp_angle.is_some()
             || q.blocks.is_some()
@@ -1405,6 +1412,9 @@ pub(super) fn toolpath_set(s: &mut Session, p: &Value) -> Result<Value> {
         && !q.clear_lead_in
         && q.lead_out.is_none()
         && !q.clear_lead_out
+        && q.corner_feed.is_none()
+        && q.smart_seam.is_none()
+        && q.finish_leads.is_none()
         && q.overlap.is_none()
         && q.ramp_angle.is_none()
         && q.blocks.is_none()
@@ -1586,6 +1596,15 @@ pub(super) fn toolpath_set(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(lead) = &q.lead_out {
         setup.operations[position].lead_out = lead_doc(CMD, "lead_out", Some(lead))?;
     }
+    if let Some(v) = q.corner_feed {
+        setup.operations[position].corner_feed = v;
+    }
+    if let Some(v) = q.smart_seam {
+        setup.operations[position].smart_seam = v;
+    }
+    if let Some(v) = q.finish_leads {
+        setup.operations[position].finish_leads = v;
+    }
     if let Some(v) = q.overlap {
         setup.operations[position].overlap = v;
     }
@@ -1629,7 +1648,10 @@ pub(super) fn toolpath_set(s: &mut Session, p: &Value) -> Result<Value> {
         ] {
             let Some(v) = value else { continue };
             match name {
-                "feed" => op_ref.cut.feed = Some(v),
+                "feed" => {
+                    op_ref.power_feed = None;
+                    op_ref.cut.feed = Some(v);
+                }
                 "plunge" => op_ref.cut.plunge = Some(v),
                 "rpm" => op_ref.cut.rpm = Some(v),
                 "stepdown" => op_ref.cut.stepdown = Some(v),
@@ -1738,6 +1760,9 @@ fn cut_refresh(setup: &mut solidcraft_doc::cam::CamSetup, tools: &[JobTool], pos
                 released.push(field);
             }
         }
+    }
+    if released.iter().any(|name| name == "feed") {
+        setup.operations[position].power_feed = None;
     }
     // **The job's own numbers are not refreshed here.** `setup.cut` is a `CamCut` — four concrete
     // numbers, not overridable slots — and it is no longer the number a silent operation plans at:

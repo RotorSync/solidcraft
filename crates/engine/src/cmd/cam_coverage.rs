@@ -1022,7 +1022,7 @@ mod tests {
     /// Concentric closed rings at `radius + i·pitch`, each a pass at the floor — with a pitch that
     /// can be wider than the step the audit is *told*, which is exactly what a skipped pass looks
     /// like to the material: the program says it stepped over `stepover`, and what it cut skipped one.
-    fn ring_path_inner(region: &Region, radius: f64, pitch: f64, stepover: f64, depth: f64) -> Operation {
+    fn ring_path_inner(region: &Region, radius: f64, pitch: f64, _stepover: f64, depth: f64) -> Operation {
         let mut segments: Vec<Segment> = Vec::new();
         let z = -depth;
         let mut d = radius;

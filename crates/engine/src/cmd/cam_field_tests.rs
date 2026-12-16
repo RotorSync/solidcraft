@@ -351,3 +351,117 @@ fn the_gathered_copy_carries_the_coverage_the_walls_are_lit_by() {
     assert_eq!(coarse.cover[0], 1.0, "the drawn cell lost the cutter's coverage");
     assert!(coarse.cover[1] == 0.0, "coverage appeared in a block the cutter never entered");
 }
+
+fn float_bits(values: &[f64]) -> Vec<u64> {
+    values.iter().map(|v| v.to_bits()).collect()
+}
+
+fn assert_same_cut(fast: &Field, reference: &Field) {
+    assert_eq!(float_bits(&fast.depth), float_bits(&reference.depth));
+    assert_eq!(float_bits(&fast.cover), float_bits(&reference.cover));
+    assert_eq!(fast.end.as_deref().map(float_bits), reference.end.as_deref().map(float_bits));
+    assert_eq!(fast.split_bands, reference.split_bands);
+    let intervals = |f: &Field| {
+        let mut bits: Vec<_> = f.non_disc_intervals.entries.iter().map(|(&cell, spans)| {
+            let spans: Vec<_> = spans.iter().map(|&(lo, hi)| (lo.to_bits(), hi.to_bits())).collect();
+            (cell, spans)
+        }).collect();
+        bits.sort_unstable_by_key(|entry| entry.0);
+        bits
+    };
+    assert_eq!(intervals(fast), intervals(reference));
+    for cell in 0..fast.depth.len() {
+        assert_eq!(fast.non_disc_intervals.contains_key(&cell), fast.non_disc_intervals.entries.contains_key(&cell));
+    }
+}
+
+fn sweep_cases() -> Vec<([f64; 3], [f64; 3], f64, Tip)> {
+    use super::{Ball, Bull, Cone};
+    vec![
+        ([-3.0, 0.0, 1.0], [3.0, 0.0, 0.0], 1.5, Tip::Flat),
+        ([-4.0, 0.0, -2.0], [4.0, 0.0, -2.0], 1.5, Tip::Flat),
+        ([4.0, 0.0, -2.0], [-4.0, 0.0, -2.0], 1.5, Tip::Flat),
+        ([-4.0, -2.1, 0.1], [4.0, 2.3, -3.75], 0.83, Tip::Flat),
+        ([-3.1, 1.2, -3.8], [2.7, -1.7, -3.8], 1.25, Tip::Ball(Ball::new(1.25).unwrap())),
+        ([0.0, -3.0, -4.0], [0.0, 3.0, -4.0], 1.25, Tip::Bull(Bull::new(1.25, 0.4).unwrap())),
+        ([-3.0, -1.6, -4.2], [3.0, 0.7, -5.0], 1.25, Tip::Cone(Cone::new(0.15, 0.6, 1.25).unwrap())),
+        ([0.0, 0.0, 1.0], [0.0, 0.0, -12.0], 0.85, Tip::Flat),
+    ]
+}
+
+#[test]
+fn fast_sweeps_match_four_corner_reference_after_every_move() {
+    for split in [false, true] {
+        let mut fast = field([10.0, 8.2, 8.0], 0.25);
+        let mid = (fast.ny / 2) * fast.nx + fast.nx / 2;
+        if split {
+            let mut ends = vec![8.0; fast.depth.len()];
+            ends[mid] = 1.0;
+            fast = fast.with_ends(ends);
+            fast.split_bands.insert(mid, vec![(0.0, 1.0), (3.0, 8.0)]);
+        }
+        let mut reference = fast.clone();
+        for (a, b, radius, tip) in sweep_cases() {
+            assert_eq!(fast.sweep(a, b, radius, tip), reference.sweep_reference(a, b, radius, tip));
+            assert_same_cut(&fast, &reference);
+        }
+        assert!(!fast.has_split_bands());
+    }
+}
+
+#[test]
+fn a_single_ulp_at_the_rim_or_stock_threshold_uses_the_reference_decision() {
+    let rim = 1.0_f64.to_bits();
+    let surface = (-1e-9_f64).to_bits();
+    for radius in [rim - 1, rim, rim + 1].map(f64::from_bits) {
+        for z in [surface - 1, surface, surface + 1].map(f64::from_bits) {
+            let mut fast = field([4.0, 4.0, 2.0], 0.5);
+            let mut reference = fast.clone();
+            let p = [0.25, 0.25, z];
+            assert_eq!(fast.sweep(p, p, radius, Tip::Flat), reference.sweep_reference(p, p, radius, Tip::Flat));
+            assert_same_cut(&fast, &reference);
+            // Centre (1.25, 0.25) is exactly 1 mm from the axis.
+            assert_eq!(fast.depth[4 * fast.nx + 6] > 0.0, radius >= 1.0 && z < -1e-9);
+        }
+    }
+}
+
+#[test]
+fn padded_arc_and_exact_rim_match_reference_including_conservative_only_changes() {
+    let mut fast = field([8.0, 8.0, 6.0], 0.5);
+    let mut reference = fast.clone();
+    let p = [0.25, 0.25, -6.0];
+    for (r, pad, err) in [(1.0, 0.0, 0.0), (1.0, 0.4, 0.2), (1.5, 0.0, 0.16)] {
+        let dirty = fast.cut_with_snapshot_padded_arc(p, p, r, pad, Tip::Flat, err, Field::snapshot_cell);
+        assert_eq!(dirty, reference.cut_piece::<false, false>(p, p, r, pad, Tip::Flat, err, Field::snapshot_cell));
+        assert_same_cut(&fast, &reference);
+    }
+    assert!(!fast.non_disc_intervals.is_empty());
+    for f in [&mut fast, &mut reference] {
+        f.depth.fill(6.0);
+        f.cover.fill(1.0);
+    }
+    let dirty = fast.cut(p, p, 2.0, Tip::Flat);
+    assert!(dirty.is_some());
+    assert_eq!(dirty, reference.cut_piece::<false, false>(p, p, 2.0, 0.0, Tip::Flat, 0.0, Field::snapshot_cell));
+    assert_same_cut(&fast, &reference);
+    assert!(fast.non_disc_intervals.is_empty());
+}
+
+#[test]
+fn depth_only_matches_reference_bitwise_and_leaves_auxiliary_channels_alone() {
+    let mut fast = field([10.0, 8.2, 8.0], 0.25);
+    let ends = (0..fast.depth.len()).map(|i| if i % 3 == 0 { 2.3 } else { 8.0 }).collect();
+    fast = fast.with_ends(ends);
+    let mid = fast.depth.len() / 2;
+    fast.non_disc_intervals.insert(mid, vec![(0.0, 8.0)]);
+    let mut reference = fast.clone();
+    for (a, b, radius, tip) in sweep_cases() {
+        fast.sweep_verification_depth(a, b, radius, tip);
+        reference.sweep_reference(a, b, radius, tip);
+        assert_eq!(float_bits(&fast.depth), float_bits(&reference.depth));
+        assert!(fast.cover.iter().all(|v| v.to_bits() == 0));
+        assert_eq!(fast.non_disc_intervals.keys().count(), 1);
+        assert_eq!(fast.non_disc_intervals.get(&mid).unwrap(), &[(0.0, 8.0)]);
+    }
+}

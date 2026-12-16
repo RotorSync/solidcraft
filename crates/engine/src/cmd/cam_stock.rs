@@ -30,7 +30,8 @@
 use cam_core::geom::P2;
 use cam_core::region::Region;
 
-use crate::cmd::cam_field::Field;
+use crate::cmd::cam_field::{Field, NonDiscIntervals};
+use rustc_hash::FxHashMap;
 
 /// How much thinner than a cell a feature's material may be and still count as gone, mm.
 ///
@@ -86,7 +87,7 @@ pub struct StockModel {
     /// R9-P0-04: Exact surviving depth intervals `[lo, hi]` (mm below top, sorted & non-overlapping)
     /// for split rotary columns separated by an internal void (`intervals.len() > 1`). Ordinary
     /// single-interval columns remain absent so flat and unsplit rotary stocks stay zero-overhead.
-    split_intervals: std::collections::HashMap<usize, Vec<(f64, f64)>>,
+    split_intervals: FxHashMap<usize, Vec<(f64, f64)>>,
     /// Where this stock came from.
     origin: StockOrigin,
 }
@@ -403,7 +404,7 @@ impl StockModel {
         while cells(w, h, cell) > MAX_CELLS {
             cell *= 2.0;
         }
-        StockModel { field: Field::at_cell([w, h, size[2].max(1e-3)], cell), floor: None, split_intervals: std::collections::HashMap::new(), origin: StockOrigin::Blank }
+        StockModel { field: Field::at_cell([w, h, size[2].max(1e-3)], cell), floor: None, split_intervals: FxHashMap::default(), origin: StockOrigin::Blank }
     }
 
     /// A model that stands on a field some earlier consumer left: a plan rebuilt from a saved
@@ -517,7 +518,7 @@ impl StockModel {
                 }
             }
         }
-        StockModel { field, floor: None, split_intervals: std::collections::HashMap::new(), origin: StockOrigin::Blank }
+        StockModel { field, floor: None, split_intervals: FxHashMap::default(), origin: StockOrigin::Blank }
     }
 
     /// The same carry, read from a **field** instead of a `StockModel`: what a check needs when it
@@ -615,7 +616,7 @@ impl StockModel {
             }
         }
         let words = carried_words(setup, [src.width, src.height, thickness], thickness, mirrors_y);
-        Some(StockModel { field, floor: Some(floor), split_intervals: std::collections::HashMap::new(), origin: StockOrigin::Carried { setup: setup.saturating_sub(1), thickness, words } })
+        Some(StockModel { field, floor: Some(floor), split_intervals: FxHashMap::default(), origin: StockOrigin::Carried { setup: setup.saturating_sub(1), thickness, words } })
     }
 
     /// **The stock a flip carries: the previous setup's cut stock, turned over.**
@@ -2298,8 +2299,8 @@ impl StockModel {
         let mut depth = Vec::with_capacity(out.nx * out.ny);
         let mut ends = Vec::with_capacity(out.nx * out.ny);
         let mut material = vec![0u8; out.nx * out.ny];
-        let mut split_bands: std::collections::HashMap<usize, Vec<(f64, f64)>> = std::collections::HashMap::new();
-        let mut non_disc_intervals: std::collections::HashMap<usize, Vec<(f64, f64)>> = std::collections::HashMap::new();
+        let mut split_bands: FxHashMap<usize, Vec<(f64, f64)>> = FxHashMap::default();
+        let mut non_disc_intervals = NonDiscIntervals::default();
         let mut raw_bands: Vec<(f64, f64)> = Vec::new();
         let mut raw_nd: Vec<(f64, f64)> = Vec::new();
         for j in 0..out.ny {
@@ -2402,7 +2403,7 @@ impl StockModel {
         // R15-P0-02 & R15-P0-03: Compute exact conservative non-disc surviving interval sets
         // BEFORE mutating raster depths or wiping exhausted raster floors!
         let has_ndi = !self.field.non_disc_intervals.is_empty() || !prev.non_disc_intervals.is_empty();
-        let mut next_ndi: std::collections::HashMap<usize, Vec<(f64, f64)>> = std::collections::HashMap::new();
+        let mut next_ndi: FxHashMap<usize, Vec<(f64, f64)>> = FxHashMap::default();
         if has_ndi {
             let stock = self.field.stock;
             let mut touched: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -2942,7 +2943,7 @@ impl StockModel {
         let [cw, ch] = self.field.cell_size();
         let (hw, hh) = (cw * 0.5, ch * 0.5);
         let (nx, ny, width, height) = (self.field.nx, self.field.ny, self.field.width, self.field.height);
-        let restore_ndi = |ndi: &mut std::collections::HashMap<usize, Vec<(f64, f64)>>, orig: &std::collections::HashMap<usize, Vec<(f64, f64)>>, cell: usize| {
+        let restore_ndi = |ndi: &mut NonDiscIntervals, orig: &NonDiscIntervals, cell: usize| {
             if let Some(v) = orig.get(&cell) {
                 ndi.insert(cell, v.clone());
             } else {
@@ -3666,6 +3667,56 @@ mod tests {
         );
         stock.cut_region(&pocket, 20.0);
         assert!(!stock.holds_material(at), "a column cut through to the seat holds nothing");
+    }
+
+    #[test]
+    fn conservative_membership_survives_carry_resampling_merge_and_clipped_restore() {
+        use crate::cmd::cam_field::Tip;
+        use cam_core::model::Segment;
+
+        fn check(field: &Field) {
+            // Iteration reads the underlying map directly, independently of the bitmap.
+            let keys: std::collections::HashSet<_> = field.non_disc_intervals.keys().copied().collect();
+            assert!(!keys.is_empty());
+            for k in 0..field.depth.len() {
+                assert_eq!(field.non_disc_intervals.contains_key(&k), keys.contains(&k));
+                assert_eq!(field.non_disc_intervals.get(&k).is_some(), keys.contains(&k));
+            }
+        }
+
+        let mut src = Field::at_cell([16.0, 8.0, 10.0], 0.5);
+        for k in [511, 0, 63, 64, 128] {
+            src.depth[k] = 4.0;
+            src.non_disc_intervals.insert(k, vec![(1.0, 10.0)]);
+        }
+        src.non_disc_intervals.insert(64, vec![(2.0, 10.0)]);
+        src.non_disc_intervals.remove(&63);
+        check(&src);
+        let carried = StockModel::carried_from_cut(&src, &frame(), 10.0, true, 1).unwrap();
+        check(carried.field());
+        check(&carried.field_on(0.25));
+        check(&src.downsampled(2));
+
+        let mut stock = StockModel::blank([16.0, 8.0, 10.0]);
+        stock.merge_cuts_from(&src);
+        check(stock.field());
+        let clip = Region::new(vec![vec![
+            P2::new(-2.0, -4.0), P2::new(2.0, -4.0), P2::new(2.0, 4.0), P2::new(-2.0, 4.0),
+        ]]);
+        let moves = [
+            Segment::Rapid { to: [-8.0, -3.75, -10.0] },
+            Segment::Feed { to: [8.0, -3.75, -10.0], feed: 600.0, air_reentry: false },
+        ];
+        stock.cut_operation_in(&clip, &moves, 1.0, Tip::Flat);
+        check(stock.field());
+        assert_eq!(stock.field().non_disc_intervals.get(&0), src.non_disc_intervals.get(&0));
+        let mut restored = stock.into_field();
+        let saved = std::mem::take(&mut restored.non_disc_intervals);
+        assert!(!restored.non_disc_intervals.contains_key(&0));
+        restored.non_disc_intervals = saved;
+        check(&restored);
+        restored.non_disc_intervals.clear();
+        assert!((0..restored.depth.len()).all(|k| !restored.non_disc_intervals.contains_key(&k)));
     }
 
     #[test]

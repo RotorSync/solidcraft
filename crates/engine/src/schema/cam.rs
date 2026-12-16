@@ -833,9 +833,18 @@ pub struct CamToolpathSetParams {
     pub lead_out: Option<CamLeadParam>,
     #[serde(default)]
     pub clear_lead_out: bool,
-    /// How far past the seam of a closed trace to keep cutting, mm.
+    /// How far past the seam of a closed trace or contour to keep cutting, mm.
     #[serde(default)]
     pub overlap: Option<f64>,
+    /// Reduce feed at concave wall turns unless the feed is pinned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corner_feed: Option<bool>,
+    /// Prefer a straight outer wall away from tab transitions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smart_seam: Option<bool>,
+    /// Try clearance-checked tangential leads on a pre-roughed outer finish.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_leads: Option<bool>,
     /// The angle a ramp entry descends at, degrees.
     #[serde(default)]
     pub ramp_angle: Option<f64>,
@@ -1325,10 +1334,19 @@ pub struct CamAddParams {
     pub lead_out: Option<CamLeadParam>,
     /// How far past the seam of a **closed** path to keep cutting, mm (default 0): the blend that
     /// takes the witness mark of the entry out of the wall. Refused on a path that does not close,
-    /// and refused together with `lead_out`, because the lead has already taken the cutter off the
+    /// and for traces refused together with `lead_out`, because the lead has already taken the cutter off the
     /// line rather than round the seam.
     #[serde(default)]
     pub overlap: Option<f64>,
+    /// Reduce feed at concave wall turns unless the feed is pinned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corner_feed: Option<bool>,
+    /// Prefer a straight outer wall away from tab transitions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smart_seam: Option<bool>,
+    /// Try clearance-checked tangential leads on a pre-roughed outer finish.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_leads: Option<bool>,
     /// The angle a ramp entry descends at, degrees (default 2° on aluminium). A shallower angle
     /// needs a longer run of path to get down in, and the planner clips the ramp to the path it
     /// has rather than refusing a short one.
@@ -2559,6 +2577,15 @@ pub struct CamOpView {
     /// its path ends.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overlap: Option<f64>,
+    /// Reduce feed at concave wall turns unless the feed is pinned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corner_feed: Option<bool>,
+    /// Prefer a straight outer wall away from tab transitions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smart_seam: Option<bool>,
+    /// Try clearance-checked tangential leads on a pre-roughed outer finish.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_leads: Option<bool>,
     /// The angle a ramp entry descends at, degrees. Absent when the engine's own angle is used.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ramp_angle: Option<f64>,

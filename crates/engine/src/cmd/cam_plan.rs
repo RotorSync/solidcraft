@@ -1033,6 +1033,7 @@ fn hold_power(job: &CamJob, ops: &mut [PlanOp], warnings: &mut Vec<String>) {
         op.spec.cut.stepdown = Some(pass);
         if (feed - before_feed).abs() > 1e-9 {
             op.spec.cut.feed = Some(feed);
+            op.spec.power_feed = Some(feed);
         }
         op.stepdown = pass;
         op.feed = feed;
@@ -7971,7 +7972,29 @@ fn point_in_ring(p: P2, ring: &[P2]) -> bool {
     inside
 }
 
-pub(crate) fn mesh_top(tris: &[[[f64; 3]; 3]], x: f64, y: f64) -> Option<f64> {
+/// A single index for all levels and candidate tools. Keep the source slice for
+/// the separate solid-crossing test and for meshes unsuitable for a uniform grid.
+struct PartMesh<'a> {
+    tris: &'a [[[f64; 3]; 3]],
+    bins: Option<MeshBins<'a>>,
+}
+
+impl<'a> PartMesh<'a> {
+    fn new(tris: &'a [[[f64; 3]; 3]]) -> Self {
+        Self { tris, bins: MeshBins::for_top(tris) }
+    }
+
+    fn top(&self, x: f64, y: f64) -> Option<f64> {
+        if let Some(bins) = &self.bins
+            && x.is_finite() && y.is_finite()
+        {
+            return mesh_top(bins.at(x, y).iter().copied(), x, y);
+        }
+        mesh_top(self.tris, x, y)
+    }
+}
+
+pub(crate) fn mesh_top<'a>(tris: impl IntoIterator<Item = &'a [[f64; 3]; 3]>, x: f64, y: f64) -> Option<f64> {
     let mut top: Option<f64> = None;
     for t in tris {
         let ([ax, ay, az], [bx, by, bz], [cx, cy, cz]) = (t[0], t[1], t[2]);
@@ -7999,7 +8022,7 @@ pub(crate) fn mesh_top(tris: &[[[f64; 3]; 3]], x: f64, y: f64) -> Option<f64> {
 ///
 /// The sample step is a quarter of a millimetre — finer than any map the planner reads a level at,
 /// and coarse enough that a level of a few tens of square millimetres costs a few hundred lookups.
-fn mesh_standing_over(tris: &[[[f64; 3]; 3]], region: &Region, floor: f64) -> Option<(f64, f64, [f64; 2])> {
+fn mesh_standing_over(mesh: &PartMesh<'_>, region: &Region, floor: f64) -> Option<(f64, f64, [f64; 2])> {
     /// The sample pitch, mm.
     const STEP_MM: f64 = 0.25;
     let b = region.bounds()?;
@@ -8016,7 +8039,7 @@ fn mesh_standing_over(tris: &[[[f64; 3]; 3]], region: &Region, floor: f64) -> Op
             if !region.contains(P2::new(x, y)) {
                 continue;
             }
-            let Some(top) = mesh_top(tris, x, y) else { continue };
+            let Some(top) = mesh.top(x, y) else { continue };
             if top > floor + cam_verify::GOUGE_TOL_MM {
                 covered += cell_area;
                 if over.is_none_or(|(held, _)| top > held) {
@@ -8044,7 +8067,7 @@ fn mesh_standing_over(tris: &[[[f64; 3]; 3]], region: &Region, floor: f64) -> Op
 /// deepest such move — where it is, the surface over it, how far under that surface it feeds, and
 /// how many cutting moves of the row are below the part at all.
 fn row_cuts_the_part(
-    tris: &[[[f64; 3]; 3]],
+    mesh: &PartMesh<'_>,
     motion: &[cam_core::model::Segment],
 ) -> Option<([f64; 3], f64, f64, usize)> {
     let mut columns: std::collections::HashMap<(i64, i64), (usize, f64)> = std::collections::HashMap::new();
@@ -8058,7 +8081,7 @@ fn row_cuts_the_part(
         // column. A rapid above the part is not a gouge and cannot be mistaken for one: the
         // tolerance below is the check's own.
         let to = seg.to();
-        let Some(surface) = mesh_top(tris, to[0], to[1]) else { continue };
+        let Some(surface) = mesh.top(to[0], to[1]) else { continue };
         let back = surface - to[2];
         if back <= cam_verify::GOUGE_TOL_MM {
             continue;
@@ -8101,27 +8124,75 @@ struct MeshBins<'a> {
 }
 
 impl<'a> MeshBins<'a> {
-    /// Bin every triangle whose plan-view box meets `min..max` (the row's own footprint, grown).
+    /// The solid-crossing test keeps its original, unexpanded row footprint.
     fn over(tris: &'a [[[f64; 3]; 3]], min: [f64; 2], max: [f64; 2]) -> Self {
-        const CELL_MM: f64 = 2.0;
-        let mut bins: std::collections::HashMap<(i32, i32), Vec<&[[f64; 3]; 3]>> = std::collections::HashMap::new();
+        let mut grid = Self::empty();
         for t in tris {
-            let (x0, x1) = (t[0][0].min(t[1][0]).min(t[2][0]), t[0][0].max(t[1][0]).max(t[2][0]));
-            let (y0, y1) = (t[0][1].min(t[1][1]).min(t[2][1]), t[0][1].max(t[1][1]).max(t[2][1]));
+            let [x0, x1, y0, y1] = Self::bounds(t);
             if x1 < min[0] || x0 > max[0] || y1 < min[1] || y0 > max[1] {
                 continue;
             }
-            let i0 = (x0 / CELL_MM).floor() as i32;
-            let i1 = (x1 / CELL_MM).floor() as i32;
-            let j0 = (y0 / CELL_MM).floor() as i32;
-            let j1 = (y1 / CELL_MM).floor() as i32;
-            for i in i0..=i1 {
-                for j in j0..=j1 {
-                    bins.entry((i, j)).or_default().push(t);
-                }
+            grid.insert(t, [x0, x1, y0, y1]);
+        }
+        grid
+    }
+
+    fn empty() -> Self {
+        Self { cell: 2.0, bins: std::collections::HashMap::new() }
+    }
+
+    fn bounds(t: &[[f64; 3]; 3]) -> [f64; 4] {
+        let (x0, x1) = (t[0][0].min(t[1][0]).min(t[2][0]), t[0][0].max(t[1][0]).max(t[2][0]));
+        let (y0, y1) = (t[0][1].min(t[1][1]).min(t[2][1]), t[0][1].max(t[1][1]).max(t[2][1]));
+        [x0, x1, y0, y1]
+    }
+
+    // Append in source order. A query visits exactly one bin, even at a seam.
+    fn insert(&mut self, t: &'a [[f64; 3]; 3], [x0, x1, y0, y1]: [f64; 4]) {
+        let i0 = (x0 / self.cell).floor() as i32;
+        let i1 = (x1 / self.cell).floor() as i32;
+        let j0 = (y0 / self.cell).floor() as i32;
+        let j1 = (y1 / self.cell).floor() as i32;
+        for i in i0..=i1 {
+            for j in j0..=j1 {
+                self.bins.entry((i, j)).or_default().push(t);
             }
         }
-        Self { cell: CELL_MM, bins }
+    }
+
+    fn for_top(tris: &'a [[[f64; 3]; 3]]) -> Option<Self> {
+        let mut grid = Self::empty();
+        // Bound the cost of very large or heavily overlapping faces. On overflow
+        // discard the entire index so the fallback still sees every triangle in order.
+        let mut budget = 2_000_000.0;
+        for t in tris {
+            let ([ax, ay, _], [bx, by, _], [cx, cy, _]) = (t[0], t[1], t[2]);
+            let det = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+            if det.abs() < 1e-12 {
+                continue;
+            }
+            let [x0, x1, y0, y1] = Self::bounds(t);
+            let (w, h) = (x1 - x0, y1 - y0);
+            // Two weights can be negative by MESH_SEAM_EPS simultaneously.
+            // Convert that slack to millimetres on each axis. Allow extra slack
+            // for cancellation in skinny projections, falling back if ill-conditioned.
+            let error = 64.0 * f64::EPSILON * w * h / det.abs();
+            if !error.is_finite() || error > 0.01 {
+                return None;
+            }
+            let margin = 2.0 * MESH_SEAM_EPS + error;
+            let pad_x = w * margin + 8.0 * f64::EPSILON * x0.abs().max(x1.abs());
+            let pad_y = h * margin + 8.0 * f64::EPSILON * y0.abs().max(y1.abs());
+            let (x0, x1, y0, y1) = (x0 - pad_x, x1 + pad_x, y0 - pad_y, y1 + pad_y);
+            let cols = (x1 / grid.cell).floor() - (x0 / grid.cell).floor() + 1.0;
+            let rows = (y1 / grid.cell).floor() - (y0 / grid.cell).floor() + 1.0;
+            budget -= cols * rows;
+            if !budget.is_finite() || budget < 0.0 {
+                return None;
+            }
+            grid.insert(t, [x0, x1, y0, y1]);
+        }
+        Some(grid)
     }
 
     fn at(&self, x: f64, y: f64) -> &[&'a [[f64; 3]; 3]] {
@@ -8584,7 +8655,7 @@ pub(crate) fn row_into_material(
     motion: &[cam_core::model::Segment],
     radius: f64,
 ) -> Option<RowIntrusion> {
-    if let Some((at, surface, back, below)) = row_cuts_the_part(tris, motion) {
+    if let Some((at, surface, back, below)) = row_cuts_the_part(&PartMesh::new(tris), motion) {
         return Some(RowIntrusion { through_roof: true, at, surface, back, inside: 0.0, below });
     }
     let (at, surface, back, inside) = row_disc_cuts_part(tris, motion, radius)?;
@@ -8673,10 +8744,11 @@ pub(crate) fn chords_below_map(map: &cam_verify::Target, chords: &[[f64; 3]]) ->
 /// counterpart of [`chords_below_map`], kept for unit tests that own their own triangles.
 #[allow(dead_code)]
 pub(crate) fn chords_below_part(tris: &[[[f64; 3]; 3]], chords: &[[f64; 3]]) -> (usize, Option<([f64; 3], f64)>) {
+    let mesh = PartMesh::new(tris);
     let mut count = 0usize;
     let mut worst: Option<([f64; 3], f64)> = None;
     for at in chords {
-        let Some(surface) = mesh_top(tris, at[0], at[1]) else { continue };
+        let Some(surface) = mesh.top(at[0], at[1]) else { continue };
         if surface - at[2] <= cam_verify::GOUGE_TOL_MM {
             continue;
         }
@@ -8735,8 +8807,8 @@ pub(crate) fn row_rebuild_refusal(
 /// the cover lid's faces 167 and 218 in the blank, 187 and 223 mm² of it, though the rows that cut
 /// them were in this plan's own reach (t_67ec2a83). So the caller retries the next mill down, and the
 /// refusal that finally stands is written only when the narrowest mounted mill collides too.
-fn row_cuts_kept_material(tris: &[[[f64; 3]; 3]], index: usize, depth: f64, tool: &JobTool, m: &Measured) -> Option<String> {
-    if let Some((at, surface, back, below)) = row_cuts_the_part(tris, &m.motion) {
+fn row_cuts_kept_material(mesh: &PartMesh<'_>, index: usize, depth: f64, tool: &JobTool, m: &Measured) -> Option<String> {
+    if let Some((at, surface, back, below)) = row_cuts_the_part(mesh, &m.motion) {
         return Some(format!(
             "face {index} is a level of the part {depth:.2} mm below the top of the blank, and the row planned over it would cut straight \
              through material the design keeps: {tool_name} (T{tool_no}) feeds to z = {z:.2} mm at ({x:.2}, {y:.2}) mm, where the part's \
@@ -8751,7 +8823,7 @@ fn row_cuts_kept_material(tris: &[[[f64; 3]; 3]], index: usize, depth: f64, tool
             y = at[1],
         ));
     }
-    let (at, surface, back, inside) = row_disc_cuts_part(tris, &m.motion, tool.tool.diameter / 2.0)?;
+    let (at, surface, back, inside) = row_disc_cuts_part(mesh.tris, &m.motion, tool.tool.diameter / 2.0)?;
     Some(format!(
         "face {index} is a level of the part {depth:.2} mm below the top of the blank, and the row planned over it would \
          put the cutter's own body into material the design keeps: {tool_name} (T{tool_no}) passes ({x:.2}, {y:.2}) mm at \
@@ -9240,6 +9312,7 @@ fn blank_levels(
         crate::cmd::cam::part_offset_of(job, site),
     )
     .ok();
+    let part_mesh = part_tris.as_deref().map(PartMesh::new);
     if std::env::var_os("SC_CAM_DISC_DEBUG").is_some() {
         match part_tris.as_ref() {
             Some(t) => {
@@ -9450,8 +9523,8 @@ fn blank_levels(
         // **Half the level, not any part of it.** A step beside a level is a shelf the row cuts up
         // to (that is what `level_room` is for); ground over *most* of the loop is the level not
         // being visible from this face at all.
-        if let Some(tris) = part_tris.as_ref()
-            && let Some((covered, over_z, over_at)) = mesh_standing_over(tris, &face.region, z)
+        if let Some(mesh) = part_mesh.as_ref()
+            && let Some((covered, over_z, over_at)) = mesh_standing_over(mesh, &face.region, z)
             && covered > 0.0
             && covered >= 0.5 * area_mm2
         {
@@ -9866,8 +9939,8 @@ fn blank_levels(
                     // 223 mm² of a finished lid in the blank (t_67ec2a83). Only when the narrowest
                     // mounted mill collides as well is the level declined, and then the refusal
                     // names the place and the mill.
-                    if let Some(tris) = part_tris.as_ref()
-                        && let Some(said) = row_cuts_kept_material(tris, index, depth, tool, &m)
+                    if let Some(mesh) = part_mesh.as_ref()
+                        && let Some(said) = row_cuts_kept_material(mesh, index, depth, tool, &m)
                     {
                         refusals.push(format!("T{} ({}): {said}", tool.number, dia_text(tool.tool.diameter)));
                         continue;
@@ -15256,6 +15329,40 @@ mod level_leftover_tests {
 #[cfg(test)]
 mod cutter_disc_tests {
     use super::*;
+
+    #[test]
+    fn indexed_tops_match_source_order_at_bin_edges_and_barycentric_seams() {
+        // The lower x bound sits on the 2 mm bin boundary. A point just to
+        // its left belongs to the preceding bin but is accepted by the weights.
+        let tris = [
+            [[2.0, -2.0, 1.0], [12.0, -2.0, 2.0], [2.0, 8.0, 3.0]],
+            [[-12.0, 2.0, 5.0], [-2.0, 2.0, 6.0], [-2.0, -8.0, 7.0]],
+            [[2.0, -2.0, 4.0], [2.0, 8.0, 3.0], [12.0, -2.0, 2.0]],
+            [[0.0, 0.0, 8.0], [0.0, 1.0, 8.0], [0.0, 2.0, 8.0]],
+        ];
+        let mesh = PartMesh::new(&tris);
+        let bins = mesh.bins.as_ref().expect("ordinary mesh must be indexed");
+        let x = 2.0 - 5.0 * MESH_SEAM_EPS;
+        let candidates = bins.at(x, 0.0);
+        assert_eq!(candidates.len(), 2);
+        assert!(std::ptr::eq(candidates[0], &tris[0]));
+        assert!(std::ptr::eq(candidates[1], &tris[2]));
+        assert!(mesh.top(x, 0.0).is_some());
+        assert!(mesh.top(2.0 - 20.0 * MESH_SEAM_EPS, 0.0).is_none());
+        for i in -26..=26 {
+            for j in -18..=18 {
+                for delta in [-5.0 * MESH_SEAM_EPS, 0.0, 5.0 * MESH_SEAM_EPS] {
+                    let (x, y) = (f64::from(i) * 0.5 + delta, f64::from(j) * 0.5 - delta);
+                    assert_eq!(mesh.top(x, y).map(f64::to_bits), mesh_top(&tris, x, y).map(f64::to_bits));
+                }
+            }
+        }
+
+        let huge = [tris[0], [[0.0, 0.0, 9.0], [1e6, 0.0, 8.0], [0.0, 1e6, 7.0]]];
+        let fallback = PartMesh::new(&huge);
+        assert!(fallback.bins.is_none());
+        assert_eq!(fallback.top(3.0, 1.0), mesh_top(&huge, 3.0, 1.0));
+    }
 
     /// A closed box as twelve triangles, wound either way: the sweep reads crossings, not normals.
     fn box_tris(min: [f64; 3], max: [f64; 3]) -> Vec<[[f64; 3]; 3]> {

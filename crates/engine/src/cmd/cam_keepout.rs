@@ -391,8 +391,13 @@ impl KeepOut {
     /// Whether the tool standing at `at` — its tip — with the given envelope touches this volume,
     /// and how far inside.
     pub fn hit(&self, at: [f64; 3], env: &[Section]) -> Option<Hit> {
+        self.hit_padded(at, env, 0.0)
+    }
+
+    fn hit_padded(&self, at: [f64; 3], env: &[Section], extra: f64) -> Option<Hit> {
+        let margin = self.margin + extra;
         let b = self.bounds();
-        let (z0, z1) = (b[2] - self.margin, b[5] + self.margin);
+        let (z0, z1) = (b[2] - margin, b[5] + margin);
         let mut worst: Option<Hit> = None;
         for s in env {
             let (lo, hi) = (at[2] + s.z0, at[2] + s.z1);
@@ -401,9 +406,9 @@ impl KeepOut {
             }
             // The volume's own box, first: nothing can be met outside it, and a fixture standing
             // clear of the tool is the common case in a program of ten thousand moves.
-            let reach = s.reach() + self.margin;
-            let dx = (b[0] - self.margin - at[0]).max(at[0] - (b[3] + self.margin)).max(0.0);
-            let dy = (b[1] - self.margin - at[1]).max(at[1] - (b[4] + self.margin)).max(0.0);
+            let reach = s.reach() + margin;
+            let dx = (b[0] - margin - at[0]).max(at[0] - (b[3] + margin)).max(0.0);
+            let dy = (b[1] - margin - at[1]).max(at[1] - (b[4] + margin)).max(0.0);
             if dx * dx + dy * dy > reach * reach {
                 continue;
             }
@@ -412,12 +417,12 @@ impl KeepOut {
                 // height has nothing to do with its cross-section at another, which is the whole
                 // reason a jaw is declared as a profile. So it is judged section by section, at the
                 // heights the profile itself changes shape at.
-                Shape::Prism { profile, axis, span } => match prism_hit(profile, *axis, *span, at, s, self.margin) {
+                Shape::Prism { profile, axis, span } => match prism_hit(profile, *axis, *span, at, s, margin) {
                     Some(v) => v,
                     None => continue,
                 },
                 _ => {
-                    let sideways = self.margin - self.meet_gap(s, at);
+                    let sideways = margin - self.meet_gap(s, at);
                     if sideways <= 0.0 {
                         continue;
                     }
@@ -958,19 +963,34 @@ fn off_the_blank(k: &KeepOut, stock: [f64; 3]) -> Option<String> {
 /// of the line and asks every keep-out whether that stack touches it. Both ends are always
 /// sampled, so a move shorter than one step is still judged at its own ends.
 pub fn sweep_hit(keepouts: &[KeepOut], from: [f64; 3], to: [f64; 3], env: &[Section]) -> Option<(usize, Hit)> {
+    sweep_chord(keepouts, from, to, env, 0.0)
+}
+
+/// An arc chord needs both its radial error and enough extra margin to
+/// cover the distance from any point to its nearest sweep sample.
+pub(super) fn sweep_chord(
+    keepouts: &[KeepOut], from: [f64; 3], to: [f64; 3], env: &[Section], arc_pad: f64,
+) -> Option<(usize, Hit)> {
     if keepouts.is_empty() {
         return None;
     }
     let len = ((to[0] - from[0]).powi(2) + (to[1] - from[1]).powi(2) + (to[2] - from[2]).powi(2)).sqrt();
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
-    let steps = ((len / SAMPLE_MM).ceil() as usize).clamp(MIN_SAMPLES, MAX_SAMPLES);
+    let steps = if arc_pad > 0.0 {
+        ((len / 0.04).ceil() as usize).clamp(MIN_SAMPLES, MAX_SAMPLES)
+    } else {
+        ((len / SAMPLE_MM).ceil() as usize).clamp(MIN_SAMPLES, MAX_SAMPLES)
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let pad = if arc_pad > 0.0 { arc_pad + len / (2.0 * steps as f64) } else { 0.0 };
     let mut worst: Option<(usize, Hit)> = None;
     for i in 0..=steps {
         #[allow(clippy::cast_precision_loss)]
         let t = i as f64 / steps as f64;
         let at = [from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t, from[2] + (to[2] - from[2]) * t];
         for (k, keep) in keepouts.iter().enumerate() {
-            if let Some(hit) = keep.hit(at, env)
+            let hit = if pad == 0.0 { keep.hit(at, env) } else { keep.hit_padded(at, env, pad) };
+            if let Some(hit) = hit
                 && worst.as_ref().is_none_or(|(_, w)| hit.into > w.into)
             {
                 worst = Some((k, hit));
@@ -1037,6 +1057,63 @@ pub fn clip(region: &Region, keepouts: &[KeepOut], env: &[Section], floor: f64, 
     Ok((out, took))
 }
 
+/// Cover a helix by chords. Inflate by the actual sagitta plus half the
+/// sampling interval so even a thin obstruction between samples is seen.
+fn segment_hit(keepouts: &[KeepOut], from: [f64; 3], seg: &Segment, env: &[Section]) -> Option<(usize, Hit)> {
+    let to = seg.to();
+    let Segment::Arc { arc, .. } = seg else {
+        return sweep_hit(keepouts, from, to, env);
+    };
+    if keepouts.is_empty() {
+        return None;
+    }
+    let [cx, cy] = arc.center;
+    let radius = (from[0] - cx).hypot(from[1] - cy);
+    let start = (from[1] - cy).atan2(from[0] - cx);
+    let end = (to[1] - cy).atan2(to[0] - cx);
+    let sign = if arc.clockwise { -1.0 } else { 1.0 };
+    let mut sweep = ((end - start) * sign).rem_euclid(std::f64::consts::TAU);
+    if (from[0] - to[0]).hypot(from[1] - to[1]) < 1e-8 || sweep == 0.0 {
+        sweep = std::f64::consts::TAU;
+    }
+    let dz = to[2] - from[2];
+    let length = (sweep * radius).hypot(dz);
+    if !length.is_finite() || !sweep.is_finite() || radius <= 1e-9 {
+        return Some((
+            0,
+            Hit {
+                into: PLAN_SLOP_MM,
+                at: from,
+                part: Part::Flute,
+                body: None,
+            },
+        ));
+    }
+    let n = (length / 0.08).ceil().clamp(4.0, 16384.0) as u32;
+    let step = sweep / f64::from(n);
+    let sagitta = radius * (1.0 - (step / 2.0).cos());
+    let error = (radius - (to[0] - cx).hypot(to[1] - cy)).abs();
+    let mut padded = keepouts.to_vec();
+    for k in &mut padded {
+        k.margin += error + sagitta + length / (4.0 * f64::from(n)) + 0.005;
+    }
+    let mut prev = from;
+    for i in 1..=n {
+        let t = f64::from(i) / f64::from(n);
+        let a = start + sign * sweep * t;
+        let p = if i == n {
+            to
+        } else {
+            [cx + radius * a.cos(), cy + radius * a.sin(), from[2] + dz * t]
+        };
+        if let Some(hit) = sweep_hit(&padded, prev, p, env) {
+            return Some(hit);
+        }
+        prev = p;
+    }
+    None
+}
+
 /// Route one operation's moves around the keep-outs, in place.
 ///
 /// A **rapid** that would cross a volume is retracted over it: the tool lifts to clear the top of
@@ -1066,7 +1143,7 @@ pub fn route(op: &mut Operation, keepouts: &[KeepOut], env: &[Section], z_ceilin
     let mut lifted = 0usize;
     for (index, seg) in op.segments.iter().enumerate() {
         let to = seg.to();
-        let hit = sweep_hit(keepouts, from, to, env);
+        let hit = segment_hit(keepouts, from, seg, env);
         let in_air = from[2].min(to[2]) >= air_z - 1e-9;
         // A rapid is never cutting, so it is always retracted; a feed is retracted only while it is in
         // the air, and refused once it dips below the top into material.
@@ -1162,7 +1239,7 @@ pub fn first_hit(op: &Operation, keepouts: &[KeepOut], env: &[Section]) -> Optio
     let mut from = op.segments.first().map_or([0.0; 3], |s| s.to());
     for (i, seg) in op.segments.iter().enumerate() {
         let to = seg.to();
-        if let Some((k, hit)) = sweep_hit(keepouts, from, to, env) {
+        if let Some((k, hit)) = segment_hit(keepouts, from, seg, env) {
             return Some((i, k, hit));
         }
         from = to;

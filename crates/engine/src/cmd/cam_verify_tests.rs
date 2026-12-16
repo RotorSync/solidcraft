@@ -45,7 +45,7 @@ fn tool(flute: Option<f64>) -> ToolDims {
 
 /// One move, timed 0..1 seconds, from `from` to `to`.
 fn move_of(index: usize, from: [f64; 3], to: [f64; 3], rapid: bool, radius: f64) -> VerifyMove {
-    VerifyMove { from, to, rapid, radius, slot: 0, op: 0, index, line: 0 }
+    VerifyMove { arc_pad: 0.0, feed: None, from, to, rapid, radius, slot: 0, op: 0, index, line: 0 }
 }
 
 fn one_op(stepdown: f64, stepover: f64) -> Vec<OpMeta> {
@@ -383,6 +383,11 @@ fn a_holding_tab_cut_by_a_later_operation_is_reported() {
     program.moves[2].from[1] = 0.0;
     program.moves[2].to[1] = 0.0;
     let report = verify(&program, STOCK, 0.2, Some(&target), 24);
+    assert_eq!(verification_sweep(&program, None), VerificationSweep::Full);
+    let reference = verify_with_sweep(
+        &program, STOCK, 0.2, Some(&target), 24, &Bench::default(), true, None, &[], VerificationSweep::Reference,
+    );
+    assert_eq!(report.findings, reference.findings);
     let cut: Vec<&Finding> = report.findings.iter().filter(|f| f.kind == "collision").collect();
     assert_eq!(cut.len(), 1, "the tab is broken: {:?}", report.findings);
     assert_eq!(cut[0].mover, 2, "by the later move");
@@ -1023,7 +1028,7 @@ fn every_library_thermoplastic_preset_sits_inside_the_band_that_judges_it() {
 
 /// One cutting pass across the middle of `STOCK` at `z`, in operation `op`, as move `index`.
 fn pass(index: usize, x: f64, z: f64, op: usize) -> VerifyMove {
-    VerifyMove { from: [x, -8.0, z], to: [x, 8.0, z], rapid: false, radius: 3.175, slot: 0, op, index, line: 0 }
+    VerifyMove { arc_pad: 0.0, feed: None, from: [x, -8.0, z], to: [x, 8.0, z], rapid: false, radius: 3.175, slot: 0, op, index, line: 0 }
 }
 
 /// Three cutting passes 6 mm apart across the middle of the blank: the shortest program that
@@ -2156,6 +2161,8 @@ fn a_declaration_excuses_its_own_operation_and_no_other() {
     target.intend_along(0, &[vec![P2::new(-6.0, 0.0), P2::new(6.0, 0.0)]], Profile::Cone { tip_r: 0.1, cot: cot15(), radius: 1.5875 }, depth);
     let two = |op: usize| Program {
         moves: vec![VerifyMove {
+            arc_pad: 0.0,
+            feed: None,
             from: [-6.0, 0.0, -depth],
             to: [6.0, 0.0, -depth],
             rapid: false,
@@ -3325,4 +3332,182 @@ fn a_pass_is_credited_with_the_corner_of_every_cell_it_entered_and_nothing_wider
     assert_eq!(place.severity, "failure", "{place:?}");
     assert!(cells > 3, "the band is charged, cell by cell: {cells}");
     assert!(note.is_none(), "nothing was credited, so nothing is said: {note:?}");
+}
+
+#[test]
+fn verification_reports_match_reference_for_plain_and_split_stock() {
+    let (target, _) = Target::build(&slab(-12.0, -12.0, 12.0, 12.0, -2.0), STOCK, 0.5).unwrap();
+    let mut program = Program {
+        moves: vec![
+            move_of(0, [-9.0, 0.0, 1.0], [-6.0, 0.0, -3.0], false, 3.175),
+            move_of(1, [-6.0, 0.0, -3.0], [8.0, 0.0, -3.0], false, 3.175),
+            move_of(2, [8.0, 0.0, -2.5], [-6.0, 0.0, -2.5], true, 3.175),
+            move_of(3, [-6.0, 0.0, -2.5], [-6.0, 8.0, -2.5], true, 3.175),
+        ],
+        ops: one_op(1.0, 2.0),
+        tools: vec![tool(Some(17.0))],
+        spindle: None,
+    };
+    let mut start = Field::at_cell(STOCK, 0.5);
+    let mid = (start.ny / 2) * start.nx + start.nx / 2;
+    let mut ends = vec![STOCK[2]; start.depth.len()];
+    ends[mid] = 1.0;
+    start = start.with_ends(ends);
+    for split in [false, true] {
+        if split {
+            start.split_bands.insert(mid, vec![(0.0, 1.0), (4.0, STOCK[2])]);
+        }
+        let expected = if split { VerificationSweep::Full } else { VerificationSweep::DepthOnly };
+        assert_eq!(verification_sweep(&program, Some(&start)), expected);
+        for tip in [Tip::Flat, Tip::Ball, Tip::Cone] {
+            program.tools[0].tip = tip;
+            program.tools[0].tip_angle = Some(90.0);
+            let mut actual = verify_on_from(&program, STOCK, 0.5, Some(&target), 50, &bench(), true, Some(&start));
+            let mut reference = verify_with_sweep(
+                &program, STOCK, 0.5, Some(&target), 50, &bench(), true, Some(&start), &[], VerificationSweep::Reference,
+            );
+            assert!(!reference.findings.is_empty());
+            actual.ms = 0.0;
+            reference.ms = 0.0;
+            assert_eq!(actual, reference, "tip {tip:?}, split {split}");
+        }
+    }
+    // A later declaration must disable the optimization from the very first move.
+    program.ops.extend(one_op(1.0, 2.0));
+    program.ops[1].tab_height = Some(1.0);
+    assert_eq!(verification_sweep(&program, None), VerificationSweep::Full);
+}
+
+#[test]
+fn engaged_feed_extrema_ignore_air_and_vertical_entry() {
+    let mut program = Program {
+        moves: vec![
+            move_of(0, [-10.0, 0.0, 3.0], [-10.0, 0.0, -1.0], false, 3.175),
+            move_of(1, [-10.0, 0.0, -1.0], [0.0, 0.0, -1.0], false, 3.175),
+            move_of(2, [0.0, 0.0, -1.0], [10.0, 0.0, -1.0], false, 3.175),
+            move_of(3, [10.0, 0.0, 2.0], [-10.0, 0.0, 2.0], false, 3.175),
+        ],
+        ops: one_op(1.0, 1.0),
+        tools: vec![tool(Some(17.0))],
+        spindle: None,
+    };
+    program.ops[0].rpm = 12000.0;
+    program.ops[0].feed = 800.0;
+    let mut b = bench();
+    b.max_feed_xy = Some(1800.0);
+    b.material = "cpvc".into();
+    for (m, f) in program.moves.iter_mut().zip([1.0, 40.0, 2200.0, 9000.0]) {
+        m.feed = Some(f);
+    }
+    let report = verify_on(&program, STOCK, 0.2, None, 64, &b);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.kind == "feed_ceiling" && f.why.contains("2200")),
+        "{report:?}"
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.kind == "chipload" && f.why.contains("40 mm/min")),
+        "{report:?}"
+    );
+    assert!(report.findings.iter().any(|f| f.kind == "chipload_under"));
+
+    program.moves.retain(|m| m.index == 0 || m.index == 3);
+    program.ops[0].feed = 9000.0;
+    let air = verify_on(&program, STOCK, 0.2, None, 64, &b);
+    assert!(!air.findings.iter().any(|f| matches!(f.kind, "feed_ceiling" | "chipload" | "chipload_under")));
+}
+
+#[test]
+fn thin_finish_checks_the_rim_but_not_empty_carried_columns() {
+    let mut b = bench();
+    b.material = "cpvc".into();
+    b.power_w = Some(1.0);
+    let mut program = Program {
+        moves: vec![
+            move_of(0, [-9., 0., -2.], [0., 0., -2.], false, 3.175),
+            move_of(1, [0., 0., -2.], [9., 0., -2.], false, 3.175),
+        ],
+        ops: one_op(2.0, 2.0),
+        tools: vec![tool(Some(17.0))],
+        spindle: None,
+    };
+    program.moves[0].feed = Some(30.0);
+    program.moves[1].feed = Some(4000.0);
+    // Only 0.175 mm of a 0.5 mm cell is touched. Its centre lies
+    // outside the old gouge radius, at y = 3.25 mm.
+    for split in [false, true] {
+        for solid in [false, true] {
+            let mut field = Field::at_cell(STOCK, 0.5);
+            field.depth.fill(3.0);
+            let mut ends = vec![STOCK[2]; field.depth.len()];
+            let j = field.ny / 2 + 6;
+            for i in 0..field.nx {
+                let at = j * field.nx + i;
+                field.depth[at] = 0.0;
+                if !solid {
+                    ends[at] = 0.0;
+                }
+            }
+            if split {
+                ends[0] = 4.0;
+                field.split_bands.insert(0, vec![(3., 4.), (6., STOCK[2])]);
+            }
+            let field = field.with_ends(ends);
+            let expected = if split { VerificationSweep::Full } else { VerificationSweep::DepthOnly };
+            assert_eq!(verification_sweep(&program, Some(&field)), expected);
+            let report = verify_on_from(&program, STOCK, 0.5, None, 64, &b, false, Some(&field));
+            for kind in ["feed_ceiling", "power", "chipload_under", "chipload"] {
+                assert_eq!(report.findings.iter().any(|f| f.kind == kind), solid, "{kind}, split={split}: {report:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn level_wall_at_plunge_rate_is_still_a_cut() {
+    let mut b = bench();
+    b.material = "cpvc".into();
+    let mut program = Program {
+        moves: vec![
+            move_of(0, [-9., 0., 0.], [-8., 0., -1.], false, 3.175),
+            move_of(1, [-8., 0., -1.], [0., 0., -1.], false, 3.175),
+            move_of(2, [0., 0., -1.], [9., 0., -1.], false, 3.175),
+        ],
+        ops: one_op(1., 1.),
+        tools: vec![tool(Some(17.))],
+        spindle: None,
+    };
+    program.ops[0].plunge = 30.;
+    for (m, f) in program.moves.iter_mut().zip([30., 30., 1800.]) {
+        m.feed = Some(f);
+    }
+    let report = verify_on(&program, STOCK, 0.25, None, 64, &b);
+    assert!(report.findings.iter().any(|f| f.kind == "chipload_under"));
+}
+
+#[test]
+fn grazing_fixture_on_arc_bulge_is_a_failure() {
+    use crate::cmd::cam_keepout::{KeepOut, Part, Role, Shape};
+    let mut b = bench();
+    b.fixtures.push(KeepOut {
+        name: "jaw".into(),
+        shape: Shape::Box { min: [-0.01, 13.16, 0.], max: [0.01, 13.18, 2.] },
+        role: Role::Fixture, plate_hole: String::new(), margin: 0.0,
+    });
+    let y = 99.0_f64.sqrt();
+    let mut program = Program {
+        moves: vec![move_of(0, [-1., y, 1.], [1., y, 1.], false, 3.175)],
+        ops: one_op(1., 1.), tools: vec![tool(Some(17.))], spindle: None,
+    };
+    let check = |p: &Program| verify_on(p, STOCK, 0.2, None, 64, &b).findings.iter()
+        .any(|f| f.kind == "fixture" && f.part == Some(Part::Flute));
+    assert!(!check(&program));
+    let m = &mut program.moves[0];
+    m.arc_pad = arc_padding(m.from, m.to, [0., 0.]);
+    assert!(check(&program));
 }

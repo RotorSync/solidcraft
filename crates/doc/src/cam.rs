@@ -1742,10 +1742,22 @@ pub struct CamOperation {
     /// The arc or line it leaves along.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lead_out: Option<CamLead>,
-    /// How far past the seam of a **closed** trace to keep cutting, mm: the blend that takes the
+    /// How far past the seam of a **closed** trace or contour to keep cutting, mm: the blend that takes the
     /// witness mark of the entry out of the wall. Zero is a trace that stops where its path ends.
     #[serde(skip_serializing_if = "is_zero_mm")]
     pub overlap: f64,
+    /// Reduce feed at concave wall turns unless the feed is pinned.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub corner_feed: bool,
+    /// Prefer a straight outer wall away from tab transitions.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub smart_seam: bool,
+    /// Try clearance-checked tangential leads on a pre-roughed outer finish.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub finish_leads: bool,
+    /// Power-limited feed assigned by the planner. Never overrides an operator pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_feed: Option<f64>,
     /// The angle a ramp entry descends at, degrees. Absent is the engine's own (2°).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ramp_angle: Option<f64>,

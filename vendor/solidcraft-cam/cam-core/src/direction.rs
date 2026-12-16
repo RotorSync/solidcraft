@@ -2,21 +2,21 @@
 //!
 //! In 2.5D milling the direction a closed pass is walked is not cosmetic. With the spindle
 //! turning `M3` — clockwise seen from the spindle, looking down at the work — a pass whose
-//! material sits on the **left** of the travel cuts each tooth from thick chip to thin: climb
-//! milling. Walk the same loop the other way and the material is on the right, the tooth starts
+//! material sits on the **right** of the travel cuts each tooth from thick chip to thin: climb
+//! milling. Walk the same loop the other way and the material is on the left, the tooth starts
 //! on a polished surface and rubs its way in: conventional.
 //!
 //! That is why the two halves of a part want opposite windings. An **outside** profile keeps
-//! its material *inside* the loop, so climbing it means walking the loop counter-clockwise;
+//! its material *inside* the loop, so climbing it means walking the loop clockwise;
 //! a **pocket** ring keeps its material *outside* the loop, so climbing it means walking the
-//! same loop clockwise. A planner that just emits "the loop, in the order Clipper made it"
+//! same loop counter-clockwise. A planner that just emits "the loop, in the order Clipper made it"
 //! therefore picks climb for one feature and conventional for the other, whether or not anyone
 //! chose it.
 //!
 //! The rule this module implements, in one line:
 //!
-//! > **climb = the material is on the left of the travel when the spindle turns `M3`;
-//! > with `M4` it is on the right.**
+//! > **climb = the material is on the right of the travel when the spindle turns `M3`;
+//! > with `M4` it is on the left.**
 //!
 //! Everything else — which loops to reverse, what to report, and when the geometry makes the
 //! requested mode impossible — follows from that plus the loop's own nesting depth

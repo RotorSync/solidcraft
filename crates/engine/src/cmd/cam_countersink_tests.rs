@@ -882,7 +882,7 @@ fn the_refusal_asks_for_the_flute_its_own_filter_applies() {
     let plan = run(&mut s, "cam.plan", json!({"auto_load": false}));
     let rows = chamfer_ops(&plan);
     assert_eq!(rows.len(), 1, "a Ø4.4 bit with 8 mm of flute opens the mouth in one plunge: {plan}");
-    let mouth = rows[0]["hole_diameter"].as_f64().expect("the mouth's diameter");
+    let _mouth = rows[0]["hole_diameter"].as_f64().expect("the mouth's diameter");
     let plunge = rows[0]["depth"].as_f64().expect("the plunge to the apex");
 
     // The same bit with too little flute: refused, and the sentence must ask for the plunge the

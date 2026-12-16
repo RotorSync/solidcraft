@@ -936,3 +936,66 @@ fn the_identity_banner_reads_back_untouched_and_a_bannerless_file_still_reads() 
     assert!(two.ok(), "the banner-less file is the plan: {:#?}", two.faults);
     assert_eq!(one.op_of, two.op_of, "identical operation lists");
 }
+
+#[test]
+fn helix_interpolates_from_start_and_missing_modal_rate_is_refused() {
+    let pts = cam_readback::arc_points([5., 0., 1.], [-5., 0., -2.], [0., 0.], false, 0.01);
+    for (k, p) in pts.iter().enumerate() {
+        assert!((p[2] - (1.0 - 3.0 * (k + 1) as f64 / pts.len() as f64)).abs() < 1e-9);
+    }
+    let doc = document(false);
+    let text = posted_text(&doc, false).replacen("F200", "", 1);
+    let rb = cam_readback::read(&text);
+    assert!(!cam_readback::round_trip(&posted(&doc, false), &rb).ok());
+    assert!(!rb.faults().is_empty());
+}
+
+#[test]
+fn degenerate_arc_requires_its_rate() {
+    let doc = document(false);
+    let post = posted(&doc, false);
+    let rb = cam_readback::read(
+        "G0 X0 Y0 Z0
+G1 X1 F200
+",
+    );
+    let k = rb.moves.len() - 1;
+    let target = post.stock(rb.moves[k].to);
+    for rate in [200.0, 400.0] {
+        let result = cam_readback::chord_chain(
+            &post,
+            &rb,
+            &mut k.clone(),
+            &mut vec![0; k + 1],
+            0,
+            [0.; 3],
+            target,
+            [0.; 2],
+            false,
+            Some(rate),
+        );
+        assert_eq!(result.is_ok(), rate == 200.0);
+    }
+}
+
+#[test]
+fn full_circle_helix_direction_and_intermediate_z_are_verified() {
+    for cw in [true, false] {
+        let pts = cam_readback::arc_points([5., 0., 0.], [5., 0., -2.], [0., 0.], cw, 0.01);
+        assert_eq!(pts[0][1] < 0., cw);
+        assert!((pts.last().unwrap()[2] + 2.).abs() < 1e-9);
+        let mut value = document_json(true);
+        let arc = &mut value["operations"][0]["segments"][3];
+        arc["to"] = json!([10.0, 0.0, -3.0]);
+        arc["arc"]["clockwise"] = json!(cw);
+        let doc = serde_json::from_value(value).unwrap();
+        let post = posted(&doc, false);
+        let mut rb = cam_readback::read(&posted_text(&doc, false));
+        let trip = cam_readback::round_trip(&post, &rb);
+        assert!(trip.ok(), "{:?}", trip.faults);
+        let k = trip.carried[3].unwrap() - 2;
+        rb.moves[k].to[2] += 0.15;
+        let bad = cam_readback::round_trip(&post, &rb);
+        assert!(bad.faults.iter().any(|f| f.contains("helix")), "{:?}", bad.faults);
+    }
+}

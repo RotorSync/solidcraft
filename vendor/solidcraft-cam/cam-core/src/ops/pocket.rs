@@ -58,6 +58,10 @@ pub struct PocketRequest<'a> {
     pub material: String,
     /// Whether to fit arcs into the ring output.
     pub arcs: bool,
+    /// Opt in to corner scheduling with this minimum cutting feed (mm/min).
+    pub corner_min_feed: Option<f64>,
+    /// Do not boost light stepover passes above a power-limited base.
+    pub cap_ring_feed: bool,
     /// How the spindle turns and which way each ring is asked to cut. Defaults to `M3` and
     /// climb, which reverses every ring: the material of a pocket lies *outside* its rings, so
     /// climbing them is the opposite winding from climbing the part's outside.
@@ -110,6 +114,8 @@ impl<'a> PocketRequest<'a> {
             ramp_angle_deg: entry::DEFAULT_RAMP_ANGLE_DEG,
             material: "aluminum_6061".to_string(),
             arcs: true,
+            corner_min_feed: None,
+            cap_ring_feed: false,
             policy: DirectionPolicy::default(),
             reach: Reach::default(),
             entry_at: None,
@@ -515,6 +521,7 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
         (stepover / tool.diameter.max(1e-6)).clamp(0.05, 1.0),
         &req.material,
     );
+    let feed_step = if req.cap_ring_feed { feed_step.min(settings.feed) } else { feed_step };
     // Cap stay-down link distance between post-ring cleanup passes so adjacent cusp strokes along
     // a narrow strip stay smooth at depth, while long jumps across a cleared bowl retract instead
     // of dragging the cutter across the floor.
@@ -591,6 +598,7 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
                                 allow_plunge,
                                 req.ramp_angle_deg,
                                 &req.policy,
+                                req.corner_min_feed,
                                 &mut report,
                                 lreg,
                                 tool_r,
@@ -610,6 +618,7 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
                         allow_plunge,
                         req.ramp_angle_deg,
                         &req.policy,
+                        req.corner_min_feed,
                         &mut report,
                         lreg,
                         tool_r,
@@ -704,6 +713,7 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
                     allow_plunge,
                     req.ramp_angle_deg,
                     &req.policy,
+                    req.corner_min_feed,
                     &mut report,
                     work_region,
                     tool_r,
@@ -723,6 +733,7 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
             allow_plunge,
             req.ramp_angle_deg,
             &req.policy,
+            req.corner_min_feed,
             &mut report,
             work_region,
             tool_r,
@@ -765,6 +776,7 @@ fn cut_cleanup_rings(
     allow_plunge: bool,
     ramp_angle_deg: f64,
     policy: &DirectionPolicy,
+    minimum: Option<f64>,
     report: &mut DirectionReport,
     region: &Region,
     tool_r: f64,
@@ -811,6 +823,7 @@ fn cut_cleanup_rings(
             allow_plunge,
             ramp_angle_deg,
             policy,
+            minimum,
             report,
             region,
             tool_r,
@@ -833,6 +846,7 @@ fn cut_loops(
     allow_plunge: bool,
     ramp_angle_deg: f64,
     policy: &DirectionPolicy,
+    minimum: Option<f64>,
     report: &mut DirectionReport,
     region: &Region,
     tool_r: f64,
@@ -876,7 +890,19 @@ fn cut_loops(
             ring_is_opening
         };
         b.set_feed(Some(if slotting { feed_slot } else { feed_step }));
-        cut_loop(b, allowed, &loop_pts, cut_to, z, allow_plunge, ramp_angle_deg, max_stay_down)?;
+        cut_loop(
+            b,
+            allowed,
+            &loop_pts,
+            cut_to,
+            z,
+            allow_plunge,
+            ramp_angle_deg,
+            max_stay_down,
+            minimum
+                .filter(|_| !b.settings().pin_feed)
+                .map(|m| (material_inside == counter_clockwise, tool_r, m)),
+        )?;
         b.set_feed(None);
     }
     Ok(())
@@ -906,6 +932,53 @@ pub(crate) fn ramp_into_closed_loop(
     z_to: f64,
     ramp_angle_deg: f64,
 ) -> Result<()> {
+    ramp_with_schedule(b,closed,z_from,z_to,ramp_angle_deg,None)
+}
+
+/// Cut the sloping laps and then exactly the distance left above the floor.
+/// Fit arcs separately in each constant-feed, constant-Z span.
+fn scheduled_lap(
+    b: &mut PathBuilder,
+    closed: &[P2],
+    schedule: &super::corner::Schedule,
+    z_from: f64,
+    z_to: f64,
+    ramp: f64,
+) -> Result<()> {
+    let walk = crate::geom::Walk::new(closed.to_vec(), true);
+    let total = walk.total_length();
+    let base = b.active_feed();
+    let mut start = 0.0;
+    for _ in 0..20 {
+        if start >= ramp - 1e-8 {
+            break;
+        }
+        let end = (start + total).min(ramp);
+        for (lo, hi, f) in schedule.spans(start, end, base) {
+            b.set_feed(Some(f));
+            let height = |s| z_from + (z_to - z_from) * (s / ramp);
+            super::contour::emit_knots(b, &walk, &[(lo, height(lo)), (hi, height(hi))])?;
+        }
+        start = end;
+    }
+    for (lo, hi, f) in schedule.spans(ramp, ramp + total, base) {
+        b.set_feed(Some(f));
+        if let Some(pts) = walk.sub(lo, hi) {
+            b.feed_polyline(&pts, z_to)?;
+        }
+    }
+    b.set_feed(Some(base));
+    Ok(())
+}
+
+fn ramp_with_schedule(
+    b: &mut PathBuilder,
+    closed: &[P2],
+    z_from: f64,
+    z_to: f64,
+    ramp_angle_deg: f64,
+    schedule: Option<&super::corner::Schedule>,
+) -> Result<()> {
     let Some(&start) = closed.first() else {
         return Ok(());
     };
@@ -927,6 +1000,9 @@ pub(crate) fn ramp_into_closed_loop(
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let n_laps = laps as usize;
     let total_ramp_dist = if n_laps == 1 { wanted_len.min(perim) } else { perim * laps };
+    if let Some(schedule) = schedule {
+        return scheduled_lap(b, closed, schedule, z_from, z_to, total_ramp_dist);
+    }
     let mut travelled = 0.0_f64;
 
     for _ in 0..n_laps {
@@ -1002,6 +1078,7 @@ fn cut_loop(
     allow_plunge: bool,
     ramp_angle_deg: f64,
     max_stay_down: f64,
+    corner: Option<(bool, f64, f64)>,
 ) -> Result<()> {
     if pts.len() < 3 {
         return Ok(());
@@ -1049,13 +1126,20 @@ fn cut_loop(
         }
         None => hopped = true,
     }
+    let base = b.active_feed();
+    let schedule = corner
+        .map(|(left, r, min)| super::corner::Schedule::new(&closed, left, r, base, Some(min)))
+        .filter(super::corner::Schedule::active);
     if hopped {
         if !allow_plunge && cut_to > z + 1e-6 {
             b.reenter(start, cut_to)?;
-            return ramp_into_closed_loop(b, &closed, cut_to, z, ramp_angle_deg);
+            return ramp_with_schedule(b, &closed, cut_to, z, ramp_angle_deg, schedule.as_ref());
         }
         b.reenter(start, cut_to)?;
         b.plunge_to(z)?;
+    }
+    if let Some(schedule) = schedule {
+        return scheduled_lap(b, &closed, &schedule, z, z, 0.0);
     }
     b.feed_polyline(&closed, z)?;
     Ok(())
@@ -1713,4 +1797,29 @@ mod tests {
             "unexpected long stay-down link during cleanup of {max_cleanup_link:.2} mm (cap {max_stay_down:.2} mm)"
         );
     }
+
+    #[test]
+    fn pocket_corners_slow_but_the_island_does_not() {
+        let region = square(60.0).difference(&square(20.0)).expect("island");
+        let tool = six_mm_flat();
+        let mut req = plunging(&tool, &region, -1.0);
+        req.material = "cpvc".into();
+        req.corner_min_feed = Some(0.0);
+        let op = plan(&req).expect("pocket");
+        let mut slow = 0;
+        for seg in &op.segments {
+            let f = match seg {
+                Segment::Feed { feed, .. } => *feed,
+                Segment::Arc { feed, .. } => feed.unwrap_or(op.settings.feed),
+                _ => continue,
+            };
+            let [x, y, z] = seg.to();
+            if z < -0.9 && f < req.settings.feed && f != req.settings.plunge {
+                assert!(x.abs().max(y.abs()) > 13.01, "convex island at {x} {y}");
+                slow += 1;
+            }
+        }
+        assert!(slow > 0);
+    }
+
 }

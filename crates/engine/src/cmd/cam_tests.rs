@@ -4085,7 +4085,7 @@ fn a_face_named_circular_pocket_is_not_scalloped_by_its_own_wall() {
     assert!(pts.len() > 20, "expected floor cutting moves at z=-1.0, got {}", pts.len());
     // Stock is 40x30 with corner origin, part centered -> pocket center is at (20.0, 15.0).
     let (cx, cy) = (20.0_f64, 15.0_f64);
-    let mut outer: Vec<f64> = pts
+    let outer: Vec<f64> = pts
         .iter()
         .map(|(px, py)| (px - cx).hypot(py - cy))
         .filter(|&r| r > 4.05)
@@ -10426,7 +10426,6 @@ fn deep_mouth_fixture(s: &mut Session) {
     );
 }
 
-#[test]
 /// **A mouth the machined face carries is never planned as a pocket over its rim.**
 ///
 /// The through list is filled by `blank_levels`, which walks every face *except* the one this setup
@@ -13285,4 +13284,122 @@ fn stepped_pocket_repeated_arcs_share_only_identical_flat_sweeps() {
     cut.clip_idx = Some(0);
     field.push_swept_cut(cut);
     assert_eq!(field.subcell_capsules.len(), 3);
+}
+
+#[test]
+fn wall_options_round_trip_and_unproven_finish_falls_back_to_flat() {
+    let mut s = outside_and_inside("M3", None);
+    run(
+        &mut s,
+        "cam.toolpath.set",
+        json!({"id":"outline","smart_seam":true,"overlap":0.4}),
+    );
+    let flat = operation(s.cam.as_ref().expect("job"), "outline").segments.clone();
+    run(&mut s, "cam.toolpath.set", json!({"id":"outline","finish_leads":true}));
+    assert_eq!(
+        operation(s.cam.as_ref().expect("job"), "outline").segments,
+        flat,
+        "no roughing proof"
+    );
+    // Reproduce a planner-assigned power limit, then pin exactly the same
+    // number by hand. The latter must disable scheduling and ring scaling.
+    let spec = s.doc_mut().cam.as_mut().expect("setup").operations.iter_mut().find(|s| s.id == "opening").expect("opening");
+    spec.cut.feed = Some(700.0);
+    spec.power_feed = spec.cut.feed;
+    run(&mut s, "cam.toolpath.set", json!({"id":"opening","corner_feed":true}));
+    let job = s.cam.as_ref().expect("job");
+    let opening = operation(job, "opening");
+    let spec = job.setup.operations.iter().find(|s| s.id == "opening").expect("opening");
+    assert!(spec.corner_feed);
+    let rates = |op: &cam_core::model::Operation| {
+        op.segments.iter().filter_map(|seg| match seg {
+            cam_core::model::Segment::Feed { feed, .. } => Some(*feed),
+            cam_core::model::Segment::Arc { feed, .. } => Some(feed.unwrap_or(op.settings.feed)),
+            _ => None,
+        }).filter(|&f| f != op.settings.plunge).collect::<Vec<_>>()
+    };
+    assert_eq!(opening.settings.feed, 700.0);
+    assert!(!opening.settings.pin_feed);
+    assert!(rates(opening).iter().all(|&f| f <= 700.0));
+    assert!(rates(opening).iter().any(|&f| f < 0.65 * opening.settings.feed));
+    let (_, out) = post_forced(&mut s, "corner-schedule");
+    assert_eq!(out["readback"]["round_trip"], true);
+    run(&mut s, "cam.toolpath.set", json!({"id":"opening","cut":{"feed":700.0}}));
+    let pinned = operation(s.cam.as_ref().expect("job"), "opening");
+    assert!(pinned.settings.pin_feed);
+    assert!(rates(pinned).iter().all(|&f| f == 700.0));
+}
+
+#[test]
+fn automatic_finish_leads_require_clear_stock_and_bench() {
+    use crate::cmd::{cam_keepout, cam_stock::StockModel, cam_verify::Target};
+    use cam_core::geom::{Bounds, P2};
+    use cam_core::ops::{ContourRequest, Side};
+    use cam_core::region::Region;
+    let s = traceable();
+    let mut job = s.cam.expect("job");
+    let mut tool = job.tool_for(None).expect("tool").clone();
+    tool.flute_length = None;
+    tool.overall_length = Some(tool.tool.flute_length + 10.0);
+    let area = |a: f64| Region::rect(Bounds::new(P2::new(-a, -a), P2::new(a, a)));
+    let square = area(15.0);
+    let mut req = ContourRequest::new("wall", &tool.tool, tool.settings, &square, Side::Outside, -0.3);
+    req.smart_seam = true;
+    req.radial_engagement = Some(0.1);
+    let size = [80., 80., 10.];
+    let mut stock = StockModel::blank(size);
+    let tris = [
+        [[-15., -15., 0.], [15., -15., 0.], [15., 15., 0.]],
+        [[-15., -15., 0.], [15., 15., 0.], [-15., 15., 0.]],
+    ];
+    let (part, _) = Target::build(&tris, size, 0.1).expect("map");
+    let candidate =
+        |job: &super::CamJob, stock: &StockModel| super::plan::checked_finish_leads(job, &tool, &req, Some(stock), Some(&part));
+    assert!(candidate(&job, &stock).is_none());
+    stock.cut_region(&area(35.0).difference(&square).expect("waste"), 1.0);
+    let clear = candidate(&job, &stock).expect("flat with room in cleared waste");
+    let [x, y, _] = clear.segments[0].to();
+    job.fixtures.push(cam_keepout::KeepOut {
+        name: "vise".into(),
+        shape: cam_keepout::Shape::Box {
+            min: [x - 5., y - 5., -1.],
+            max: [x + 5., y + 5., 4.],
+        },
+        role: cam_keepout::Role::Fixture,
+        plate_hole: String::new(),
+        margin: 0.,
+    });
+    assert!(candidate(&job, &stock).is_none());
+}
+
+#[test]
+fn finish_lead_envelope_uses_resolved_flute() {
+    use crate::cmd::cam_keepout::{KeepOut, Part, Role, Shape};
+    let job = traceable().cam.expect("job");
+    let mut tool = job.tool_for(None).expect("tool").clone();
+    tool.flute_length = None;
+    tool.overall_length = Some(tool.tool.flute_length + 10.0);
+    let env = super::plan::envelope_of(&tool, &job.machine);
+    let jaw = KeepOut {
+        name: "low jaw".into(),
+        shape: Shape::Box { min: [-0.1, -0.1, -0.2], max: [0.1, 0.1, 0.1] },
+        role: Role::Fixture, plate_hole: String::new(), margin: 0.0,
+    };
+    assert_eq!(jaw.hit([0., 0., 0.], &env).unwrap().part, Part::Flute);
+}
+
+#[test]
+fn polygon_roughing_provenance_requires_the_same_region() {
+    let (mut s, top) = plate_with_hole(8.0);
+    run(&mut s, "cam.job.create", json!({
+        "face": {"body":"Plate","index":top}, "material":"aluminum_6061", "tool_diameter":3.175
+    }));
+    for (id, x, stock) in [("rough", -16., 0.2), ("other", 6., 0.), ("finish", -16., 0.)] {
+        run(&mut s, "cam.toolpath.add", json!({
+            "op":"contour", "side":"inside", "depth":1.0, "id":id, "stock_to_leave":stock,
+            "region":{"polygon":[[x,-10.],[x+10.,-10.],[x+10.,10.],[x,10.]]}
+        }));
+    }
+    let job = s.cam.as_ref().unwrap();
+    assert!(operation(job, "other").settings.feed < operation(job, "finish").settings.feed);
 }

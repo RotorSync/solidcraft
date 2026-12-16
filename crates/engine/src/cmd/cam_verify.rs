@@ -795,10 +795,23 @@ impl ToolDims {
     }
 }
 
+/// Viewer chords subtend at most a quarter turn. Measure the sagitta
+/// before any rotary frame transform, including when chord count is capped.
+pub(super) fn arc_padding(from: [f64; 3], to: [f64; 3], centre: [f64; 2]) -> f64 {
+    let radial = |x: f64, y: f64| (x - centre[0]).hypot(y - centre[1]);
+    let r = radial(from[0], from[1]).max(radial(to[0], to[1]));
+    let mid = radial((from[0] + to[0]) * 0.5, (from[1] + to[1]) * 0.5);
+    (r - mid).max(0.0) + 0.005
+}
+
 /// One move of the program, as the check walks it: the simulator's own chords and the cutter that
 /// makes them, plus the operation it belongs to.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VerifyMove {
+    /// Arc sagitta and coordinate rounding allowance. Zero for linear moves.
+    pub arc_pad: f64,
+    /// Segment rate in mm/min, absent for rapids and legacy synthetic programs.
+    pub feed: Option<f64>,
     pub from: [f64; 3],
     pub to: [f64; 3],
     pub rapid: bool,
@@ -2328,6 +2341,7 @@ fn program_for(job: &super::cam::CamJob, only: Option<u8>, lines: Option<&Lines>
     // Which segment of its operation each view came from. Parallel to `views`, and the key the
     // line map is read by: a move is written on the line of the block that carries its segment.
     let mut view_segs: Vec<u32> = Vec::new();
+    let mut arc_pads = Vec::new();
     let mut cur = None;
     let mut cur_index: Option<f64> = None;
     // The previous operation's last cut, which the boundary lift rises from. Reset between setups:
@@ -2368,6 +2382,16 @@ fn program_for(job: &super::cam::CamJob, only: Option<u8>, lines: Option<&Lines>
                 retract: super::cam::retract_of(op),
             });
         }
+        arc_pads.extend(mine.iter().zip(&mine_segs).map(|(v, &seg)| {
+            if v.kind == "arc"
+                && let Some(cam_core::model::Segment::Arc { arc, .. }) = op.segments.get(seg as usize)
+                && let Some(start) = v.start
+            {
+                arc_padding(start, v.end, arc.center)
+            } else {
+                0.0
+            }
+        }));
         // Merged for the A0 field, a setup's moves come back from its index; a per-setup program
         // keeps them where the setup was planned, because verify turns the part instead.
         if only.is_none() && a.abs() > 1e-9 {
@@ -2392,9 +2416,11 @@ fn program_for(job: &super::cam::CamJob, only: Option<u8>, lines: Option<&Lines>
         // before it), so it is judged from its own end, as the simulator plays it.
         let from = lifted(v.start.unwrap_or(v.end));
         moves.push(VerifyMove {
+            arc_pad: arc_pads.get(index).copied().unwrap_or(0.0),
             from,
             to: lifted(v.end),
             rapid: v.kind == "rapid",
+            feed: (v.kind != "rapid").then_some(v.feed),
             radius: v.radius,
             slot: tools.iter().position(|t| t.number == v.slot).unwrap_or(0),
             // The operation's index in the program being checked, which is the list findings name
@@ -2705,6 +2731,9 @@ struct Worst {
 /// hundred.
 #[derive(Clone, Debug, Default)]
 struct SpindleWalk {
+    // Extrema over lateral moves actually removing material.
+    rates: Option<(f64, f64)>,
+    has_move_rates: bool,
     /// The first cutting move the spindle was stopped at, where it was, and the last word applied
     /// before it (`None` for a program that writes no spindle word at all).
     stopped: Option<(usize, [f64; 3], Option<usize>)>,
@@ -4776,6 +4805,43 @@ pub fn verify_on_from_declining(
     start: Option<&Field>,
     declined: &[DeclinedLevel],
 ) -> Report {
+    let sweep = verification_sweep(program, start);
+    verify_with_sweep(program, stock, cell_mm, target, limit, bench, uncut, start, declined, sweep)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VerificationSweep {
+    DepthOnly,
+    Full,
+    #[cfg(test)]
+    Reference,
+}
+
+// Decide once for the whole program. A fresh blank has no splits, and a cut
+// can expose a deeper band only if the starting field already had splits.
+fn verification_sweep(program: &Program, start: Option<&Field>) -> VerificationSweep {
+    if start.is_some_and(Field::has_split_bands)
+        || program.ops.iter().any(|op| op.tab_height.is_some() || !op.tab_bridges.is_empty())
+    {
+        VerificationSweep::Full
+    } else {
+        VerificationSweep::DepthOnly
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_with_sweep(
+    program: &Program,
+    stock: [f64; 3],
+    cell_mm: f64,
+    target: Option<&Target>,
+    limit: usize,
+    bench: &Bench,
+    uncut: bool,
+    start: Option<&Field>,
+    declined: &[DeclinedLevel],
+    sweep: VerificationSweep,
+) -> Report {
     let t0 = Instant::now();
     let mut field = match start {
         Some(s) => s.clone(),
@@ -4824,15 +4890,26 @@ pub fn verify_on_from_declining(
     let mut prev_cut_op = 0usize;
 
     for m in &program.moves {
-        if open_op != Some(m.op) {
-            if let Some(k) = open_op {
-                plant_tabs(&mut tabs, program, k, op_cut, op_floor, &field);
+        if sweep != VerificationSweep::DepthOnly {
+            if open_op != Some(m.op) {
+                if let Some(k) = open_op {
+                    plant_tabs(&mut tabs, program, k, op_cut, op_floor, &field);
+                }
+                open_op = Some(m.op);
+                op_cut = None;
+                op_floor = 0.0;
             }
-            open_op = Some(m.op);
-            op_cut = None;
-            op_floor = 0.0;
+            op_floor = op_floor.min(m.from[2]).min(m.to[2]);
         }
-        op_floor = op_floor.min(m.from[2]).min(m.to[2]);
+        if let Some(row) = walk.get_mut(m.op) {
+            row.has_move_rates |= m.feed.is_some() && !m.rapid;
+        }
+        // Entry status is local to a descending move. A level wall
+        // can legitimately be scheduled at exactly the plunge rate.
+        let plunge_entry = !m.rapid && m.to[2] < m.from[2] - 1e-9
+            && m.feed.zip(program.ops.get(m.op)).is_some_and(|(f, op)| {
+                (f - op.plunge).abs() <= 0.05 && (op.feed - op.plunge).abs() > 0.05
+            });
         if m.rapid {
             rapid_moves += 1;
         }
@@ -4994,7 +5071,7 @@ pub fn verify_on_from_declining(
                     .and_then(|b| assemblies.get(m.slot).and_then(|a| a.body_word(b)))
                     .unwrap_or_else(|| hit.part.name())
             };
-            if let Some((k, hit)) = cam_keepout::sweep_hit(&bench.fixtures, from, to, env) {
+            if let Some((k, hit)) = cam_keepout::sweep_chord(&bench.fixtures, from, to, env, m.arc_pad) {
                 let fix = &bench.fixtures[k];
                 fixture_moves += 1;
                 findings.push(Finding {
@@ -5024,7 +5101,7 @@ pub fn verify_on_from_declining(
                     ),
                 });
             }
-            if let Some((k, hit)) = cam_keepout::sweep_hit(&bench.keepouts, from, to, env) {
+            if let Some((k, hit)) = cam_keepout::sweep_chord(&bench.keepouts, from, to, env, m.arc_pad) {
                 let keep = &bench.keepouts[k];
                 obstacle_moves += 1;
                 findings.push(Finding {
@@ -5067,6 +5144,7 @@ pub fn verify_on_from_declining(
         // covers. The one thing the spindle check needs from the geometry: a program that cuts
         // nothing needs no spindle, and an air cut is exactly that program.
         let mut cuts = false;
+        let mut engaged = false;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
         let (i0, i1) = (
             (((from[0].min(to[0]) - reach + width / 2.0) / cw).floor().max(0.0) as usize).min(nx),
@@ -5112,12 +5190,20 @@ pub fn verify_on_from_declining(
                     }
                     continue;
                 }
-                if off2 <= cover2 {
-                    if spindle_words.is_some() && -field.depth[at] > reach_z + GOUGE_TOL_MM {
+                // Engagement includes cells straddling the rim. The eroded
+                // gouge footprint below intentionally excludes those cells.
+                if off2 <= (r + half).powi(2) && field.depth[at] < field.end_at(at) {
+                    let rim_z = tip.z_at((off2.sqrt() - half).max(0.0), z);
+                    if !vertical && -field.depth[at] > rim_z + 1e-6 {
+                        engaged = true;
+                    }
+                    if spindle_words.is_some() && -field.depth[at] > rim_z + GOUGE_TOL_MM {
                         // The tip is below the material standing here, so this move takes some:
                         // the surface is what the field holds *before* the move is swept in.
                         cuts = true;
                     }
+                }
+                if off2 <= cover2 {
                     if let Some(target) = target {
                         let tz = target.at(cx, cy);
                         if tz.is_finite() {
@@ -5176,7 +5262,8 @@ pub fn verify_on_from_declining(
                             }
                         }
                     }
-                    if let Some(&top) = tabs.get(&at)
+                    if !tabs.is_empty()
+                        && let Some(&top) = tabs.get(&at)
                         && reach_z < top - TAB_TOL_MM
                         && !climbs
                     {
@@ -5242,6 +5329,15 @@ pub fn verify_on_from_declining(
                 spindle_word = Some(spindle_cursor);
                 spindle_cursor += 1;
             }
+        }
+        if engaged
+            && let Some(rate) = m.feed.filter(|f| f.is_finite() && *f > 0.0)
+            && let Some(row) = walk.get_mut(m.op)
+            && !plunge_entry
+        {
+            let (lo, hi) = row.rates.get_or_insert((rate, rate));
+            *lo = lo.min(rate);
+            *hi = hi.max(rate);
         }
         if cuts && let Some(op_walk) = walk.get_mut(m.op) {
             if op_walk.cut_rpm.is_none() && spindle_on {
@@ -5452,7 +5548,16 @@ pub fn verify_on_from_declining(
                 fix: "run this operation before the one that leaves the tabs, or keep its depth above the tab's top".to_string(),
             });
         }
-        if let Some(rect) = field.sweep(from, to, r, tip) {
+        let changed = match sweep {
+            VerificationSweep::DepthOnly => {
+                field.sweep_verification_depth(from, to, r, tip);
+                None
+            }
+            VerificationSweep::Full => field.sweep(from, to, r, tip),
+            #[cfg(test)]
+            VerificationSweep::Reference => field.sweep_reference(from, to, r, tip),
+        };
+        if let Some(rect) = changed {
             op_cut = Some(op_cut.map_or(rect, |c| c.union(rect)));
         }
     }
@@ -5675,6 +5780,10 @@ pub fn verify_on_from_declining(
                 });
             }
         }
+        // Only synthetic or legacy descriptions lacking per-move rates
+        // need a nominal fallback. An air-only pass has no chip load.
+        let nominal = if walk.get(k).is_some_and(|w| w.has_move_rates) { 0.0 } else { op.feed };
+        let (min_feed, max_feed) = walk.get(k).and_then(|w| w.rates).unwrap_or((nominal, nominal));
         // **The feed ceiling.** Independent of the material band, which is advice: these are the two
         // numbers a feed cannot pass. The machine's own clamp — Makera's post clamps X and Y to
         // 3 000 mm/min — and the heaviest chip the cutter's maker published, which is a *tool*
@@ -5685,7 +5794,7 @@ pub fn verify_on_from_declining(
             format!(" of the `{}` profile", bench.machine)
         };
         if let Some(max) = bench.max_feed_xy.filter(|m| m.is_finite() && *m > 0.0)
-            && op.feed > max + 1e-6
+            && max_feed > max + 1e-6
         {
             findings.push(Finding {
                 op_name: None,
@@ -5701,7 +5810,7 @@ pub fn verify_on_from_declining(
                 line: first_line,
                 why: format!(
                     "`{}` feeds {:.0} mm/min, above the {max:.0} mm/min the machine's own profile clamps X and Y to (`feeds.max_feed_xy`{profile}): the controller clips the feed silently, so the chipload this operation was planned at is not the one that cuts",
-                    op.id, op.feed
+                    op.id, max_feed
                 ),
                 fix: format!("set `{}`'s feed to {max:.0} mm/min or less", op.id),
             });
@@ -5762,7 +5871,7 @@ pub fn verify_on_from_declining(
             tool.radius * 2.0,
             op.stepdown,
             op.stepover,
-            op.feed,
+            max_feed,
             bench.power_w,
         ) && p.warns()
         {
@@ -5886,9 +5995,9 @@ pub fn verify_on_from_declining(
             && rpm > 0.0
         {
             let ceiling = rpm * f64::from(flutes) * heaviest;
-            if op.feed > ceiling + 1e-6 {
-                let per_tooth = op.feed / (rpm * f64::from(flutes));
-                let needed = op.feed / (heaviest * f64::from(flutes));
+            if max_feed > ceiling + 1e-6 {
+                let per_tooth = max_feed / (rpm * f64::from(flutes));
+                let needed = max_feed / (heaviest * f64::from(flutes));
                 findings.push(Finding {
                     op_name: None,
                     kind: "feed_ceiling",
@@ -5903,7 +6012,7 @@ pub fn verify_on_from_declining(
                 line: first_line,
                     why: format!(
                         "`{}` feeds {:.0} mm/min at {rpm:.0} rpm on {flutes} flute(s): {per_tooth:.4} mm per tooth, above the {heaviest:.4} mm per tooth that the Ø{:.2} mm cutter's own presets ever take. No material's band excuses a chip that big — at {rpm:.0} rpm this cutter tops out at {ceiling:.0} mm/min",
-                        op.id, op.feed, tool.radius * 2.0
+                        op.id, max_feed, tool.radius * 2.0
                     ),
                     fix: format!(
                         "slow `{}` to {ceiling:.0} mm/min or less at {rpm:.0} rpm, or raise the spindle to {needed:.0} rpm so the same feed takes {heaviest:.4} mm a tooth",
@@ -5915,12 +6024,13 @@ pub fn verify_on_from_declining(
         // **The chip load.** Feed over `rpm × flutes` is what one tooth takes per turn; outside
         // the band for this material the cut either rubs or overloads the cutter. A warning:
         // the numbers are a recommendation, not a limit, and no byte of the posted program moves.
-        if let Some(band) = band {
+        for feed in [Some(min_feed), (max_feed > min_feed + 1e-6).then_some(max_feed)].into_iter().flatten() {
+            let Some(band) = band else { break };
             // No flute count is no judgement: a chip load divided by a placeholder is a number
             // about the engine, not about the cutter, and a warning drawn from it would teach an
             // operator to click past this check.
             let Some(flutes) = tool.flutes else { continue };
-            let Some(per_tooth) = chip_load(op.feed, op.rpm, flutes) else { continue };
+            let Some(per_tooth) = chip_load(feed, op.rpm, flutes) else { continue };
             if per_tooth < band.lo || per_tooth > band.hi {
                 let (into, what) = if per_tooth > band.hi {
                     (per_tooth - band.hi, "heavier than")
@@ -5937,7 +6047,7 @@ pub fn verify_on_from_declining(
                     into,
                     why: format!(
                         "`{}` feeds {:.0} mm/min at {:.0} rpm on {} flute(s) on a Ø{:.2} mm cutter: that is {:.4} mm per tooth, {what} the {:.3}–{:.3} mm band this build uses for {}",
-                        op.id, op.feed, op.rpm, flutes, tool.radius * 2.0, per_tooth, band.lo, band.hi, band.name
+                        op.id, feed, op.rpm, flutes, tool.radius * 2.0, per_tooth, band.lo, band.hi, band.name
                     ),
                     fix: if per_tooth > band.hi {
                         format!("slow the feed to {:.0} mm/min or less, or raise the rpm, so each tooth takes {:.3}–{:.3} mm", band.hi * op.rpm * f64::from(flutes), band.lo, band.hi)
@@ -5964,7 +6074,7 @@ pub fn verify_on_from_declining(
         // numbers are the build's defaults (see [`rubs_when_thin`]).
         if let Some(flutes) = tool.flutes {
             let diameter = tool.radius * 2.0;
-            if let Some(thin) = thin_feed(&bench.material, diameter, op.rpm, op.feed, flutes) {
+            if let Some(thin) = thin_feed(&bench.material, diameter, op.rpm, min_feed, flutes) {
                 let round_up = thin.expected * op.rpm * f64::from(flutes);
                 findings.push(Finding {
                     op_name: None,

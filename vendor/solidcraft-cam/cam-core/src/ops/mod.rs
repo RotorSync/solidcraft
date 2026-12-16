@@ -15,6 +15,7 @@
 pub mod adaptive;
 pub mod bore;
 pub mod contour;
+mod corner;
 pub mod deburr;
 pub mod drill;
 pub mod engrave;

@@ -2163,7 +2163,7 @@ pub(super) fn arc_sweep(start: [f64; 2], end: [f64; 2], centre: [f64; 2], clockw
         sweep += tau;
     }
     if (start[0] - end[0]).abs() < 1e-9 && (start[1] - end[1]).abs() < 1e-9 {
-        sweep = -tau;
+        sweep = tau;
     }
     Some((a0, if clockwise { -sweep } else { sweep }, radius))
 }
@@ -2284,7 +2284,6 @@ pub(crate) fn push_moves(
     segs: &mut Vec<u32>,
 ) -> f64 {
     let mut total = 0.0;
-    let mut last_feed = 0.0_f64;
     for (seg_index, seg) in op.segments.iter().enumerate() {
         let seg_index = u32::try_from(seg_index).unwrap_or(u32::MAX);
         let to = seg.to();
@@ -2296,13 +2295,13 @@ pub(crate) fn push_moves(
                     let step = if arc_r > chord { 2.0 * (1.0 - (chord / arc_r).min(1.0)).acos() } else { std::f64::consts::FRAC_PI_2 };
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
                     let n = ((sweep.abs() / step.max(1e-3)).ceil() as u32).clamp(1, 128);
-                    let rate = feed.filter(|f| f.is_finite() && *f > 0.0).unwrap_or_else(|| if last_feed > 0.0 { last_feed } else { op.settings.feed });
+                    let rate = feed.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(op.settings.feed);
                     let mut prev: [f64; 3] = p;
                     for k in 1..=n {
                         #[allow(clippy::cast_precision_loss)]
                         let f = f64::from(k) / f64::from(n);
                         let xy = arc_point(arc.center, arc_r, a0 + sweep * f);
-                        let z = prev[2] + (to[2] - p[2]) * f;
+                        let z = p[2] + (to[2] - p[2]) * f;
                         let end = [xy[0], xy[1], z];
                         let len = ((end[0] - prev[0]).powi(2) + (end[1] - prev[1]).powi(2) + (end[2] - prev[2]).powi(2)).sqrt();
                         let seconds = if rate > 0.0 { len / rate * 60.0 } else { 0.0 };
@@ -2328,13 +2327,10 @@ pub(crate) fn push_moves(
         }
         let (kind, rate) = match seg {
             Segment::Rapid { .. } => ("rapid", DEFAULT_RAPID_MM_MIN),
-            Segment::Feed { feed, .. } => {
-                last_feed = *feed;
-                ("feed", *feed)
-            }
+            Segment::Feed { feed, .. } => ("feed", *feed),
             Segment::Arc { feed, .. } => (
                 "arc",
-                feed.filter(|f| f.is_finite() && *f > 0.0).unwrap_or_else(|| if last_feed > 0.0 { last_feed } else { op.settings.feed }),
+                feed.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(op.settings.feed),
             ),
         };
         let len = from.map_or(0.0, |p| ((to[0] - p[0]).powi(2) + (to[1] - p[1]).powi(2) + (to[2] - p[2]).powi(2)).sqrt());

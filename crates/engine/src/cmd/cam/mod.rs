@@ -1694,8 +1694,8 @@ pub const COMMANDS: &[CommandSpec] = &[
              material that will not take a plunge and plunges in one that will; helix is refused on a contour or a trace, \
              which have no area to spiral down in); lead_in? / lead_out?: {kind: arc | line, size: mm (the arc's radius or \
              the line's length), side?: left | right} — how it gets onto and off the line, at depth, so the wall is entered \
-             along a lead instead of being plunged into (contour and trace only); overlap?: mm to keep cutting past the seam \
-             of a closed `trace` (default 0, refused on an open path or together with `lead_out`); ramp_angle?: the angle a \
+             along a lead instead of being plunged into (contour and trace only); corner_feed?, smart_seam?, finish_leads? (opt-in booleans), overlap?: mm to keep cutting past the seam \
+             of a closed contour or trace (default 0, refused on an open path or a trace together with `lead_out`); ramp_angle?: the angle a \
              ramp descends at, degrees (default 2); blocks?: [{when: start | end, lines: [\"M491\", \"(note)\", \"G4 P1\"]}] — literal \
              lines spliced into the program, held to the rule that a block may carry no motion, no tool change and no \
              canned cycle, so a line that would move the machine is refused with its line number and never joins the job; \
@@ -1754,8 +1754,8 @@ pub const COMMANDS: &[CommandSpec] = &[
              its own numbers; region?: {loops|polygon|sketch}, or {kind: face} for the whole face, or {points, column: true} for the stock standing in a hole of the part (the ring a plan row prints), or clear_region; path?: the pieces a `trace` follows, \
              replacing the ones it had (the shape `cam.toolpath.add` takes); entry?: auto | helix | ramp | plunge, \
              replacing the word it had; lead_in? / lead_out?: {kind: arc | line, size: mm, side?: left | right}, or \
-             clear_lead_in / clear_lead_out to go back to entering on the geometry; overlap?: mm kept cutting past \
-             the seam of a closed trace; ramp_angle?: degrees; blocks?: [{when: start | end, lines: […]}] or \
+             clear_lead_in / clear_lead_out to go back to entering on the geometry; corner_feed?, smart_seam?, finish_leads? (opt-in booleans), overlap?: mm kept cutting past \
+             the seam of a closed contour or trace; ramp_angle?: degrees; blocks?: [{when: start | end, lines: […]}] or \
              clear_blocks — literal lines, held to the same rule as on `add` (no motion, no tool change, no canned \
              cycle, refused with its line number); hole_diameter?: or clear_hole_diameter; \
              bed_holes?: the plate holes a `drill` cuts ([\"P3\"], or [{id, depth}]), or clear_bed_holes — the tool the \

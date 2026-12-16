@@ -17,6 +17,7 @@
 use crate::emit::PathBuilder;
 use crate::direction::{both_sides_span, DirectionPolicy, DirectionReport};
 use crate::entry::{EntryMode, DEFAULT_RAMP_ANGLE_DEG};
+use crate::ops::deburr::{dist_to_tab_keepout, TabKeepout};
 use crate::ops::trace::{lead_in_pieces, lead_out_pieces, Lead, LeadSide};
 use crate::error::{Error, Result};
 use crate::geom::{Prim, P2, P3, Walk, CHORD_TOL};
@@ -106,6 +107,12 @@ pub struct ContourRequest<'a> {
     pub ramp_angle_deg: f64,
     pub material: String,
     pub arcs: bool,
+    /// Opt in to corner scheduling with this minimum cutting feed (mm/min).
+    pub corner_min_feed: Option<f64>,
+    /// Select a flat, keeping the original loop origin for tab projection.
+    pub smart_seam: bool,
+    /// Reject a candidate lead when a guarded flat cannot be found.
+    pub require_flat: bool,
     /// How the spindle turns and which way each pass is asked to cut. Defaults to `M3` and
     /// climb, which is what an outside profile has always emitted and what a pocket did not.
     pub policy: DirectionPolicy,
@@ -144,6 +151,9 @@ impl<'a> ContourRequest<'a> {
             ramp_angle_deg: DEFAULT_RAMP_ANGLE_DEG,
             material: "aluminum_6061".to_string(),
             arcs: true,
+            corner_min_feed: None,
+            smart_seam: false,
+            require_flat: false,
             policy: DirectionPolicy::default(),
             reach: Reach::default(),
             radial_engagement: None,
@@ -236,6 +246,8 @@ pub fn plan(req: &ContourRequest<'_>) -> Result<Operation> {
     let mut report = DirectionReport::new(&req.policy);
     let mut pass_no: u32 = 0;
 
+    // Protect every loop, including nearby bridges on a different loop.
+    let protected = lead_guards(req, &path_region)?;
     for li in order {
         let Some(loop_pts) = loops.get(li) else {
             continue;
@@ -301,7 +313,53 @@ pub fn plan(req: &ContourRequest<'_>) -> Result<Operation> {
         }
 
         let spans = tab_spans_on(req.tabs, boundary_loop_for(req.boundary, &loop_pts), &loop_pts, total);
-        let s0 = start_distance(&spans, total);
+        let schedule = super::corner::Schedule::new(
+            &loop_pts,
+            material_inside == ccw,
+            tool_r,
+            settings.feed,
+            req.corner_min_feed.filter(|_| !settings.pin_feed),
+        );
+        let legacy = start_distance(&spans, total);
+        let overlap = req.overlap.clamp(0.0, total * 0.5);
+        let ramped = !matches!(req.entry, EntryMode::Plunge) && req.lead_in.is_none();
+        let leads_clear = |s: f64| {
+            if protected.is_empty() {
+                return true;
+            }
+            let clear = |d: f64, lead: Lead, entering: bool| {
+                let Some((p, t)) = walk.point_at(d) else { return false };
+                let side = lead.side.unwrap_or(default_lead_side);
+                let pieces = if entering { lead_in_pieces(p, t, lead, side) } else { lead_out_pieces(p, t, lead, side) };
+                pieces.iter().all(|piece| lead_clear(piece, &protected, tool_r))
+            };
+            let cleanup = if ramped { entry_length(settings.stepdown, total, &spans, s, req.ramp_angle_deg) } else { 0.0 };
+            req.lead_in.is_none_or(|lead| clear(s, lead, true))
+                && req.lead_out.is_none_or(|lead| {
+                    (levels.len() == 1 || clear(s + overlap, lead, false))
+                        && clear(s + cleanup.max(overlap), lead, false)
+                })
+        };
+        let flat = if req.smart_seam && req.side == Side::Outside && material_inside {
+            let ramp = if ramped {
+                entry_length(settings.stepdown, total, &[], 0.0, req.ramp_angle_deg)
+            } else {
+                0.0
+            };
+            flat_start(&walk, &spans, tool_r, overlap, ramp, leads_clear)
+        } else {
+            None
+        };
+        if req.require_flat && flat.is_none() {
+            return Err(Error::geometry("no accessible flat for tangential leads"));
+        }
+        let s0 = flat.unwrap_or(legacy);
+        if !leads_clear(s0) {
+            return Err(Error::config("a contour lead would cut a holding tab or its ramp"));
+        }
+        if overlap > 0.0 && !clear_interval(s0, overlap, &spans, total) {
+            return Err(Error::config("contour overlap crosses a holding tab or its ramp"));
+        }
         // A plunge and a lead both descend somewhere other than along the profile, so the loop
         // itself starts at depth: the entry ramp is what is left when neither was asked for.
         let plunge = matches!(req.entry, EntryMode::Plunge);
@@ -310,8 +368,7 @@ pub fn plan(req: &ContourRequest<'_>) -> Result<Operation> {
         } else {
             entry_length(settings.stepdown, total, &spans, s0, req.ramp_angle_deg)
         };
-        let overlap = req.overlap.clamp(0.0, total * 0.5);
-        // The leads are geometry fixed to the loop's own start: computed once, cut at every level.
+        // Only the approach is fixed across levels.
         let Some((loop_start, loop_dir)) = walk.point_at(s0) else {
             continue;
         };
@@ -320,13 +377,6 @@ pub fn plan(req: &ContourRequest<'_>) -> Result<Operation> {
             .map(|lead| {
                 let side = lead.side.unwrap_or(default_lead_side);
                 lead_in_pieces(loop_start, loop_dir, lead, side)
-            })
-            .unwrap_or_default();
-        let retreat: Vec<Prim> = req
-            .lead_out
-            .map(|lead| {
-                let side = lead.side.unwrap_or(default_lead_side);
-                lead_out_pieces(loop_start, loop_dir, lead, side)
             })
             .unwrap_or_default();
         let arrive = approach.first().map(Prim::start).unwrap_or(loop_start);
@@ -363,8 +413,28 @@ pub fn plan(req: &ContourRequest<'_>) -> Result<Operation> {
                 &spans,
                 tab_top(req.tabs, req.depth),
             );
-            emit_knots(&mut b, &walk, &knots)?;
-            if !retreat.is_empty() {
+            if schedule.active() {
+                for w in knots.windows(2) {
+                    let [(a, za), (d, zd)] = w else { continue };
+                    if d - a <= 1e-9 {
+                        continue;
+                    }
+                    for (lo, hi, feed) in schedule.spans(*a, *d, settings.feed) {
+                        let z_at = |s| za + (zd - za) * ((s - a) / (d - a));
+                        b.set_feed(Some(feed));
+                        emit_knots(&mut b, &walk, &[(lo, z_at(lo)), (hi, z_at(hi))])?;
+                    }
+                }
+                b.set_feed(None);
+            } else {
+                emit_knots(&mut b, &walk, &knots)?;
+            }
+            if let Some(lead) = req.lead_out {
+                // Leave from the actual endpoint, including the final ramp cleanup.
+                let (exit, tangent) = walk
+                    .point_at((s0 + level_overlap).rem_euclid(total))
+                    .ok_or_else(|| Error::geometry("missing contour exit tangent"))?;
+                let retreat = lead_out_pieces(exit, tangent, lead, lead.side.unwrap_or(default_lead_side));
                 emit_descent(&mut b, &retreat, *z, *z)?;
             }
             cut_to = *z;
@@ -830,6 +900,119 @@ fn project_onto_loop(path: &[P2], p: P2) -> Option<f64> {
     best.map(|(_, s)| s)
 }
 
+/// Physical bridges plus the cutter-width strip swept by each tab transition.
+fn lead_guards(req: &ContourRequest<'_>, paths: &Region) -> Result<Vec<TabKeepout>> {
+    let Some(tabs) = req.tabs.filter(|_| req.lead_in.is_some() || req.lead_out.is_some()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = tab_keepouts_for(req.boundary, req.side, req.tool.diameter, req.radial_stock, req.depth, tabs);
+    for (i, pts) in paths.loops().iter().enumerate() {
+        let inside = (paths.depths().get(i).copied().unwrap_or(0) % 2 == 0) == (req.side == Side::Outside);
+        let walk = Walk::new(req.policy.orient(pts, inside), true);
+        let total = walk.total_length();
+        let spans = tab_spans_on(Some(tabs), boundary_loop_for(req.boundary, walk.points()), walk.points(), total);
+        let ramp = tab_margin(&spans);
+        for (a, b) in spans {
+            let lo = (a - ramp).rem_euclid(total);
+            let strip = walk.sub(lo, lo + (b - a + 2.0 * ramp).min(total))
+                .ok_or_else(|| Error::geometry("cannot resolve tab ramp clearance"))?;
+            for w in strip.windows(2) {
+                if let [p, q] = w {
+                    out.push(TabKeepout::capsule(*p, *q, req.tool.radius(), tab_top(Some(tabs), req.depth)));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A half-step margin covers the continuous primitive between samples, and
+/// the chord tolerance covers the polyline emitted for an arc.
+fn lead_clear(piece: &Prim, guards: &[TabKeepout], r: f64) -> bool {
+    let len = piece.length();
+    if !len.is_finite() || len > 25_000.0 {
+        return false;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let n = (len / 0.25).ceil().max(1.0) as u32;
+    let pad = r + 0.005 + len / (2.0 * f64::from(n));
+    (0..=n).all(|k| {
+        let p = piece.point_at(f64::from(k) / f64::from(n));
+        guards.iter().all(|g| dist_to_tab_keepout(p, g) > pad + g.radius)
+    })
+}
+
+fn tab_margin(spans: &[(f64, f64)]) -> f64 {
+    spans.first().map_or(0.0, |(a, b)| ((b - a) / 2.0).max(0.5))
+}
+
+fn clear_interval(s: f64, len: f64, spans: &[(f64, f64)], total: f64) -> bool {
+    let margin = tab_margin(spans);
+    spans.iter().all(|&(a, b)| {
+        let next = (a - margin - s).rem_euclid(total);
+        next > len + 1e-6 && next + (b - a) + 2.0 * margin < total - 1e-6
+    })
+}
+
+/// Merge collinear fragments, including a run split by the original seam. Subtract
+/// the projected bridge and its two ramps, then rank usable flats by free length.
+fn flat_start(walk: &Walk, spans: &[(f64, f64)], r: f64, overlap: f64, ramp: f64, clear: impl Fn(f64) -> bool) -> Option<f64> {
+    let pts = walk.points();
+    let total = walk.total_length();
+    let mut corners = Vec::new();
+    let mut prev = *pts.last()?;
+    let mut s = 0.0;
+    for (&p, &next) in pts.iter().zip(pts.iter().cycle().skip(1)) {
+        let a = (p - prev).unit();
+        let b = (next - p).unit();
+        if a.cross(b).abs() > 1e-6 || a.dot(b) <= 0.0 {
+            corners.push(s);
+        }
+        s += p.dist(next);
+        prev = p;
+    }
+    corners.push(*corners.first()? + total);
+    let mut best: Option<(f64, P2, f64)> = None;
+    let margin = tab_margin(spans);
+    for pair in corners.windows(2) {
+        let &[a, b] = pair else { continue };
+        if b - a < 2.0 * r {
+            continue;
+        }
+        let mut free = vec![(a, b)];
+        for &(lo, hi) in spans {
+            let start = a + (lo - margin - a).rem_euclid(total);
+            for x in [start - total, start] {
+                let y = x + hi - lo + 2.0 * margin;
+                free = free
+                    .into_iter()
+                    .flat_map(|(u, v)| [(u, v.min(x)), (u.max(y), v)])
+                    .filter(|(u, v)| v - u >= 2.0 * r)
+                    .collect();
+            }
+        }
+        for (lo, hi) in free {
+            let guard = 0.25 * r;
+            if hi - lo < 2.0 * r || hi - lo < overlap + 2.0 * guard {
+                continue;
+            }
+            let mid = ((lo + hi) * 0.5).min(hi - overlap - guard).rem_euclid(total);
+            if !clear_interval(mid, ramp.max(overlap), spans, total) {
+                continue;
+            }
+            let Some(s) = [mid, (lo + 0.25 * (hi - lo)).rem_euclid(total), (lo + 0.75 * (hi - lo)).rem_euclid(total)]
+                .into_iter()
+                .find(|&d| clear_interval(d, ramp.max(overlap), spans, total) && clear(d)) else { continue };
+            let (p, _) = walk.point_at(s)?;
+            let score = hi - lo;
+            if best.is_none_or(|(old, q, _)| score > old + 1e-7 || ((score - old).abs() < 1e-7 && (p.x, p.y) < (q.x, q.y))) {
+                best = Some((score, p, s));
+            }
+        }
+    }
+    best.map(|v| v.2)
+}
+
 /// Where to start the pass: the middle of the widest gap between tabs, so the lead-in
 /// ramp never runs into a tab.
 fn start_distance(spans: &[(f64, f64)], total: f64) -> f64 {
@@ -867,7 +1050,7 @@ fn entry_length(stepdown: f64, total: f64, spans: &[(f64, f64)], s0: f64, ramp_a
     let gap = if spans.is_empty() {
         total
     } else {
-        let tab_ramp = ((spans.first().map(|(a, b)| b - a).unwrap_or(0.0)) / 2.0).max(0.5);
+        let tab_ramp = tab_margin(spans);
         spans
             .iter()
             .map(|(a, _)| ((a - s0).rem_euclid(total) - tab_ramp).max(0.01))
@@ -887,7 +1070,13 @@ fn emit_descent(b: &mut PathBuilder, pieces: &[Prim], z_from: f64, z_to: f64) ->
     for p in pieces {
         let len = p.length();
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
-        let steps = ((len / 0.4).ceil() as usize).max(2);
+        let steps = match p {
+            Prim::Arc(arc) => arc.segments_for(0.005).max(2),
+            _ => 2,
+        };
+        if steps > 100_000 || !len.is_finite() {
+            return Err(Error::geometry("lead exceeds sampling budget"));
+        }
         for k in 0..=steps {
             #[allow(clippy::cast_precision_loss)]
             let f = k as f64 / steps as f64;
@@ -913,8 +1102,13 @@ fn knots_for(
 ) -> Vec<(f64, f64)> {
     let end = s0 + total + overlap;
     let mut knots: Vec<(f64, f64)> = vec![(s0, z_from), (s0 + entry_len, z_to)];
+    // Walk::sub visits each vertex once. Split at closure when an
+    // explicit overlap would otherwise ask for more than one lap.
+    if overlap > entry_len + 1e-9 {
+        knots.push((s0 + total, z_to));
+    }
     if z_to < tab_z - 1e-9 {
-        let ramp = ((spans.first().map(|(a, b)| b - a).unwrap_or(0.0)) / 2.0).max(0.5);
+        let ramp = tab_margin(spans);
         for (a, b) in spans {
             // Unroll the span so it lies after the start of this pass.
             let mut start = *a;
@@ -948,7 +1142,7 @@ fn knots_for(
     out
 }
 
-fn emit_knots(b: &mut PathBuilder, walk: &Walk, knots: &[(f64, f64)]) -> Result<()> {
+pub(super) fn emit_knots(b: &mut PathBuilder, walk: &Walk, knots: &[(f64, f64)]) -> Result<()> {
     for w in knots.windows(2) {
         let (Some(&(d0, z0)), Some(&(d1, z1))) = (w.first(), w.get(1)) else {
             continue;
@@ -1386,5 +1580,113 @@ mod tests {
             faced_feeds < full_feeds * 2 / 3,
             "starting at surface=-5 should skip the top 5 air passes: faced={faced_feeds}, full={full_feeds}"
         );
+    }
+
+    #[test]
+    fn plug_neck_slows_and_flat_seam_spares_the_round_nose() {
+        use crate::direction::{CutMode, SpindleRotation};
+        let tool = six_mm_flat();
+        let mut pts = vec![P2::new(-50.0, -5.0), P2::new(0.0, -5.0), P2::new(0.0, -15.0)];
+        pts.extend((-32..=32).map(|i| P2::new(20.0, 0.0) + P2::polar(15.0, f64::from(i) * std::f64::consts::PI / 64.0)));
+        pts.extend([P2::new(0.0, 15.0), P2::new(0.0, 5.0), P2::new(-50.0, 5.0)]);
+        let part = Region::new(vec![pts]);
+        let mut req = ContourRequest::new("plug", &tool, Settings::default(), &part, Side::Outside, -1.0);
+        req.material = "cpvc".into();
+        req.smart_seam = true;
+        req.corner_min_feed = Some(0.4 * req.settings.feed);
+        for rotation in [SpindleRotation::Clockwise, SpindleRotation::CounterClockwise] {
+            for mode in [CutMode::Climb, CutMode::Conventional] {
+                req.policy = DirectionPolicy::new(rotation, mode);
+                let op = plan(&req).expect("plug");
+                assert!(op.segments[0].to()[0] < -12.0);
+                let mut neck = [false; 2];
+                for seg in op.segments {
+                    if let Segment::Feed { feed, to: [x, y, _], .. } = seg {
+                        if feed < req.settings.feed {
+                            assert!(
+                                feed >= 0.4 * req.settings.feed && (x + 3.0).abs() < 3.01 && (y.abs() - 8.0).abs() < 3.01,
+                                "{x} {y} {feed}"
+                            );
+                            neck[usize::from(y > 0.0)] = true;
+                        }
+                    }
+                }
+                assert_eq!(neck, [true, true]);
+            }
+        }
+        req.settings.pin_feed = true;
+        let pinned = plan(&req).expect("pinned");
+        req.corner_min_feed = None;
+        assert_eq!(pinned.segments, plan(&req).expect("baseline").segments);
+    }
+
+    #[test]
+    fn tabbed_flat_seam_keeps_rough_and_finish_bridges() {
+        let part = square(80.0);
+        let tool = six_mm_flat();
+        let mut req = ContourRequest::new("tabs", &tool, Settings::default(), &part, Side::Outside, -2.0);
+        req.entry = EntryMode::Plunge;
+        req.tabs = Some(Tabs::new(4, 6.0, 0.5));
+        req.smart_seam = true;
+        req.require_flat = true;
+        req.overlap = 0.5;
+        let feet = |op: Operation| {
+            let mut a: Vec<_> = op
+                .segments
+                .iter()
+                .filter(|s| (s.to()[2] + 1.5).abs() < 1e-8)
+                .map(|s| project_onto_loop(&part.loops()[0], P2::new(s.to()[0], s.to()[1])).expect("foot"))
+                .collect();
+            a.sort_by(f64::total_cmp);
+            a
+        };
+        let finish = feet(plan(&req).expect("finish"));
+        req.radial_stock = 0.2;
+        let rough = feet(plan(&req).expect("rough"));
+        assert!(!finish.is_empty() && rough.len() == finish.len());
+        assert!(rough.iter().zip(finish).all(|(a, b)| (a - b).abs() < 0.05));
+    }
+
+    #[test]
+    fn lead_out_starts_at_the_overlapped_exit() {
+        let part = square(80.0);
+        let tool = six_mm_flat();
+        let mut req = ContourRequest::new("exit", &tool, Settings::default(), &part, Side::Outside, -1.0);
+        req.entry = EntryMode::Plunge;
+        req.smart_seam = true;
+        req.overlap = 2.0;
+        let xy = |s: &Segment| P2::new(s.to()[0], s.to()[1]);
+        let plain = plan(&req).expect("plain");
+        req.lead_out = Some(crate::ops::Lead::arc(2.0));
+        let led = plan(&req).expect("led");
+        let i = plain.segments.iter().rposition(Segment::is_cut).expect("cut");
+        let exit = xy(&plain.segments[i]);
+        assert_eq!(xy(&led.segments[i]), exit);
+        let first = xy(&led.segments[i + 1]) - exit;
+        assert!(first.norm() < 0.3 && first.unit().dot((exit - xy(&plain.segments[i - 1])).unit()) > 0.99);
+    }
+
+
+    #[test]
+    fn explicit_leads_respect_bridges_and_smart_seams_move() {
+        let part = square(80.0);
+        let tool = six_mm_flat();
+        let mut req = ContourRequest::new("guard", &tool, Settings::default(), &part, Side::Outside, -2.0);
+        req.entry = EntryMode::Plunge;
+        req.tabs = Some(Tabs::new(4, 6.0, 0.5));
+        req.overlap = 1.0;
+        req.lead_out = Some(Lead::line(40.0));
+        assert!(plan(&req).is_err());
+        req.smart_seam = true;
+        req.require_flat = true;
+        let shifted = plan(&req).expect("shorter side of flat clears a single lead");
+        req.lead_in = Some(Lead::line(40.0));
+        assert!(plan(&req).is_err());
+        req.lead_in = None;
+        req.lead_out = Some(Lead::arc(2.0));
+        let centred = plan(&req).expect("small arc clears");
+        assert_ne!(shifted.segments[0].to(), centred.segments[0].to());
+        let bridge = TabKeepout::bridge(P2::new(8., -1.), P2::new(8., 1.), P2::new(1., 0.), 2., -1.);
+        assert!(!lead_clear(&Prim::line(P2::ORIGIN, P2::new(20., 0.)), &[bridge], 1.0));
     }
 }

@@ -456,6 +456,9 @@ pub fn read(text: &str) -> Readback {
             }
         };
         let feed = if matches!(kind, Kind::Rapid) { None } else { rate };
+        if !matches!(kind, Kind::Rapid) && feed.is_none() {
+            rb.unreadable.push(Said { line, what: "cut before any modal feed was established".to_string() });
+        }
         rb.moves.push(Move { line, from: before, to, kind, feed, slot });
         pos = Pos::from(to);
     }
@@ -600,6 +603,11 @@ fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
 #[must_use]
 pub fn round_trip(post: &Posted, rb: &Readback) -> Trip {
     let mut trip = Trip::default();
+    for m in &rb.moves {
+        if !matches!(m.kind, Kind::Rapid) && m.feed.is_none() {
+            trip.faults.push(format!("line {} has no modal feed", m.line));
+        }
+    }
     let mut op_of = vec![0usize; rb.moves.len()];
     let mut at = 0usize;
     let mut course: Option<[f64; 3]> = None;
@@ -1155,16 +1163,27 @@ fn chord_chain(
         if let Some(m) = rb.moves.get(*at)
             && matches!(m.kind, Kind::Feed)
             && near3(post.stock(m.to), target, POS_TOL_MM)
+            && rate.is_none_or(|want| m.feed.is_some_and(|got| (want - got).abs() <= RATE_TOL_MM_MIN))
         {
             op_of[*at] = op;
             *at += 1;
             return Ok(Some(*at - 1));
         }
-        return Err("the arc is shorter than the chord tolerance and the file has no move for it".to_string());
+        return Err("the degenerate arc has no matching move at its planned feed".to_string());
     }
     let mut prev = start;
     let mut last = None;
     let mut chords = 0usize;
+    let angle = |p: [f64; 3]| (p[1] - centre[1]).atan2(p[0] - centre[0]);
+    let sign = if clockwise { -1.0 } else { 1.0 };
+    let mut sweep = (sign * (angle(target) - angle(start))).rem_euclid(std::f64::consts::TAU);
+    if sweep == 0.0 || dist2([target[0], target[1]], [start[0], start[1]]) < 1e-9 {
+        sweep = std::f64::consts::TAU;
+    }
+    let mut progress = 0.0;
+    let dz = target[2] - start[2];
+    // XY rounding at the file's precision translates to angular uncertainty.
+    let angle_tol = (POS_TOL_MM / radius).min(1.0).asin();
     // The chain is walked on a cursor and only committed when it reaches the arc's end: a post may
     // linearise this arc (a helix) or not, and a probe that fails must leave the file where it was.
     let mut k = *at;
@@ -1206,11 +1225,17 @@ fn chord_chain(
                 trim_num(CHORD_TOLERANCE_MM)
             ));
         }
+        let dot = (prev[0] - centre[0]) * (here[0] - centre[0]) + (prev[1] - centre[1]) * (here[1] - centre[1]);
+        progress += sign * cross.atan2(dot);
+        let want_z = start[2] + dz * (progress / sweep).clamp(0.0, 1.0);
+        if progress > sweep + angle_tol || (here[2] - want_z).abs() > POS_TOL_MM + dz.abs() * angle_tol / sweep {
+            return Err(format!("line {}: arc progress disagrees with the planned helix, expected Z{want_z:.4}", m.line));
+        }
         seen.push(k);
         k += 1;
         chords += 1;
         prev = here;
-        if near3(here, target, POS_TOL_MM) {
+        if near3(here, target, POS_TOL_MM) && (progress - sweep).abs() <= angle_tol {
             last = Some(k - 1);
             break;
         }
@@ -1301,6 +1326,8 @@ pub fn program_of(plan: &Program, rb: &Readback, trip: &Trip, post: &Posted, cho
                             for end in arc_points(start, seg.to, arc.center, arc.clockwise, chord) {
                                 let from = prev.unwrap_or(end);
                                 moves.push(VerifyMove {
+                                    arc_pad: super::cam_verify::arc_padding(from, end, arc.center),
+                                    feed: rb.moves.get(k).and_then(|m| m.feed),
                                     from,
                                     to: end,
                                     rapid: false,
@@ -1346,6 +1373,8 @@ pub fn program_of(plan: &Program, rb: &Readback, trip: &Trip, post: &Posted, cho
                     // segment invented from the rounding would sweep a cell the plan never did.
                     let to = seg.to;
                     moves.push(VerifyMove {
+                        arc_pad: 0.0,
+                        feed: None,
                         from: to,
                         to,
                         rapid: seg.kind == "rapid",
@@ -1426,20 +1455,20 @@ fn push_file_move(
             });
             for end in arc_points(start, to, [c[0], c[1]], clockwise, chord) {
                 let from = prev.unwrap_or(end);
-                moves.push(VerifyMove { from, to: end, rapid: false, radius, slot, op, index: moves.len(), line: u32::try_from(m.line).unwrap_or(0) });
+                moves.push(VerifyMove { arc_pad: super::cam_verify::arc_padding(from, end, c), feed: m.feed, from, to: end, rapid: false, radius, slot, op, index: moves.len(), line: u32::try_from(m.line).unwrap_or(0) });
                 *prev = Some(end);
             }
         }
         Kind::Rapid | Kind::Feed => {
             let from = prev.unwrap_or(to);
-            moves.push(VerifyMove { from, to, rapid: matches!(m.kind, Kind::Rapid), radius, slot, op, index: moves.len(), line: u32::try_from(m.line).unwrap_or(0) });
+            moves.push(VerifyMove { arc_pad: 0.0, feed: m.feed, from, to, rapid: matches!(m.kind, Kind::Rapid), radius, slot, op, index: moves.len(), line: u32::try_from(m.line).unwrap_or(0) });
             *prev = Some(to);
         }
     }
 }
 
 /// The endpoints of an arc walked in chords, mirroring `cam::push_moves` **exactly** — same sweep,
-/// same step count, and the same cumulative Z recurrence (`prev_z + (to_z − start_z) · f`), which is
+/// same step count, and the same linear Z interpolation (`start_z + (to_z − start_z) · f`), which is
 /// what a helix in the plan's own program uses. The simulator must see the points the plan was
 /// walked with, or the two reports would differ about a cell rather than about the program.
 fn arc_points(start: [f64; 3], end: [f64; 3], centre: [f64; 2], clockwise: bool, chord: f64) -> Vec<[f64; 3]> {
@@ -1455,21 +1484,19 @@ fn arc_points(start: [f64; 3], end: [f64; 3], centre: [f64; 2], clockwise: bool,
         sweep += tau;
     }
     if (start[0] - end[0]).abs() < 1e-9 && (start[1] - end[1]).abs() < 1e-9 {
-        sweep = -tau;
+        sweep = tau;
     }
     let sweep = if clockwise { -sweep } else { sweep };
     let step = if radius > chord { 2.0 * (1.0 - (chord / radius).min(1.0)).acos() } else { std::f64::consts::FRAC_PI_2 };
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
     let n = ((sweep.abs() / step.max(1e-3)).ceil() as u32).clamp(1, 128);
     let mut out = Vec::with_capacity(n as usize);
-    let mut prev = start;
     for k in 1..=n {
         #[allow(clippy::cast_precision_loss)]
         let f = f64::from(k) / f64::from(n);
         let a = a0 + sweep * f;
-        let p = [centre[0] + radius * a.cos(), centre[1] + radius * a.sin(), prev[2] + (end[2] - start[2]) * f];
+        let p = [centre[0] + radius * a.cos(), centre[1] + radius * a.sin(), start[2] + (end[2] - start[2]) * f];
         out.push(p);
-        prev = p;
     }
     out
 }

@@ -1576,6 +1576,7 @@ impl RimCutIndex {
         (v / Self::BIN).floor() as i32
     }
 
+    #[cfg(test)]
     fn new(cuts: Vec<RimCut>, reach: f64) -> Self {
         Self::new_bounded(cuts, reach, None)
     }
@@ -1888,6 +1889,7 @@ fn prior_tab_keepouts(job: &CamJob, spec: &solidcraft_doc::cam::CamOperation) ->
 /// drawing's own precision, and a break of a few tenths cannot afford the difference — so a rim
 /// whose centre and area agree with a loop's is replaced by that loop. A loop that does not is not
 /// the rim (a level cut inside a bigger region, a groove a cone left) and the field's reading stands.
+#[cfg(test)]
 pub(crate) fn validate_snapped_rim_on_field(
     field: &crate::cmd::cam_field::Field,
     rim: &[P2],
@@ -2302,6 +2304,7 @@ fn point_to_cut_seg_dist_and_z(pt: P2, from: [f64; 3], seg: &cam_core::model::Se
 /// R7-P0-06: Continuous, arc-aware, Z-aware, tool-profile-aware swept-cutter verification for CAD
 /// rim snapping. Rejects ANY individual unsupported wall or sub-span (including a single 0.20 mm
 /// standing allowance wall on an otherwise finished 4-sided pocket!).
+#[cfg(test)]
 pub(crate) fn snapped_rim_swept_by_prior_ops(
     job: &CamJob,
     setup: u8,
@@ -2994,6 +2997,8 @@ pub(super) fn op_settings(tool: &JobTool, spec: &solidcraft_doc::cam::CamOperati
     let mut settings = tool.settings;
     if let Some(v) = c.feed {
         settings.feed = v;
+        // Preserve explicit and legacy pins. Only the wall planners can opt a
+        // recorded power limit into downward modulation.
         settings.pin_feed = true;
     }
     if let Some(v) = c.plunge {
@@ -5196,7 +5201,31 @@ pub(crate) fn plan_or_empty_rest(
         }
         depth
     };
+    if spec.corner_feed && !matches!(op.as_str(), "pocket" | "rest" | "contour") {
+        return Err(bad(cmd, "corner_feed needs a pocket, rest or contour"));
+    }
+    if (spec.smart_seam || spec.finish_leads) && op != "contour" {
+        return Err(bad(cmd, "smart_seam and finish_leads need a contour"));
+    }
     let settings = op_settings(job_tool, spec, cmd)?;
+    let corner_min_feed = if spec.corner_feed {
+        let diameter = job_tool.tool.diameter;
+        let rpm = settings.rpm.unwrap_or(job_tool.tool.rpm);
+        let teeth = f64::from(job_tool.tool.flutes);
+        let band = cam_verify::band_for(&job.material).map_or(0.0, |b| b.lo);
+        let rub = cam_verify::material_chipload(&job.material, diameter)
+            .filter(|_| cam_verify::rubs_when_thin(&job.material))
+            .map_or(0.0, |(chip, _)| chip * cam_verify::CHIP_RUB_SHARE);
+        (rpm > 0.0 && teeth > 0.0).then_some((band.max(rub) * rpm * teeth).ceil())
+    } else {
+        None
+    };
+    let power_limited =
+        spec.power_feed.is_some() && spec.power_feed == spec.cut.feed && !spec.cut_typed.iter().any(|name| name == "feed");
+    let mut wall_settings = settings;
+    if power_limited && corner_min_feed.is_some() {
+        wall_settings.pin_feed = false;
+    }
     // The operation's own cut numbers, held to the cutter and the blank where they are typed: a
     // stepover wider than the cutter or a stepdown thicker than the stock is refused here, not
     // planned into a cut the caller did not ask for (see `check_stepover`/`check_stepdown`).
@@ -5351,10 +5380,10 @@ pub(crate) fn plan_or_empty_rest(
     if !spec.overlap.is_finite() || spec.overlap < 0.0 {
         return Err(bad(cmd, "overlap is how far past the seam a closed path keeps cutting, in mm, so it is zero or positive"));
     }
-    if spec.overlap > 0.0 && op != "trace" {
+    if spec.overlap > 0.0 && !matches!(op.as_str(), "trace" | "contour") {
         return Err(bad(
             cmd,
-            format!("`overlap` blends the seam of a closed `trace`, and `{op}` takes its own: a contour's is the profile's own entry blend"),
+            format!("`overlap` blends the seam of a closed `trace`, and `{op}` takes its own: use a closed trace or contour"),
         ));
     }
     // The holes the operation cuts, when it cuts any: kept on the placement so the setup sheet can
@@ -6187,7 +6216,9 @@ pub(crate) fn plan_or_empty_rest(
                     );
                 }
                 let surf = highest_surface(stock, region);
-                let mut req = PocketRequest::new(&id, &job_tool.tool, settings, region, -floor);
+                let mut req = PocketRequest::new(&id, &job_tool.tool, wall_settings, region, -floor);
+                req.corner_min_feed = corner_min_feed;
+                req.cap_ring_feed = power_limited;
                 req.reach =
                     Reach { surface: surf, clearance: pocket_room(region, job_tool.tool.diameter), ..Reach::default() };
                 req.material = job.material.clone();
@@ -6283,7 +6314,9 @@ pub(crate) fn plan_or_empty_rest(
                     _ => None,
                 });
                 let rings = rings_site.map(|site| {
-                    let mut req = PocketRequest::new(&id, &job_tool.tool, settings, &site, -floor);
+                    let mut req = PocketRequest::new(&id, &job_tool.tool, wall_settings, &site, -floor);
+                    req.corner_min_feed = corner_min_feed;
+                    req.cap_ring_feed = power_limited;
                     // The cut starts on the material that is really standing there — the swept
                     // stock's own surface, not the plan's idealised floor — so the first level it
                     // takes is the corner, and not a pass through air down to it.
@@ -6396,7 +6429,10 @@ pub(crate) fn plan_or_empty_rest(
                 let release_ring = spec.region.as_ref().is_some_and(|r| r.silhouette);
                 let side = resolve_contour_side(spec.side.as_deref(), release_ring, needs_depth, &id, cmd)?;
                 resolved_contour_side = Some(side);
-                let mut req = ContourRequest::new(&id, &job_tool.tool, settings, outer, side, -floor);
+                let mut req = ContourRequest::new(&id, &job_tool.tool, wall_settings, outer, side, -floor);
+                req.corner_min_feed = corner_min_feed;
+                req.smart_seam = spec.smart_seam || spec.finish_leads;
+                req.overlap = spec.overlap;
                 // A profile cuts one side of its loop and leaves the other in air: there is no
                 // gorge whose wall a shank could bear on.
                 let lead_reach = |lead: Option<cam_core::ops::trace::Lead>| -> f64 {
@@ -6464,12 +6500,17 @@ pub(crate) fn plan_or_empty_rest(
                                 return None;
                             }
                             let p_loops = pspec.region.as_ref().map(|r| r.loops.as_slice()).unwrap_or(&[]);
-                            if p_loops != cur_loops {
+                            // Empty ordinals also describe arbitrary drawn geometry.
+                            // Match the resolved stock-frame selection before crediting it.
+                            if p_loops != cur_loops || place.region.kind != placed.kind
+                                || (place.face_z - face_z).abs() > 1e-6
+                                || (cur_loops.is_empty() && picked.as_ref().is_some_and(|s| s.area != place.planned))
+                            {
                                 return None;
                             }
                             match p.kind {
                                 cam_core::model::OpType::Contour => {
-                                    let same_side = pspec.side.as_deref() == spec.side.as_deref();
+                                    let same_side = place.contour_side == Some(side);
                                     same_side.then_some(place.stock_to_leave)
                                 }
                                 cam_core::model::OpType::Pocket | cam_core::model::OpType::Adaptive => {
@@ -6499,7 +6540,10 @@ pub(crate) fn plan_or_empty_rest(
                 req.ramp_angle_deg = ramp_angle;
                 req.lead_in = lead_in;
                 req.lead_out = lead_out;
-                let mut planned = cam_core::ops::contour::plan(&req);
+                let automatic = (spec.finish_leads && lead_in.is_none() && lead_out.is_none())
+                    .then(|| checked_finish_leads(job, job_tool, &req, stock, part))
+                    .flatten();
+                let mut planned = automatic.map_or_else(|| cam_core::ops::contour::plan(&req), Ok);
                 // R4-P0-06: Verify actual emitted contour + lead-in/lead-out centerline against
                 // live stock so no lead (inside or outside) ever descends below surviving material.
                 if let (Ok(op_built), Some(sm)) = (&planned, stock)
@@ -7484,6 +7528,7 @@ pub(crate) fn plan_or_empty_rest(
                         || stock_to_leave > 1e-6
                         || lead_in.is_some()
                         || lead_out.is_some()
+                        || spec.overlap > 0.0
                     {
                         return Err(bad(cmd, contour_depth_refusal(&id, floor, face_z, &under)));
                     }
@@ -7947,6 +7992,141 @@ pub(crate) fn plan_proposed_on_face(
     }
 }
 
+/// Only a single, pre-roughed outside finish is eligible. A candidate must
+/// fit the same flat at both joins, and its entire additional sweep must be
+/// clear except for the thin allowance the finish is meant to remove.
+pub(super) fn checked_finish_leads(
+    job: &CamJob,
+    tool: &JobTool,
+    req: &ContourRequest<'_>,
+    stock: Option<&StockModel>,
+    part: Option<&cam_verify::Target>,
+) -> Option<Operation> {
+    let (stock, part, leave) = (stock?, part?, req.radial_engagement?);
+    let r = tool.tool.radius();
+    if stock.grid().0 == 0
+        || stock.grid().1 == 0
+        || req.side != Side::Outside
+        || req.radial_stock > 1e-6
+        || req.tabs.is_some()
+        || !matches!(req.entry, cam_core::entry::EntryMode::Auto)
+        || req.boundary.loops().len() != 1
+        || leave <= 0.0
+        || leave > 0.25 * r
+        || req.reach.surface - req.depth > req.settings.stepdown + 1e-8
+        || (job.is_rotary() && !job.keepouts.iter().any(|k| k.name.eq_ignore_ascii_case("chuck")))
+    {
+        return None;
+    }
+    let env = envelope_of(tool, &job.machine);
+    if !env.iter().any(|s| {
+        s.part == cam_keepout::Part::Flute && s.z0 <= 0.0 && s.z1.is_finite() && s.z1 >= -req.depth
+            && s.reach().is_finite() && s.reach() >= r && r > 0.0
+    }) || env
+            .iter()
+            .any(|s| s.part != cam_keepout::Part::Flute && s.z0 + req.depth <= 0.0)
+    {
+        return None;
+    }
+    let mut obstacles = job.keepouts.clone();
+    obstacles.extend(job.fixtures.iter().cloned());
+    for k in &mut obstacles {
+        k.margin += 0.26;
+    }
+    for size in [r, 0.65 * r, 0.4 * r] {
+        let mut trial = req.clone();
+        trial.require_flat = true;
+        trial.lead_in = Some(cam_core::ops::Lead::arc(size));
+        trial.lead_out = trial.lead_in;
+        trial.overlap = req.overlap.max((r * 0.2).min(0.5));
+        let Ok(op) = cam_core::ops::contour::plan(&trial) else {
+            continue;
+        };
+        if cam_keepout::first_hit(&op, &obstacles, &env).is_some() || contour_crosses_a_step(&op, tool, part, r).is_some() {
+            continue;
+        }
+        // The opening rapid is over the approach. Project it onto the
+        // intended wall and certify a straight, uninterrupted corridor.
+        let [x, y, _] = op.segments.first()?.to();
+        let start = P2::new(x, y);
+        let boundary = req.boundary.loops().first()?;
+        let pad = r + 0.02;
+        for (&a, &b) in boundary.iter().zip(boundary.iter().cycle().skip(1)) {
+            let mut t = (b - a).unit();
+            let mut n = t.perp();
+            if (start - a).dot(n) < 0.0 {
+                n = -n;
+            }
+            if ((start - a).dot(n) - r - size).abs() > 0.001 {
+                continue;
+            }
+            if (t.cross(n) > 0.0) != (req.policy.material_side() == cam_core::direction::MaterialSide::Right) {
+                t = -t;
+            }
+            let end = start + t * (2.0 * size + trial.overlap);
+            if (start - a).dot(t).max((start - b).dot(t)) < pad || (end - a).dot(t).min((end - b).dot(t)) > -pad {
+                continue;
+            }
+            // Verify both actual joins and the full emitted curve, including
+            // interpolation rounding. Do not infer a safe exit from the entry.
+            let travel: Vec<_> = op
+                .segments
+                .windows(2)
+                .filter_map(|pair| {
+                    let [before, after] = pair else { return None };
+                    let (from, to) = (before.to(), after.to());
+                    (after.is_cut() && (from[0] - to[0]).hypot(from[1] - to[1]) > 1e-6).then_some((from, to))
+                })
+                .collect();
+            let count = Arc::new(P2::ORIGIN, size, 0.0, std::f64::consts::FRAC_PI_2)
+                .segments_for(0.005)
+                .max(2);
+            if travel.len() <= count * 2 {
+                continue;
+            }
+            let xy = |p: [f64; 3]| P2::new(p[0], p[1]);
+            let join = start + t * size - n * size;
+            if xy(travel.get(count - 1)?.1).dist(join) > 1e-5
+                || xy(travel.get(travel.len() - count)?.0).dist(join + t * trial.overlap) > 1e-5
+                || xy(travel.last()?.1).dist(end) > 1e-5
+            {
+                continue;
+            }
+            let wall = start - n * (r + size);
+            let in_corridor = |p| {
+                let v = xy(p) - wall;
+                v.dot(n) >= r - 1e-7
+                    && v.dot(n) <= r + size + 1e-7
+                    && v.dot(t) >= -1e-7
+                    && v.dot(t) <= 2.0 * size + trial.overlap + 1e-7
+            };
+            if travel
+                .iter()
+                .take(count)
+                .chain(travel.iter().rev().take(count))
+                .any(|&(from, to)| !in_corridor(from) || !in_corridor(to) || part.cut_into(from, to, r).is_some())
+            {
+                continue;
+            }
+            let u = wall - t * pad;
+            let v = wall + t * (2.0 * size + trial.overlap + pad);
+            let rect = |low: f64, high: f64| Region::new(vec![vec![u + n * low, v + n * low, v + n * high, u + n * high]]);
+            let outside = rect(leave, size + 2.0 * r + 0.02);
+            let clearance = rect(0.0, size + 2.0 * r + 0.02);
+            if outside.is_empty()
+                || clearance.is_empty()
+                || !clearance.intersection(req.boundary).ok()?.is_empty()
+                || stock.has_material_in_depth_range(&outside, 0.0, -req.depth)
+                || stock.highest_surface_along(&[start], pad) > req.depth + 1e-6
+            {
+                continue;
+            }
+            return Some(op);
+        }
+    }
+    None
+}
+
 /// The whole tool, as the stack of sections a keep-out is tested against: the cutter from the tip
 /// to the end of the flutes, the shank above that, the collet and holder above that.
 ///
@@ -7973,7 +8153,7 @@ pub(crate) fn envelope_of(t: &JobTool, machine: &MachineProfile) -> Vec<cam_keep
             cutter: radius,
             shank,
             holder,
-            flute: valid(t.flute_length),
+            flute: valid(Some(t.tool.flute_length)),
             overall: valid(t.overall_length),
             tip: cam_assembly::Tip::Flat,
             tip_angle: None,

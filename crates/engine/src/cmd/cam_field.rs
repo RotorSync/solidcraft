@@ -11,6 +11,7 @@
 //! never more than the stock is thick.
 
 use crate::cmd::cam_mesh::CellRect;
+use rustc_hash::FxHashMap;
 
 /// Cells across the longer side of the field the viewport draws.
 pub const FIELD_SIDE: usize = 220;
@@ -1394,6 +1395,83 @@ pub struct ObliqueRegion {
     pub d_hi: f64,
 }
 
+/// Sparse conservative overrides. Keep the membership bits with the map, including
+/// across clone, replacement and take. Only values can be borrowed mutably.
+#[derive(Clone, Debug, Default)]
+pub struct NonDiscIntervals {
+    entries: FxHashMap<usize, Vec<(f64, f64)>>,
+    present: Vec<u64>,
+}
+
+impl NonDiscIntervals {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &usize> {
+        self.entries.keys()
+    }
+
+    #[inline]
+    pub fn contains_key(&self, &cell: &usize) -> bool {
+        self.present.get(cell / 64).is_some_and(|&word| word & (1_u64 << (cell % 64)) != 0)
+    }
+
+    #[inline]
+    pub fn get(&self, cell: &usize) -> Option<&Vec<(f64, f64)>> {
+        if !self.contains_key(cell) {
+            return None;
+        }
+        self.entries.get(cell)
+    }
+
+    fn get_mut(&mut self, cell: &usize) -> Option<&mut Vec<(f64, f64)>> {
+        if !self.contains_key(cell) {
+            return None;
+        }
+        self.entries.get_mut(cell)
+    }
+
+    pub fn insert(&mut self, cell: usize, spans: Vec<(f64, f64)>) {
+        let word = cell / 64;
+        if self.present.len() <= word {
+            self.present.resize(word + 1, 0);
+        }
+        self.entries.insert(cell, spans);
+        self.present[word] |= 1_u64 << (cell % 64);
+    }
+
+    pub fn remove(&mut self, cell: &usize) {
+        if self.contains_key(cell) {
+            self.entries.remove(cell);
+            self.present[*cell / 64] &= !(1_u64 << (*cell % 64));
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.present.clear();
+    }
+}
+
+impl IntoIterator for NonDiscIntervals {
+    type Item = (usize, Vec<(f64, f64)>);
+    type IntoIter = std::collections::hash_map::IntoIter<usize, Vec<(f64, f64)>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a NonDiscIntervals {
+    type Item = (&'a usize, &'a Vec<(f64, f64)>);
+    type IntoIter = std::collections::hash_map::Iter<'a, usize, Vec<(f64, f64)>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter()
+    }
+}
+
 /// The stock as a height field: the removed depth at each cell, mm below the top of the stock.
 #[derive(Clone, Debug, Default)]
 pub struct Field {
@@ -1442,7 +1520,7 @@ pub struct Field {
     /// stock top) for split rotary columns separated by internal voids. Empty for ordinary single-
     /// band stocks (zero overhead). When the near band is machined through, [`Field::cut`] exposes
     /// the next deeper band so simulation and checks see the surviving far web!
-    pub split_bands: std::collections::HashMap<usize, Vec<(f64, f64)>>,
+    pub split_bands: FxHashMap<usize, Vec<(f64, f64)>>,
     /// R12-P1-05 & R13-P0-04: Analytical disc removals `([x, y], radius, d_lo, d_hi)` (depth
     /// interval removed from the stock) for drills/bores of ANY diameter, carried through flips &
     /// rotary replay so partial-cell boundaries never over-credit disjoint neighboring holes AND
@@ -1453,7 +1531,7 @@ pub struct Field {
     /// partially-covering disc cut. Preserves disjoint surviving webs and internal voids across
     /// split rotary columns, blind drills, flat flips, oblique projections, and merges while
     /// `cam.edges` and simulation still read exact centre-hit raster geometry.
-    pub non_disc_intervals: std::collections::HashMap<usize, Vec<(f64, f64)>>,
+    pub non_disc_intervals: NonDiscIntervals,
     /// R16-P0-01 & R17-P0-01: Analytical swept motion cuts storing exact sloping depths, true
     /// physical cutter radius & tip profile, and optional region clip restriction.
     pub subcell_capsules: Vec<SweptCut>,
@@ -1468,7 +1546,7 @@ pub struct Field {
     pub oblique_regions: Vec<ObliqueRegion>,
     /// R18-P2-01: Unbounded O(1) canonical index for constant-Z `SweptCut` deduplication across
     /// arbitrarily long repeated contours (eliminating the 256-segment scan horizon!).
-    swept_const_index: std::collections::HashMap<[u64; 10], Vec<usize>>,
+    swept_const_index: FxHashMap<[u64; 10], Vec<usize>>,
     /// R21-P0-02: Exact physical blank cross-section in this field's `(Y, depth)` frame so
     /// attachment verification enforces true depth-dependent physical blank boundaries instead of
     /// mistaking conservative full-cell entry extrema for solid flank stock!
@@ -1639,15 +1717,15 @@ impl Field {
             depth: vec![0.0; nx * ny],
             end: None,
             cover: vec![0.0; nx * ny],
-            split_bands: std::collections::HashMap::new(),
+            split_bands: FxHashMap::default(),
             subcell_holes: Vec::new(),
-            non_disc_intervals: std::collections::HashMap::new(),
+            non_disc_intervals: NonDiscIntervals::default(),
             subcell_capsules: Vec::new(),
             subcell_regions: Vec::new(),
             clip_regions: Vec::new(),
             oblique_cuts: Vec::new(),
             oblique_regions: Vec::new(),
-            swept_const_index: std::collections::HashMap::new(),
+            swept_const_index: FxHashMap::default(),
             blank_section: None,
         }
     }
@@ -2115,15 +2193,17 @@ impl Field {
     /// returns `None` — which is the region a mesh or a picture of the stock has to be rebuilt
     /// for. A cell that was already deeper is not in it.
     pub fn cut(&mut self, from: [f64; 3], to: [f64; 3], radius: f64, tip: Tip) -> Option<CellRect> {
-        self.cut_with_snapshot(from, to, radius, tip, |f, cell_idx| {
-            if let Some(sb) = f.split_bands.get(&cell_idx) {
-                sb.clone()
-            } else {
-                let lo = f.depth[cell_idx].clamp(0.0, f.stock);
-                let hi = f.end_at(cell_idx).clamp(0.0, f.stock);
-                if hi - lo > 1e-5 { vec![(lo, hi)] } else { Vec::new() }
-            }
-        })
+        self.cut_with_snapshot(from, to, radius, tip, Self::snapshot_cell)
+    }
+
+    fn snapshot_cell(&self, cell_idx: usize) -> Vec<(f64, f64)> {
+        if let Some(sb) = self.split_bands.get(&cell_idx) {
+            sb.clone()
+        } else {
+            let lo = self.depth[cell_idx].clamp(0.0, self.stock);
+            let hi = self.end_at(cell_idx).clamp(0.0, self.stock);
+            if hi - lo > 1e-5 { vec![(lo, hi)] } else { Vec::new() }
+        }
     }
 
     /// Lower cells under one move while invoking `snapshot_cell` BEFORE mutating any partially
@@ -2167,13 +2247,49 @@ impl Field {
         raster_pad: f64,
         tip: Tip,
         chord_err: f64,
+        snapshot_cell: impl FnMut(&Field, usize) -> Vec<(f64, f64)>,
+    ) -> Option<CellRect> {
+        self.cut_piece::<false, true>(from, to, phys_radius, raster_pad, tip, chord_err, snapshot_cell)
+    }
+
+    // Specialize the same projection and depth arithmetic for verification. Tests also
+    // instantiate FAST=false to exercise the original hypot and four-corner path.
+    #[allow(clippy::too_many_arguments)]
+    fn cut_piece<const DEPTH_ONLY: bool, const FAST: bool>(
+        &mut self,
+        from: [f64; 3],
+        to: [f64; 3],
+        phys_radius: f64,
+        raster_pad: f64,
+        tip: Tip,
+        chord_err: f64,
         mut snapshot_cell: impl FnMut(&Field, usize) -> Vec<(f64, f64)>,
     ) -> Option<CellRect> {
+        // Leave room for rounding in from.z + dz * t near the surface.
+        let z_guard = 8.0 * f64::EPSILON * (1.0 + from[2].abs() + to[2].abs());
+        if FAST && z_guard.is_finite() && from[2] >= -1e-9 + z_guard && to[2] >= -1e-9 + z_guard {
+            return None;
+        }
         let radius = phys_radius;
         let ce = chord_err.max(0.0);
         let raster_tip = tip;
         let [cw, ch] = self.cell_size();
         let r = (phys_radius + raster_pad.max(0.0)).max(cw.min(ch) * 0.5);
+        let (hw, hh) = (cw * 0.5, ch * 0.5);
+        let flat_level = FAST && tip.is_flat() && from[2] == to[2];
+        let flat_depth = (-from[2]).min(self.stock);
+        // Squared distance is only a broad rejection. At the rim (including tiny
+        // radii whose squares underflow) the original hypot decides membership.
+        let reject2 = r * r * (1.0 + 16.0 * f64::EPSILON) + f64::MIN_POSITIVE;
+        // Distance to a segment increases by at most the cell half-diagonal.
+        // Budget roundoff at the scale of the projection, and never include raster padding.
+        let inner = if flat_level && !DEPTH_ONLY {
+            let scale = self.width + self.height + radius.abs() + ce
+                + from[0].abs() + from[1].abs() + to[0].abs() + to[1].abs();
+            radius - ce - hw.hypot(hh) - (1e-9 + 64.0 * f64::EPSILON * scale)
+        } else {
+            -1.0
+        };
         let (x0, x1) = (from[0].min(to[0]) - r, from[0].max(to[0]) + r);
         let (y0, y1) = (from[1].min(to[1]) - r, from[1].max(to[1]) + r);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -2189,13 +2305,21 @@ impl Field {
             #[allow(clippy::cast_precision_loss)]
             let cy = -self.height / 2.0 + (j as f64 + 0.5) * ch;
             for i in i0..i1.min(self.nx) {
+                let cell_idx = j * self.nx + i;
+                if DEPTH_ONLY && flat_level && self.depth[cell_idx] >= flat_depth {
+                    continue;
+                }
                 #[allow(clippy::cast_precision_loss)]
                 let cx = -self.width / 2.0 + (i as f64 + 0.5) * cw;
                 // The closest point of the move to this cell's centre.
                 let t = if len2 > 0.0 { (((cx - from[0]) * dx + (cy - from[1]) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
                 let px = from[0] + dx * t;
                 let py = from[1] + dy * t;
-                let off = (cx - px).hypot(cy - py);
+                let (ox, oy) = (cx - px, cy - py);
+                if FAST && ox * ox + oy * oy > reject2 {
+                    continue;
+                }
+                let off = ox.hypot(oy);
                 if off > r {
                     continue;
                 }
@@ -2213,45 +2337,53 @@ impl Field {
                 // a straight slope from the point out to the groove's edge, and the depth a cell
                 // is taken to is that slope's own — which is what makes the mesh's wall sloped
                 // rather than vertical.
-                let cell_idx = j * self.nx + i;
                 let raw_taken = raster_tip.depth_at(off, z).min(self.stock);
+                if DEPTH_ONLY {
+                    let taken = raw_taken.min(self.end_at(cell_idx));
+                    if raw_taken > 0.0 && taken > self.depth[cell_idx] {
+                        self.depth[cell_idx] = taken;
+                    }
+                    continue;
+                }
                 if raw_taken > 0.0 {
                     // R16-P0-02: Compute the minimum depth guaranteed across ALL 4 corners of cell
                     // `(cx ± cw/2, cy ± ch/2)` using the TRUE tool `radius` (never inflated `r`!).
-                    let hw = cw * 0.5;
-                    let hh = ch * 0.5;
-                    let mut min_corner_d = f64::INFINITY;
-                    let mut all_corners = true;
-                    for &(qx, qy) in &[
-                        (cx - hw, cy - hh),
-                        (cx + hw, cy - hh),
-                        (cx - hw, cy + hh),
-                        (cx + hw, cy + hh),
-                    ] {
-                        let tc = if len2 > 0.0 {
-                            (((qx - from[0]) * dx + (qy - from[1]) * dy) / len2).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        let c_off = (qx - (from[0] + dx * tc)).hypot(qy - (from[1] + dy * tc));
-                        let eff_off = c_off + ce;
-                        if eff_off > radius + 1e-9 {
-                            all_corners = false;
-                            break;
+                    let full_corner_d = if off <= inner && raw_taken > 1e-9 && raw_taken.is_finite() {
+                        raw_taken
+                    } else {
+                        let mut min_corner_d = f64::INFINITY;
+                        let mut all_corners = true;
+                        for &(qx, qy) in &[
+                            (cx - hw, cy - hh),
+                            (cx + hw, cy - hh),
+                            (cx - hw, cy + hh),
+                            (cx + hw, cy + hh),
+                        ] {
+                            let tc = if len2 > 0.0 {
+                                (((qx - from[0]) * dx + (qy - from[1]) * dy) / len2).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let c_off = (qx - (from[0] + dx * tc)).hypot(qy - (from[1] + dy * tc));
+                            let eff_off = c_off + ce;
+                            if eff_off > radius + 1e-9 {
+                                all_corners = false;
+                                break;
+                            }
+                            let c_z = if len2 > 0.0 { from[2] + (to[2] - from[2]) * tc } else { from[2].min(to[2]) };
+                            if c_z >= -1e-9 {
+                                all_corners = false;
+                                break;
+                            }
+                            let cd = tip.depth_at(eff_off, c_z).min(self.stock);
+                            if cd <= 1e-9 {
+                                all_corners = false;
+                                break;
+                            }
+                            min_corner_d = min_corner_d.min(cd);
                         }
-                        let c_z = if len2 > 0.0 { from[2] + (to[2] - from[2]) * tc } else { from[2].min(to[2]) };
-                        if c_z >= -1e-9 {
-                            all_corners = false;
-                            break;
-                        }
-                        let cd = tip.depth_at(eff_off, c_z).min(self.stock);
-                        if cd <= 1e-9 {
-                            all_corners = false;
-                            break;
-                        }
-                        min_corner_d = min_corner_d.min(cd);
-                    }
-                    let full_corner_d = if all_corners && min_corner_d.is_finite() { min_corner_d } else { 0.0 };
+                        if all_corners && min_corner_d.is_finite() { min_corner_d } else { 0.0 }
+                    };
                     let mut cell_dirty = false;
                     if full_corner_d + 1e-6 < raw_taken && !self.non_disc_intervals.contains_key(&cell_idx) {
                         let snap = snapshot_cell(self, cell_idx);
@@ -2362,6 +2494,39 @@ impl Field {
     ///
     /// Returns the box of the cells whose depth changed, exactly as [`Field::cut`] does.
     pub fn sweep_between(&mut self, from: [f64; 3], to: [f64; 3], radius: f64, tip: Tip, f0: f64, f1: f64) -> Option<CellRect> {
+        let mut changed = None;
+        Self::sweep_pieces(from, to, radius, f0, f1, |a, b| {
+            merge(&mut changed, self.cut(a, b, radius, tip));
+        });
+        changed
+    }
+
+    /// Only for the verifier's private working copy when no operation needs tab
+    /// rectangles and no split columns can reveal another band as the cut deepens.
+    pub(super) fn sweep_verification_depth(&mut self, from: [f64; 3], to: [f64; 3], radius: f64, tip: Tip) {
+        debug_assert!(!self.has_split_bands());
+        Self::sweep_pieces(from, to, radius, 0.0, 1.0, |a, b| {
+            let _ = self.cut_piece::<true, true>(a, b, radius, 0.0, tip, 0.0, |_, _| unreachable!());
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn sweep_reference(&mut self, from: [f64; 3], to: [f64; 3], radius: f64, tip: Tip) -> Option<CellRect> {
+        let mut changed = None;
+        Self::sweep_pieces(from, to, radius, 0.0, 1.0, |a, b| {
+            merge(&mut changed, self.cut_piece::<false, false>(a, b, radius, 0.0, tip, 0.0, Self::snapshot_cell));
+        });
+        changed
+    }
+
+    fn sweep_pieces(
+        from: [f64; 3],
+        to: [f64; 3],
+        radius: f64,
+        f0: f64,
+        f1: f64,
+        mut cut: impl FnMut([f64; 3], [f64; 3]),
+    ) {
         let step = rezstep(radius);
         let (dx, dy, dz) = (to[0] - from[0], to[1] - from[1], to[2] - from[2]);
         let span = dx.abs().max(dy.abs()).max(dz.abs());
@@ -2369,7 +2534,7 @@ impl Field {
         let steps = if span <= step { 1 } else { (span / step).ceil() as usize };
         let (f0, f1) = (f0.clamp(0.0, 1.0), f1.clamp(0.0, 1.0));
         if f1 <= f0 + 1e-12 {
-            return None;
+            return;
         }
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
         let at = |k: usize| {
@@ -2382,9 +2547,8 @@ impl Field {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
         let piece = |f: f64| ((f * steps as f64) + 1e-9).floor().min(steps as f64) as usize;
         let (done0, done1) = (piece(f0), piece(f1));
-        let mut changed: Option<CellRect> = None;
         for k in done0..done1 {
-            merge(&mut changed, self.cut(at(k), at(k + 1), radius, tip));
+            cut(at(k), at(k + 1));
         }
         // The piece the clock is standing in, cut as far as the clock has reached — always a
         // shorter piece of the one the next step will cut whole, so it can never cut deeper than
@@ -2393,9 +2557,8 @@ impl Field {
         let into = f1 * steps as f64 - done1 as f64;
         if into > 1e-9 && done1 < steps {
             let q = [from[0] + dx * f1, from[1] + dy * f1, from[2] + dz * f1];
-            merge(&mut changed, self.cut(at(done1), q, radius, tip));
+            cut(at(done1), q);
         }
-        changed
     }
 
     /// Lower the stock along the first `f` of a move, in pieces no longer than [`rezstep`].

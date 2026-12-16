@@ -6398,6 +6398,7 @@ dependencies = [
  "rayon",
  "resvg",
  "rustc-demangle",
+ "rustc-hash 2.1.3",
  "rustls",
  "schemars",
  "semver",

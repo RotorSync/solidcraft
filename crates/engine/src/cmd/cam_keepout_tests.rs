@@ -430,3 +430,62 @@ fn a_fixture_is_resolved_with_the_fixture_role_so_the_planner_never_routes_round
     assert_eq!(kept[0].role, Role::KeepOut);
     assert_eq!(kept[0].bounds(), out[0].bounds(), "one geometry, two readers");
 }
+
+#[test]
+fn arc_bulge_rejects_clear_endpoint_chord() {
+    let clamp = [box_at("jaw", [-0.05, 9.95, -2.0], [0.05, 10.05, 1.0], 0.0)];
+    let mut path = op(vec![
+        Segment::Rapid { to: [-10., 0., 0.] },
+        Segment::Arc {
+            to: [10., 0., -1.],
+            arc: cam_core::model::ArcSpec::new([0., 0.], true),
+            feed: None,
+        },
+    ]);
+    assert!(sweep_hit(&clamp, [-10., 0., 0.], [10., 0., -1.], &env()).is_none());
+    assert!(first_hit(&path, &clamp, &env()).is_some());
+    assert!(route(&mut path, &clamp, &env(), 50., 0.).is_err());
+    if let Segment::Arc { arc, .. } = &mut path.segments[1] {
+        arc.clockwise = false;
+    }
+    assert!(first_hit(&path, &clamp, &env()).is_none());
+}
+
+#[test]
+fn viewer_helix_uses_operation_feed_and_absolute_start_z() {
+    let mut path = op(vec![
+        Segment::Feed {
+            to: [-10., 0., 0.],
+            feed: 100.,
+            air_reentry: false,
+        },
+        Segment::Arc {
+            to: [10., 0., -2.],
+            arc: cam_core::model::ArcSpec::new([0., 0.], true),
+            feed: None,
+        },
+    ]);
+    path.settings.feed = 800.;
+    let mut moves = Vec::new();
+    crate::cmd::cam::push_moves(&path, 1, 1., &mut None, 0.01, &mut moves, &mut Vec::new());
+    let arcs: Vec<_> = moves.iter().filter(|m| m.kind == "arc").collect();
+    assert!(arcs.len() > 3);
+    for (i, m) in arcs.iter().enumerate() {
+        assert_eq!(m.feed, 800.);
+        assert!((m.end[2] + 2. * (i + 1) as f64 / arcs.len() as f64).abs() < 1e-8);
+    }
+}
+
+#[test]
+fn full_circle_viewer_turns_in_the_commanded_direction() {
+    for cw in [true, false] {
+        let path = op(vec![
+            Segment::Rapid { to: [10., 0., 0.] },
+            Segment::Arc { to: [10., 0., -2.], arc: cam_core::model::ArcSpec::new([0., 0.], cw), feed: None },
+        ]);
+        let mut moves = Vec::new();
+        crate::cmd::cam::push_moves(&path, 1, 1., &mut None, 0.01, &mut moves, &mut Vec::new());
+        assert_eq!(moves.iter().find(|m| m.kind == "arc").unwrap().end[1] < 0., cw);
+        assert!((moves.last().unwrap().end[2] + 2.).abs() < 1e-9);
+    }
+}
