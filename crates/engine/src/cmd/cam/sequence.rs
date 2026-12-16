@@ -55,6 +55,9 @@ pub struct Row {
     /// The row this one must run immediately after, if any — a finishing pass and the rough it was
     /// planned from. The pair travels as one unit (see [`grouped`]).
     pub after: Option<usize>,
+    /// Rows sharing a stepped floor must retain their relative order, even
+    /// when an estimated pass has no motion for the stock proof to compare.
+    pub member_faces: Vec<u64>,
     /// The cut that **lets the part out of the blank**: the outside contour that parts it from the
     /// stock on its holding tabs (see [`release_cut`]). Such a row runs **last** in its setup.
     ///
@@ -432,6 +435,12 @@ pub fn sequence_with(rows: &[Row], blank: [f64; 3], mut advance: impl FnMut(&mut
         if candidate == before {
             continue;
         }
+        // A floor may disappear from the next depth, but all rows still
+        // cutting it must run shallow to deep, with their rest passes in place.
+        let mut previous = std::collections::BTreeMap::new();
+        if candidate.iter().any(|&i| rows[i].member_faces.iter().any(|&face| previous.insert(face, i).is_some_and(|prior| prior > i))) {
+            continue;
+        }
         let changes = tool_changes(candidate.iter().map(|&i| rows[i].tool));
         // Primary (`ci == 0`) is always tried (e.g. moving a release cut to the end); fallback
         // tool-group permutations are only taken when they strictly reduce tool changes.
@@ -543,7 +552,11 @@ mod tests {
 
     /// Two rows per cutter, alternating — the five-change shape the card names, in miniature.
     fn rows(tools: &[i64]) -> Vec<Row> {
-        tools.iter().enumerate().map(|(i, t)| Row { id: format!("op-{i}"), tool: *t, after: None, release: false, deburr: false }).collect()
+        tools
+            .iter()
+            .enumerate()
+            .map(|(i, t)| Row { id: format!("op-{i}"), tool: *t, after: None, member_faces: Vec::new(), release: false, deburr: false })
+            .collect()
     }
 
     /// The same square, moved to `(x, y)`.

@@ -1584,6 +1584,10 @@ pub struct CamOperation {
     pub op: String,
     /// The face it is planned on, when it is not the job's own.
     pub face: Option<u64>,
+    /// Sorted face indices for a stepped level, including its floor anchor (`face`).
+    /// An empty list keeps the single-face interpretation used by manual and older jobs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_faces: Vec<u64>,
     /// The ATC slot of the job tool this operation runs with, when it is not the job's first.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool: Option<i64>,
@@ -2133,6 +2137,18 @@ mod tests {
             declined: Vec::new(),
             rebuild_declines: Vec::new(),
         }
+    }
+
+    #[test]
+    fn stepped_level_faces_are_optional_and_round_trip() {
+        let mut op = CamOperation { face: Some(8), op: "pocket".into(), ..CamOperation::default() };
+        let old = serde_json::to_value(&op).unwrap();
+        assert!(old.get("member_faces").is_none());
+        assert!(serde_json::from_value::<CamOperation>(old).unwrap().member_faces.is_empty());
+        op.member_faces = vec![2, 8, 17];
+        let restored: CamOperation = serde_json::from_str(&serde_json::to_string(&op).unwrap()).unwrap();
+        assert_eq!(restored.face, Some(8));
+        assert_eq!(restored.member_faces, op.member_faces);
     }
 
     /// The features a plan named as ones it could not cut outlive the session: they are written

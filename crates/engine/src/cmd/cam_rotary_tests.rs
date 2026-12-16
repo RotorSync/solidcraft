@@ -444,6 +444,79 @@ fn a_rotary_job_cannot_also_be_given_a_flat_stock() {
     assert!(why.contains("cannot also be given as `stock`"), "{why}");
 }
 
+/// T1 clears a 6 mm slot to Z-4. T3 goes one millimetre deeper with 2 mm of flute,
+/// so its wider shank at Z-3 fits only where that slot has already been cut.
+fn rotary_slot(angles: &[f64], rough_y: f64, [finish_x, finish_y]: [f64; 2]) -> Session {
+    use cam_core::model::Segment;
+
+    let mut s = bar();
+    let placements: Vec<_> = angles.iter().map(|a| json!({"a_deg": a})).collect();
+    run(
+        &mut s,
+        "cam.job.create",
+        json!({
+            "rotary": {"shape": "square", "side": 32.0, "length": 60.0},
+            "placements": placements,
+            "tools": [
+                {"number": 1, "name": "Rough", "kind": "flat", "diameter": 6.0, "flutes": 2, "flute_length": 12.0,
+                 "shank": 3.175, "overall_length": 40.0, "rpm": 12000, "feed": 600, "plunge": 150, "stepdown": 1.0, "stepover": 2.0},
+                {"number": 3, "name": "Finish", "kind": "flat", "diameter": 1.5, "flutes": 2, "flute_length": 2.0,
+                 "shank": 3.175, "overall_length": 40.0, "rpm": 12000, "feed": 600, "plunge": 150, "stepdown": 1.0, "stepover": 0.5}
+            ]
+        }),
+    );
+    for setup in 0..angles.len() {
+        let tool = if setup + 1 == angles.len() { 3 } else { 1 };
+        run(&mut s, "cam.toolpath.add", json!({"op": "face", "setup": setup, "tool": tool, "skim": 0.5}));
+    }
+    // Keep the job's real tool placements and replace the face rasters with short, local cuts.
+    for (i, op) in s.cam.as_mut().unwrap().operations.iter_mut().enumerate() {
+        let (x, y, z) = if i + 1 == angles.len() { (finish_x, finish_y, -5.0) } else { (5.0, rough_y, -4.0) };
+        op.segments = vec![
+            Segment::Rapid { to: [-x, y, 5.0] },
+            Segment::Feed { to: [-x, y, z], feed: 150.0, air_reentry: false },
+            Segment::Feed { to: [x, y, z], feed: 600.0, air_reentry: false },
+            Segment::Rapid { to: [x, y, 5.0] },
+        ];
+    }
+    s
+}
+
+#[test]
+fn rotary_verify_carries_the_slot_back_to_a_zero() {
+    let mut s = rotary_slot(&[0.0, 90.0, 0.0], 0.0, [5.0, 0.0]);
+    for params in [json!({}), json!({"setup": "C", "cell_mm": 0.2})] {
+        let report = run(&mut s, "cam.verify", params);
+        assert_eq!(report["verdict"], "OK", "{report}");
+        let lines = report["clearance"].as_array().unwrap();
+        let finish = lines.iter().filter_map(Value::as_str).find(|l| l.contains("T3 (")).expect("T3 was checked");
+        assert!(finish.contains("shank above its flutes clears by 1.00 mm"), "{finish}");
+    }
+}
+
+#[test]
+fn rotary_verify_detects_shank_overlap_in_a_partly_cleared_cell() {
+    // T1 stops at Y = 0.200 - 3 = -2.800. The planner cell [-3, -2.5] is cut at
+    // its centre, but T3's shank reaches -1.320 - 3.175 / 2 = -2.9075, into the wall.
+    // Stop T3 short of the rounded slot ends to isolate clearance along the straight wall.
+    let mut s = rotary_slot(&[0.0, 0.0], 0.200, [3.0, -1.320]);
+    for params in [json!({}), json!({"setup": "B", "cell_mm": 0.1})] {
+        let report = run(&mut s, "cam.verify", params);
+        assert_eq!(report["verdict"], "COLLISION", "{report}");
+        assert!(report["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "collision" && f["part"] == "shank"), "{report}");
+    }
+}
+
+#[test]
+fn rotary_verify_still_hits_uncleared_stock_beside_or_behind_the_slot() {
+    for (angle, y) in [(0.0, 7.0), (90.0, 0.0), (180.0, 0.0), (270.0, 0.0)] {
+        let mut s = rotary_slot(&[0.0, angle], 0.0, [5.0, y]);
+        let report = run(&mut s, "cam.verify", json!({}));
+        assert_eq!(report["verdict"], "COLLISION", "A{angle}, Y{y}: {report}");
+        assert!(report["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "collision" && f["part"] == "shank"), "A{angle}, Y{y}: {report}");
+    }
+}
+
 #[test]
 fn verify_catches_a_blank_narrower_than_the_part_it_is_claimed_to_be() {
     let mut s = four_indexes();
@@ -1262,6 +1335,7 @@ fn a_fourth_axis_face_is_told_what_the_collar_and_the_cartridge_boss_cleared_by(
     run(&mut s, "cam.toolpath.add", json!({"op": "face", "setup": 0}));
     let v = run(&mut s, "cam.verify", json!({}));
     let lines: Vec<&str> = v["clearance"].as_array().expect("clearance").iter().filter_map(Value::as_str).collect();
+    assert_eq!(v["verdict"], "OK", "{v}");
     eprintln!("ROTARY CLEARANCE: {lines:?}");
     let line = lines.iter().find(|l| l.contains("T1 (")).unwrap_or_else(|| panic!("the A0 pass is measured: {lines:?}"));
     // The two bodies the card is about, each by its own name and its own number: the collar begins

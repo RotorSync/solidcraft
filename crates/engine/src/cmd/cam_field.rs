@@ -302,7 +302,7 @@ impl Cone {
 ///   removal so untouched stock is NEVER skipped).
 /// - Attachment queries (Question B) consume `slice_at_depth(zm)` (exact sloping XY sub-segment
 ///   and exact Flat/Ball/Cone horizontal cross-section radius at depth `zm`).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SweptCut {
     pub a: [f64; 2],
     pub b: [f64; 2],
@@ -422,6 +422,13 @@ impl SweptCut {
     /// this NEVER flattens small real slopes (e.g. `0.00009 mm`).
     pub fn is_exact_const(&self) -> bool {
         self.d_lo_a == self.d_lo_b && self.d_hi_a == self.d_hi_b
+    }
+
+    /// A repeated level arc from a flat cutter has the same footprint at
+    /// every stepdown. The index only finds candidates. Merging also checks
+    /// the complete arc, its chord error, endpoints and clip identity.
+    fn indexable_sweep(&self) -> bool {
+        self.is_exact_const() && ((self.chord_err <= 1e-9 && self.arc.is_none()) || (self.arc.is_some() && matches!(self.tip, Tip::Flat)))
     }
 
     /// Overall `[min_d_lo, max_d_hi]` depth envelope across the segment.
@@ -1818,7 +1825,7 @@ impl Field {
     pub fn rebuild_swept_index(&mut self) {
         self.swept_const_index.clear();
         for (idx, cut) in self.subcell_capsules.iter().enumerate() {
-            if cut.is_exact_const() && cut.chord_err <= 1e-9 && cut.arc.is_none() {
+            if cut.indexable_sweep() {
                 self.swept_const_index.entry(Self::swept_const_key(cut)).or_default().push(idx);
             }
         }
@@ -1835,12 +1842,13 @@ impl Field {
         if hi - lo <= 1e-5 {
             return;
         }
-        if cut.is_exact_const() && cut.chord_err <= 1e-9 && cut.arc.is_none() {
+        if cut.indexable_sweep() {
             let key = Self::swept_const_key(&cut);
             let same_exact_geom = |a: &SweptCut, b: &SweptCut| -> bool {
                 a.is_exact_const()
                     && a.chord_err == b.chord_err
-                    && a.arc.is_none()
+                    && a.arc == b.arc
+                    && (a.arc.is_none() || (a.a == b.a && a.b == b.b))
                     && a.flipped == b.flipped
                     && a.clip_idx == b.clip_idx
                     && a.radius == b.radius
@@ -1916,7 +1924,7 @@ impl Field {
                     }
                     if last_idx != rm_idx {
                         let moved_cut = self.subcell_capsules[rm_idx];
-                        if moved_cut.is_exact_const() && moved_cut.chord_err <= 1e-9 && moved_cut.arc.is_none() {
+                        if moved_cut.indexable_sweep() {
                             let moved_key = Self::swept_const_key(&moved_cut);
                             if let Some(mb) = self.swept_const_index.get_mut(&moved_key) {
                                 for slot in mb.iter_mut() {

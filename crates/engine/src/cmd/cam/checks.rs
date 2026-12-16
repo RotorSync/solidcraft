@@ -109,6 +109,28 @@ pub(super) fn probe_style(machine: &MachineProfile) -> cam_post::ProbeStyle {
     }
 }
 
+/// The assembly sweep reads the raster top. A cut through a planner cell's centre
+/// can leave a wall at its edge, so use the surviving bands over the whole cell.
+/// `field_on` already unions these over every overlapping planner cell. Promote
+/// only its sparse overrides, including the deeper bands a later cut can expose.
+fn rotary_verification_field(stock: &StockModel, cell_mm: f64) -> crate::cmd::cam_field::Field {
+    let mut field = stock.field_on(cell_mm);
+    for (cell, bands) in std::mem::take(&mut field.non_disc_intervals) {
+        let Some(&(top, bottom)) = bands.first() else { continue };
+        field.depth[cell] = top;
+        field.material[cell] = 1;
+        if let Some(ends) = &mut field.end {
+            ends[cell] = bottom;
+        }
+        if bands.len() > 1 {
+            field.split_bands.insert(cell, bands);
+        } else {
+            field.split_bands.remove(&cell);
+        }
+    }
+    field
+}
+
 /// The 4th axis's programs checked one index at a time.
 ///
 /// A height field is a picture of the part taken from straight above. At A90 the machine is above
@@ -167,8 +189,22 @@ pub(super) fn rotary_report(
         ms: 0.0,
     };
     let mut base_moves = 0usize;
-    for index in 0..job.setup.setup_count() {
-        let Ok(setup) = u8::try_from(index) else { break };
+    // Replay once through the last setup's predecessors. A lifted program removes
+    // nothing, and the job's fields cannot describe a different caller-supplied blank.
+    let last = only.unwrap_or_else(|| u8::try_from(job.setup.setup_count().saturating_sub(1)).unwrap_or(u8::MAX));
+    let carry = lift <= 0.0 && stock == job.stock_envelope();
+    let mut cuts =
+        if carry && last > 0 { replay_rotary_cuts_checked(s, job, &job.setup.operations, last, false, false, "cam.verify").0 } else { Vec::new() };
+    let mut prior = Vec::new();
+    for setup in 0..=last {
+        let index = usize::from(setup);
+        // Even when checking only one setup, include every earlier cut, never this
+        // setup's own or a later one. Keep the original angle until projection.
+        if index > 0
+            && let Some(cut) = cuts.get_mut(index - 1).and_then(Option::take)
+        {
+            prior.push((job.setup.index_of(index - 1), cut.into_field()));
+        }
         if only.is_some_and(|s| s != setup) {
             continue;
         }
@@ -220,7 +256,8 @@ pub(super) fn rotary_report(
             keepouts,
             fixtures,
         };
-        let mut report = cam_verify::verify_on_with(&program, stock, cell_mm, Some(&target), limit, &bench, false);
+        let start = carry.then(|| rotary_verification_field(&StockModel::carried_from_rotary(job, &prior, a, setup), cell_mm));
+        let mut report = cam_verify::verify_on_from(&program, stock, cell_mm, Some(&target), limit, &bench, false, start.as_ref());
         let map: Vec<usize> = program.ops.iter().map(|o| job.operations.iter().position(|g| g.id == o.id).unwrap_or(0)).collect();
         for f in &mut report.findings {
             f.op = map.get(f.op).copied().unwrap_or(0);

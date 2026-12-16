@@ -4934,7 +4934,7 @@ pub(crate) fn poly_covered_by_region_f64(cand: &Region, reg: &Region) -> bool {
 /// (or its 2D footprint if vertical) and `int(reg)`. Returns `false` for pure boundary tangency
 /// (e.g. detached waste touching the outside vertical wall of a CAD box), while catching ANY
 /// positive-area micron-collapsed tongue or vertical wall entering `int(reg)`!
-fn tri_overlaps_region_interior_f64(a: [f64; 2], b: [f64; 2], c: [f64; 2], reg: &Region) -> bool {
+pub(crate) fn tri_overlaps_region_interior_f64(a: [f64; 2], b: [f64; 2], c: [f64; 2], reg: &Region) -> bool {
     let Some(rb) = reg.bounds() else {
         return false;
     };
@@ -6524,7 +6524,7 @@ fn stock_queries_attachment(
     is_rotary: bool,
     stats: Option<&mut AttachmentStats>,
 ) -> Attachment {
-    stock_queries_attachment_ex(stock_after, queries, is_rotary, true, stats)
+    stock_queries_attachment_ex(stock_after, queries, is_rotary, true, stats, None)
 }
 
 fn stock_queries_attachment_ex(
@@ -6533,6 +6533,7 @@ fn stock_queries_attachment_ex(
     is_rotary: bool,
     tailstock_anchored: bool,
     mut stats: Option<&mut AttachmentStats>,
+    prefix: Option<&mut PrefixCells>,
 ) -> Attachment {
     let field = stock_after.field();
     let (nx, ny) = (field.nx, field.ny);
@@ -6581,14 +6582,6 @@ fn stock_queries_attachment_ex(
     let half_fw = field.width * 0.5;
     let half_fh = field.height * 0.5;
     const MAX_Z_SUBDIV_STEPS: usize = 4096;
-
-    #[derive(Clone, Copy)]
-    enum ObsEntry {
-        Swept(crate::cmd::cam_field::SweptCut),
-        Oblique(crate::cmd::cam_field::ObliqueCut),
-        Region { idx: usize, d_lo: f64, d_hi: f64 },
-        ObliqueRegion(usize),
-    }
 
     let mut obstacles: Vec<ObsEntry> = Vec::with_capacity(
         field.subcell_holes.len()
@@ -6812,22 +6805,6 @@ fn stock_queries_attachment_ex(
     let blank_sec = field.blank_section;
     let capsule_region = capsule_region_poly;
     let rect_region = rect_region_poly;
-
-
-    #[derive(Clone)]
-    enum CompShape {
-        Rect {
-            box4: [f64; 4],
-            cell_box: [f64; 4],
-        },
-        Poly {
-            region: Region,
-            left: Vec<(f64, f64)>,
-            right: Vec<(f64, f64)>,
-            bottom: Vec<(f64, f64)>,
-            top: Vec<(f64, f64)>,
-        },
-    }
 
     let side_contacts = |shape: &CompShape, side: u8, out: &mut Vec<(f64, f64)>| {
         out.clear();
@@ -9491,7 +9468,12 @@ fn stock_queries_attachment_ex(
     if let Some(st) = stats.as_deref_mut() {
         st.graph_builds += 1;
     }
+    let unchanged = prefix.as_ref().map(|p| p.unchanged(stock_after, &cell_obs, reach_x, reach_y)).unwrap_or_default();
+    let mut next_cells = prefix.as_ref().map(|_| Vec::with_capacity(n_cells));
     let build_core = |k: usize| -> std::result::Result<(bool, Vec<(f64, f64, CompShape)>, AttachmentStats), Attachment> {
+        if let Some(cell) = prefix.as_ref().and_then(|p| p.cells.get(k)).filter(|_| unchanged.get(k) == Some(&true)) {
+            return Ok(cell.clone());
+        }
         let mut work = SliceWork::default();
         let mut has_raw = false;
         let mut nodes: Vec<(f64, f64, CompShape)> = Vec::new();
@@ -9835,7 +9817,11 @@ fn stock_queries_attachment_ex(
         n_cells,
         build_core,
         |k, output| -> std::result::Result<(), Attachment> {
-            let (has_raw, nodes, diag) = output?;
+            let cell = output?;
+            if let Some(next) = &mut next_cells {
+                next.push(cell.clone());
+            }
+            let (has_raw, nodes, diag) = cell;
             merge_slice_stats(diag);
             cell_start[k] = node_lo.len();
             cell_has_raw_stock[k] = has_raw;
@@ -9849,6 +9835,9 @@ fn stock_queries_attachment_ex(
         },
     ) {
         return err;
+    }
+    if let (Some(cache), Some(cells)) = (prefix, next_cells) {
+        *cache = PrefixCells { prior: Some(stock_after.clone()), counts: cell_obs.iter().map(Vec::len).collect(), cells };
     }
     cell_start[n_cells] = node_lo.len();
     let n_nodes = node_lo.len();
@@ -14361,7 +14350,7 @@ pub(crate) fn stock_part_attachment(
     mirror_y: bool,
     is_rotary: bool,
 ) -> Attachment {
-    stock_part_attachment_inner(stock_after, part_region, mirror_x, mirror_y, is_rotary).0
+    stock_part_attachment_inner(stock_after, part_region, mirror_x, mirror_y, is_rotary, None).0
 }
 
 /// R27-P2-01: Test-only entry point returning `(Attachment, total_stored_target_cells, graph_builds)`
@@ -14374,7 +14363,7 @@ pub(crate) fn stock_part_attachment_with_stats(
     mirror_y: bool,
     is_rotary: bool,
 ) -> (Attachment, AttachmentStats) {
-    stock_part_attachment_inner(stock_after, part_region, mirror_x, mirror_y, is_rotary)
+    stock_part_attachment_inner(stock_after, part_region, mirror_x, mirror_y, is_rotary, None)
 }
 
 fn stock_part_attachment_inner(
@@ -14383,6 +14372,7 @@ fn stock_part_attachment_inner(
     mirror_x: bool,
     mirror_y: bool,
     is_rotary: bool,
+    prefix: Option<&mut PrefixCells>,
 ) -> (Attachment, AttachmentStats) {
     let mut stats = AttachmentStats::default();
     let field = stock_after.field();
@@ -14491,13 +14481,13 @@ fn stock_part_attachment_inner(
             _ => 0,
         })
         .sum();
-    let att = match stock_queries_attachment(stock_after, &queries, is_rotary, Some(&mut stats)) {
-        Attachment::Detached => Attachment::Detached,
-        Attachment::Indeterminate(why) => Attachment::Indeterminate(why),
-        Attachment::Held => match first_indeterminate {
-            Some(why) => Attachment::Indeterminate(why),
-            None => Attachment::Held,
-        },
+    let att = match prefix {
+        None => stock_queries_attachment(stock_after, &queries, is_rotary, Some(&mut stats)),
+        Some(cells) => stock_queries_attachment_ex(stock_after, &queries, is_rotary, true, Some(&mut stats), Some(cells)),
+    };
+    let att = match (att, first_indeterminate) {
+        (Attachment::Held, Some(why)) => Attachment::Indeterminate(why),
+        (result, _) => result,
     };
     (att, stats)
 }
@@ -14599,6 +14589,7 @@ pub(crate) fn job_stock_attachment_cached(
                     true,
                     tailstock_anchored,
                     None,
+                    None,
                 ),
                 Err(why) => Attachment::Indeterminate(why.clone()),
             };
@@ -14610,6 +14601,7 @@ pub(crate) fn job_stock_attachment_cached(
                     &[TargetQuery::RotaryWitnessed { spans: &target.witnessed, mesh: Some(&target) }],
                     true,
                     tailstock_anchored,
+                    None,
                     None,
                 ),
                 Err(why) => Attachment::Indeterminate(why),
@@ -14699,6 +14691,8 @@ pub(crate) fn check_flat_prefix_detached_with_final(
         }
         let att = if !has_ops && setup == 0 {
             Attachment::Held
+        } else if has_mid_through_cut && setup_ops_brief.len() > 1 {
+            Attachment::Indeterminate("checking all prefixes in order, including the final cut".into())
         } else {
             job_stock_attachment(s, job, setup, final_stock)
         };
@@ -14841,6 +14835,7 @@ pub(crate) fn check_flat_prefix_detached_with_final(
         return eval_prefix(1);
     }
     if has_mid_through_cut {
+        let mut cache = PrefixCells::default();
         let mut replay_stock = base_stock.clone();
         let mut replay_contours: Vec<(solidcraft_doc::cam::CamOperation, Operation)> = Vec::new();
         for (es, existing, area) in &applied {
@@ -14853,7 +14848,12 @@ pub(crate) fn check_flat_prefix_detached_with_final(
             if any_active_contour_detached(&replay_contours, &replay_stock, blank_z, job.face_z, false).is_some() {
                 return Ok(Some(es.id.clone()));
             }
-            match job_stock_attachment(s, job, setup, &replay_stock) {
+            let att = if setup == 0 && !job.is_rotary() {
+                stock_part_attachment_inner(&replay_stock, &job.region, false, false, false, Some(&mut cache)).0
+            } else {
+                job_stock_attachment(s, job, setup, &replay_stock)
+            };
+            match att {
                 Attachment::Held => {}
                 Attachment::Detached => return Ok(Some(es.id.clone())),
                 Attachment::Indeterminate(why) => {
@@ -15706,6 +15706,31 @@ pub(crate) fn replay_rotary_prefix_checked(
     check_release: bool,
     cmd: &'static str,
 ) -> (StockModel, Option<String>) {
+    let (rotary_cuts, detached_by) = replay_rotary_cuts_checked(s, job, prefix, target_setup, include_target_self_cuts, check_release, cmd);
+    let t_slot = usize::from(target_setup);
+    let prior: Vec<(f64, crate::cmd::cam_field::Field)> = (0..t_slot.min(rotary_cuts.len()))
+        .filter_map(|i| rotary_cuts[i].as_ref().map(|st| (job.setup.index_of(i), st.field().clone())))
+        .collect();
+    let mut out = StockModel::carried_from_rotary(job, &prior, job.setup.index_of(t_slot), target_setup);
+    if include_target_self_cuts
+        && let Some(self_cuts) = rotary_cuts.get(t_slot).and_then(Option::as_ref)
+    {
+        out.merge_cuts_from(self_cuts.field());
+    }
+    (out, detached_by)
+}
+
+/// Record each index's cuts in its own frame, before projection. A whole-job check can
+/// reuse these fields for each successive prefix without replaying the earlier toolpaths.
+pub(super) fn replay_rotary_cuts_checked(
+    s: &Session,
+    job: &CamJob,
+    prefix: &[solidcraft_doc::cam::CamOperation],
+    target_setup: u8,
+    include_target_self_cuts: bool,
+    check_release: bool,
+    cmd: &'static str,
+) -> (Vec<Option<StockModel>>, Option<String>) {
     let n_setups = job.setup.setup_count().max(usize::from(target_setup) + 1);
     let env = job.stock_envelope();
     let mut rotary_cuts: Vec<Option<StockModel>> = vec![None; n_setups];
@@ -15838,17 +15863,7 @@ pub(crate) fn replay_rotary_prefix_checked(
         }
     }
 
-    let t_slot = usize::from(target_setup);
-    let prior: Vec<(f64, crate::cmd::cam_field::Field)> = (0..t_slot.min(n_setups))
-        .filter_map(|i| rotary_cuts[i].as_ref().map(|st| (job.setup.index_of(i), st.field().clone())))
-        .collect();
-    let mut out = StockModel::carried_from_rotary(job, &prior, job.setup.index_of(t_slot), target_setup);
-    if include_target_self_cuts
-        && let Some(self_cuts) = rotary_cuts.get(t_slot).and_then(Option::as_ref)
-    {
-        out.merge_cuts_from(self_cuts.field());
-    }
-    (out, detached_by)
+    (rotary_cuts, detached_by)
 }
 
 pub(crate) fn replay_rotary_prefix(
@@ -16133,6 +16148,7 @@ fn plan_setup_over_excluding_inner(
     // `Some(None)` is a setup+cells whose part was read and could not be: the answer is cached too,
     // so a job with three contours on one unreadable part is one tessellation and not three. The
     // key's cell is `0` for the operations that state none — one bucket, the check's default cell.
+    let mut floor_caches = std::collections::BTreeMap::new();
     let mut under: std::collections::BTreeMap<(usize, u64), Option<cam_verify::Target>> = std::collections::BTreeMap::new();
     // **The stock each setup starts from, advanced operation by operation.** Every cut is planned
     // against the material as it stands when that cut runs — a hole in a level a previous pocket
@@ -16260,7 +16276,12 @@ fn plan_setup_over_excluding_inner(
         // can name one this job does not have, and an operation in it would never be cut.
         setup_index(&job, spec.setup, cmd)?;
         let slot = usize::from(spec.setup);
-        let area = if spec.op.trim().eq_ignore_ascii_case("face") && !job.is_rotary() {
+        let mut resolved = None;
+        let area = if !spec.member_faces.is_empty() {
+            let (face, clear) = super::plan::resolve_stepped(floor_caches.entry(slot).or_default(), s, &job, spec, cmd)?;
+            resolved = Some(clear);
+            Some(face)
+        } else if spec.op.trim().eq_ignore_ascii_case("face") && !job.is_rotary() {
             // A facing pass names no face: it skims the whole footprint of the blank, and asking
             // for an area is refused by name. Its skim comes from the job's own top, which is the
             // same surface either way up the blank is cut from.
@@ -16477,7 +16498,10 @@ fn plan_setup_over_excluding_inner(
             kept_rows += 1;
             continue;
         }
-        let cleared = cleared_elsewhere(s, &job, spec, area.as_ref(), stock, cmd);
+        let cleared = match resolved {
+            Some(clear) => Some(clear),
+            None => cleared_elsewhere(s, &job, spec, area.as_ref(), stock, cmd)?,
+        };
         let rotary_top_z = if job.is_rotary() && spec.op.trim().eq_ignore_ascii_case("face") {
             turned[slot].as_ref().and_then(|b| super::plan::rotary_part_top_z(b, &job))
         } else {
@@ -16916,4 +16940,83 @@ pub(crate) fn ensure_cam(s: &mut Session) -> Result<()> {
             Ok(())
         }
     }
+}
+
+#[derive(Clone)]
+enum CompShape {
+    Rect { box4: [f64; 4], cell_box: [f64; 4] },
+    Poly { region: Region, left: Vec<(f64, f64)>, right: Vec<(f64, f64)>, bottom: Vec<(f64, f64)>, top: Vec<(f64, f64)> },
+}
+
+/// One flat setup replay. A later prefix reuses an eroded cell only if
+/// every input of the cell and its structural neighbourhood is unchanged.
+/// Connectivity, target queries and release checks run on every prefix.
+type PrefixCell = (bool, Vec<(f64, f64, CompShape)>, AttachmentStats);
+
+#[derive(Default)]
+struct PrefixCells {
+    prior: Option<StockModel>,
+    counts: Vec<usize>,
+    cells: Vec<PrefixCell>,
+}
+
+impl PrefixCells {
+    fn unchanged(&self, stock: &StockModel, bins: &[Vec<usize>], rx: isize, ry: isize) -> Vec<bool> {
+        let Some(prev) = &self.prior else { return Vec::new() };
+        let (a, b) = (prev.field(), stock.field());
+        // A bin count is sufficient only for append-only edits. In particular,
+        // an in-place depth merge, a changed clip or a reordered cut forces
+        // a fresh build even when the same number of cuts enters the bin.
+        if (a.nx, a.ny, a.width, a.height, a.stock) != (b.nx, b.ny, b.width, b.height, b.stock)
+            || a.blank_section.is_some()
+            || b.blank_section.is_some()
+            || !a.oblique_cuts.is_empty()
+            || !b.oblique_cuts.is_empty()
+            || !a.oblique_regions.is_empty()
+            || !b.oblique_regions.is_empty()
+            || !b.subcell_holes.starts_with(&a.subcell_holes)
+            || !b.subcell_capsules.starts_with(&a.subcell_capsules)
+            || b.clip_regions.len() < a.clip_regions.len()
+            || a.clip_regions.iter().zip(&b.clip_regions).any(|(u, v)| u.loops() != v.loops())
+            || b.subcell_regions.len() < a.subcell_regions.len()
+            || a.subcell_regions.iter().zip(&b.subcell_regions).any(|((u, x, y), (v, w, z))| x != w || y != z || u.loops() != v.loops())
+        {
+            return Vec::new();
+        }
+        let (nx, ny) = (b.nx, b.ny);
+        let (dx, dy) = (rx.unsigned_abs(), ry.unsigned_abs());
+        let mut clean = vec![true; nx * ny];
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        for k in 0..nx * ny {
+            before.clear();
+            after.clear();
+            prev.for_each_non_disc_cell_interval(k, |lo, hi| before.push((lo, hi)));
+            stock.for_each_non_disc_cell_interval(k, |lo, hi| after.push((lo, hi)));
+            if before == after && self.counts.get(k).copied().unwrap_or(0) == bins.get(k).map_or(0, Vec::len) {
+                continue;
+            }
+            let (i, j) = (k % nx, k / nx);
+            for row in j.saturating_sub(dy)..=(j + dy).min(ny - 1) {
+                let start = row * nx + i.saturating_sub(dx);
+                let end = row * nx + (i + dx).min(nx - 1);
+                clean[start..=end].fill(false);
+            }
+        }
+        clean
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ObsEntry {
+    Swept(crate::cmd::cam_field::SweptCut),
+    Oblique(crate::cmd::cam_field::ObliqueCut),
+    Region { idx: usize, d_lo: f64, d_hi: f64 },
+    ObliqueRegion(usize),
+}
+
+#[cfg(test)]
+pub(crate) fn flat_prefix_readings(stocks: &[StockModel], part: &Region) -> Vec<Attachment> {
+    let mut cache = PrefixCells::default();
+    stocks.iter().map(|s| stock_part_attachment_inner(s, part, false, false, false, Some(&mut cache)).0).collect()
 }

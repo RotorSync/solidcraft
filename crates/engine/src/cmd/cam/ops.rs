@@ -756,6 +756,7 @@ pub(super) fn prepare_add(
         id,
         op,
         face: q.face.as_ref().map(|f| f.index),
+        member_faces: Vec::new(),
         // Side A unless the caller puts the operation in the second setup.
         setup: q.setup.unwrap_or(0),
         tool,
@@ -935,6 +936,9 @@ pub(super) fn prepare_spec(
         out
     };
     let prior_slice = prior_specs.as_slice();
+    if !spec.member_faces.is_empty() && spec.op == "rest" && !prior_slice.iter().any(|o| crate::cmd::cam_rest::is_level_reference(&spec, o)) {
+        return Err(bad(cmd, "a stepped rest must follow its reference pass on the same floor"));
+    }
     let stock = if job.is_rotary() {
         // Authoritative execution-order prefix replay (never credits future setups > spec.setup).
         super::job::replay_rotary_prefix(s, job, prior_slice, spec.setup, true, cmd)
@@ -955,14 +959,14 @@ pub(super) fn prepare_spec(
     // **The region this row really takes**, from the same reader `cam.plan` measures with: on a
     // level, its face region with the hole mouths filled in (`cleared_elsewhere`), so a row added
     // by hand cuts the mouths its neighbours do.
-    let cleared = cleared_elsewhere(s, job, &spec, elsewhere.as_ref(), Some(&stock), cmd);
+    let cleared = cleared_elsewhere(s, job, &spec, elsewhere.as_ref(), Some(&stock), cmd)?;
     let (operation, placement) = match plan_operation(job, &spec, elsewhere.as_ref(), cleared.as_ref(), part.as_ref(), Some(&stock), rotary_top_z, cmd) {
         Ok(v) => v,
         // The clipped region is a proposal the planner may decline (a sliver, a passage the cutter
         // cannot enter where the face let it ride in). The feature the row was drawn for is the
         // unclipped reading, so a clip that will not plan is dropped rather than the row.
         Err(first) => {
-            let full = cleared_elsewhere(s, job, &spec, elsewhere.as_ref(), None, cmd);
+            let full = cleared_elsewhere(s, job, &spec, elsewhere.as_ref(), None, cmd)?;
             match plan_operation(job, &spec, elsewhere.as_ref(), full.as_ref(), part.as_ref(), Some(&stock), rotary_top_z, cmd) {
                 Ok(v) => v,
                 Err(_) => return Err(first),
@@ -1529,6 +1533,9 @@ pub(super) fn toolpath_set(s: &mut Session, p: &Value) -> Result<Value> {
             ));
         }
         setup.operations[position].face = Some(f.index);
+    }
+    if q.face.is_some() || q.clear_region || q.region.is_some() {
+        setup.operations[position].member_faces.clear();
     }
     if q.clear_region {
         setup.operations[position].region = None;

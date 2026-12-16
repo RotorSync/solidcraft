@@ -335,13 +335,18 @@ pub(crate) fn starting_stock(job: &crate::cmd::cam::CamJob, setup: u8) -> std::r
     let mut stock = StockModel::blank_of(job, job.setup.index_of(0));
     for index in 0..usize::from(setup) {
         let mut swept = stock.clone();
-        for (at, operation) in job.operations.iter().enumerate() {
-            if job.setup.operations.get(at).is_none_or(|s| usize::from(s.setup) != index) {
+        for operation in &job.operations {
+            let spec = job.setup.operations.iter().find(|s| s.id == operation.id);
+            if spec.is_none_or(|s| usize::from(s.setup) != index) {
                 continue;
             }
             let Some(place) = job.placement.get(&operation.id) else { continue };
             let Some(tool) = job.tool_for(Some(place.tool)) else { continue };
-            swept.cut_operation(&operation.segments, tool.tool.diameter / 2.0, Tip::of(&tool.tool));
+            if spec.is_some_and(|s| !s.member_faces.is_empty()) {
+                crate::cmd::cam_plan::take_swept(&mut swept, &operation.segments, tool.tool.diameter, Tip::of(&tool.tool), Some(&place.planned));
+            } else {
+                swept.cut_operation(&operation.segments, tool.tool.diameter / 2.0, Tip::of(&tool.tool));
+            }
         }
         let next = u8::try_from(index + 1).unwrap_or(u8::MAX);
         let name = char::from(b'a' + next.min(25));
@@ -369,15 +374,20 @@ pub(crate) fn starting_stock(job: &crate::cmd::cam::CamJob, setup: u8) -> std::r
 pub fn in_process_stock(job: &crate::cmd::cam::CamJob, setup: u8, blank: &StockModel) -> StockModel {
     let mut stock = blank.clone();
     let specs = &job.setup.operations;
-    for (index, operation) in job.operations.iter().enumerate() {
-        if specs.get(index).is_some_and(|s| s.setup != setup) {
+    for operation in &job.operations {
+        let built = specs.iter().find(|s| s.id == operation.id);
+        if built.is_some_and(|s| s.setup != setup) {
             continue;
         }
         let Some(place) = job.placement.get(&operation.id) else { continue };
         let Some(tool) = job.tool_for(Some(place.tool)) else { continue };
         let radius = tool.tool.diameter / 2.0;
         let tip = Tip::of(&tool.tool);
-        stock.cut_operation(&operation.segments, radius, tip);
+        if built.is_some_and(|s| !s.member_faces.is_empty()) {
+            crate::cmd::cam_plan::take_swept(&mut stock, &operation.segments, tool.tool.diameter, tip, Some(&place.planned));
+        } else {
+            stock.cut_operation(&operation.segments, radius, tip);
+        }
     }
     stock
 }
@@ -883,16 +893,21 @@ fn descent_volume(stock: &StockModel, at: P2, radius: f64, from_z: f64, to_z: f6
 /// along the corner, which is the move an operator makes with a hand on the pendant.
 pub fn stroke_segments(
     settings: &cam_core::tool::Settings,
+    surface: f64,
     floor: f64,
     strokes: &[Stroke],
 ) -> Result<Vec<cam_core::model::Segment>, cam_core::error::Error> {
     let mut path = cam_core::emit::PathBuilder::new(settings.clone(), -floor);
-    for stroke in strokes {
-        let Some(first) = stroke.pts.first().copied() else { continue };
-        path.hop_to(first)?;
-        path.plunge_to(-floor)?;
-        path.feed_polyline(&stroke.pts, -floor)?;
-        path.lift_to_safe()?;
+    // A leftover can be an entire unswept strip. Respect the same live
+    // surface and axial limit as the ring path, including the final partial step.
+    for z in cam_core::ops::z_levels_from(surface, -floor, settings.stepdown)? {
+        for stroke in strokes {
+            let Some(first) = stroke.pts.first().copied() else { continue };
+            path.hop_to(first)?;
+            path.plunge_to(z)?;
+            path.feed_polyline(&stroke.pts, z)?;
+            path.lift_to_safe()?;
+        }
     }
     Ok(path.into_segments())
 }
@@ -1338,6 +1353,30 @@ pub fn open_floor_beside(rest: &Rest, source: &Region, site: &Region, tool_radiu
     best.map(|(p, _)| p)
 }
 
+/// Match the actual predecessor on this level, even if a declined operation
+/// or a setup change put the saved specs and built paths in different orders.
+pub(crate) fn is_level_reference(spec: &solidcraft_doc::cam::CamOperation, other: &solidcraft_doc::cam::CamOperation) -> bool {
+    spec.id != other.id
+        && other.setup == spec.setup
+        && other.face == spec.face
+        && other.member_faces == spec.member_faces
+        && spec.reference_tool.is_some()
+        && spec.reference_tool == other.tool
+        && matches!(other.op.as_str(), "pocket" | "rest")
+        && spec.depth.zip(other.depth).is_some_and(|(a, b)| (a - b).abs() <= crate::cmd::cam::plan::FLOOR_EPS)
+}
+
+pub(crate) fn check_level_reference(job: &crate::cmd::cam::CamJob, spec: &solidcraft_doc::cam::CamOperation) -> std::result::Result<(), String> {
+    if spec.member_faces.is_empty() || !spec.op.eq_ignore_ascii_case("rest") {
+        return Ok(());
+    }
+    let found = job.operations.iter().take_while(|op| op.id != spec.id).any(|op| {
+        job.setup.operations.iter().find(|s| s.id == op.id).is_some_and(|s| is_level_reference(spec, s))
+            && job.placement.get(&op.id).is_some_and(|place| Some(place.tool) == spec.reference_tool && !place.planned.is_empty())
+    });
+    if found { Ok(()) } else { Err(format!("stepped rest `{}` needs an earlier cut of this floor with its reference tool", spec.id)) }
+}
+
 /// **The rest region for one operation**, read off the job as it stands.
 ///
 /// This is the one place the question "what did the previous tool leave for this one" is answered,
@@ -1358,11 +1397,18 @@ pub fn derive(
     // named cutter; without one it is whatever ran last, which is the row the operator just added
     // this pass after.
     let specs = &job.setup.operations;
+    // Rebuild can omit declined rows and visits setups in execution order.
+    // Only already built rows before this operation can be references.
+    let prior = job.operations.iter().take_while(|op| op.id != spec.id);
+    let by_id = |id: &str| specs.iter().find(|s| s.id == id);
     let mut reference: Option<(usize, &crate::cmd::cam::OpPlacement)> = None;
     let want_face = spec.face.and_then(|f| usize::try_from(f).ok());
-    for (index, operation) in job.operations.iter().enumerate() {
+    for (index, operation) in prior.clone().enumerate() {
         let Some(place) = job.placement.get(&operation.id) else { continue };
-        if specs.get(index).is_some_and(|s| s.setup != setup) {
+        if by_id(&operation.id).is_some_and(|s| s.setup != setup) {
+            continue;
+        }
+        if !spec.member_faces.is_empty() && by_id(&operation.id).is_none_or(|s| s.member_faces != spec.member_faces) {
             continue;
         }
         if want_face.is_some_and(|f| place.face != f) {
@@ -1374,10 +1420,10 @@ pub fn derive(
         reference = Some((index, place));
     }
     // Fallback when no op matched both face and ref_slot: match by ref_slot alone.
-    if reference.is_none() && want_face.is_some() {
-        for (index, operation) in job.operations.iter().enumerate() {
+    if reference.is_none() && want_face.is_some() && spec.member_faces.is_empty() {
+        for (index, operation) in prior.clone().enumerate() {
             let Some(place) = job.placement.get(&operation.id) else { continue };
-            if specs.get(index).is_some_and(|s| s.setup != setup) {
+            if by_id(&operation.id).is_some_and(|s| s.setup != setup) {
                 continue;
             }
             if ref_slot.is_some_and(|slot| place.tool != slot) {
@@ -1428,8 +1474,8 @@ pub fn derive(
             // surface, which stands millimetres above a pocket's floor and is the part — proposing
             // to cut it would be a rest pass that mills the job flat.
             let mut union = Region::empty();
-            for (index, operation) in job.operations.iter().enumerate() {
-                if specs.get(index).is_some_and(|s| s.setup != setup) {
+            for operation in prior.clone() {
+                if by_id(&operation.id).is_some_and(|s| s.setup != setup) {
                     continue;
                 }
                 let Some(place) = job.placement.get(&operation.id) else { continue };
@@ -1478,12 +1524,15 @@ pub fn derive(
     // the level's full kept face and safe room come from the level's initial pocket on that face.
     let (target_region, ref_room) = if source_kind == RestSource::Previous && want_face.is_some() {
         let first_on_face = want_face.and_then(|f| {
-            job.operations.iter().enumerate().find_map(|(idx, op)| {
+            prior.clone().find_map(|op| {
                 let pl = job.placement.get(&op.id)?;
-                if specs.get(idx).is_some_and(|s| s.setup != setup) || pl.face != f || pl.area.is_empty() {
+                if by_id(&op.id).is_some_and(|s| s.setup != setup) || pl.face != f || pl.area.is_empty() {
                     return None;
                 }
-                if specs.get(idx).is_some_and(|s| s.op.eq_ignore_ascii_case("rest")) {
+                if !spec.member_faces.is_empty() && by_id(&op.id).is_none_or(|s| s.member_faces != spec.member_faces) {
+                    return None;
+                }
+                if by_id(&op.id).is_some_and(|s| s.op.eq_ignore_ascii_case("rest")) {
                     return None;
                 }
                 Some(pl)
@@ -1543,6 +1592,11 @@ pub fn derive_proposed_level(
     let ref_radius = ref_tool.tool.diameter / 2.0;
     let reference_words = format!("T{} ({:.2} mm)", ref_tool.number, ref_tool.tool.diameter);
     let tool_radius = job.tool_for(spec.tool).map_or(0.0, |t| t.tool.diameter / 2.0);
+    // A stepped row has live stock replayed with the resolved sweep clip.
+    // Even inside the reference tool's theoretical opening a missed strip
+    // remains material. Do not discount it a second time as reachable.
+    let empty = Region::empty();
+    let ref_room = if spec.member_faces.is_empty() { ref_room } else { &empty };
     let mut rest = rest_of_in(
         stock,
         target,
@@ -1555,6 +1609,9 @@ pub fn derive_proposed_level(
         RestSource::Previous,
         tool_radius,
     );
+    if !spec.member_faces.is_empty() {
+        rest.surface = stock.highest_surface_in(&rest.limit);
+    }
     rest.cutter_word = match job.tool_for(spec.tool) {
         Some(t) => format!("T{} (Ø{:.2} mm)", t.number, t.tool.diameter),
         None => "no cutter".to_string(),

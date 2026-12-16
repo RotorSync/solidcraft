@@ -77,6 +77,7 @@ pub(crate) struct FaceGeometry {
 /// A face resolved into the stock frame: the area an operation on it clears, and how deep it
 /// sits. This is the one shape `cam.job.create` and an operation on another face both plan
 /// from, so they cannot disagree about what a face is.
+#[derive(Clone)]
 pub(crate) struct FaceArea {
     /// The face's index in the body's face order.
     pub(crate) index: usize,

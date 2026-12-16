@@ -297,6 +297,396 @@ pub(crate) fn region_cell_mask(
     mask
 }
 
+/// Stock Z is negative below the blank. Only forgive plane arithmetic noise here:
+/// the air-cut tolerance would merge separate finishing depths.
+pub(crate) const FLOOR_EPS: f64 = 1e-3;
+
+/// Require a nonzero common edge in the original coordinates. Offsetting first,
+/// or testing only the rounded Boolean result, can erase a thin intervening wall.
+pub(crate) fn adjoining_floors(a: &Region, b: &Region) -> bool {
+    let (Some(x), Some(y)) = (a.bounds(), b.bounds()) else { return false };
+    if x.max.x < y.min.x || y.max.x < x.min.x || x.max.y < y.min.y || y.max.y < x.min.y {
+        return false;
+    }
+    fn edges(r: &Region) -> impl Iterator<Item = (P2, P2)> + '_ {
+        r.loops().iter().flat_map(|l| l.iter().copied().zip(l.iter().copied().cycle().skip(1)))
+    }
+    edges(a).any(|(p, q)| {
+        let len = p.dist(q);
+        if len < 1e-9 {
+            return false;
+        }
+        let (dx, dy) = ((q.x - p.x) / len, (q.y - p.y) / len);
+        let along = |v: P2| (v.x - p.x) * dx + (v.y - p.y) * dy;
+        let on_line = |v: P2| ((v.x - p.x) * dy - (v.y - p.y) * dx).abs() < 1e-9;
+        // Normalized rings put material on the left. A shared edge runs in opposite directions.
+        edges(b).any(|(u, v)| on_line(u) && on_line(v) && along(u).min(len) - along(v).max(0.0) > 1e-9)
+    })
+}
+
+/// Check the actual plane and the first B-rep hit from above. The existing
+/// part surface supplies an additional whole-patch veto for partial roofs.
+pub(crate) fn accessible_floor(body: &ModelBody, frame: &StockFrame, face: &FaceArea, surface: &crate::cmd::cam_plan::PartSurface) -> bool {
+    let solid = &body.body;
+    let Some(plane) = solid.face_plane(face.index).or_else(|| solid.planar_face(face.index)) else { return false };
+    let n = plane.normal();
+    if face.open_chains != 0 || !face.z.is_finite() || n.z < 0.999 || n.x.hypot(n.y) > 1e-3 {
+        return false;
+    }
+    let Some((at, _)) = face.region.max_inscribed_point() else { return false };
+    let origin = [at.x + frame.centre.x, at.y + frame.centre.y, frame.top + solid.size() + 1.0];
+    let first = solid.face_hits_by_ray(origin, [0.0, 0.0, -1.0]).ok().and_then(|hits| hits.first().map(|h| frame.z_of(h.point[2])));
+    let roof = surface.over_floor(face);
+    if std::env::var_os("SC_CAM_LEVEL_DEBUG").is_some() {
+        eprintln!("STEP-ACCESS face {} floor {:.6} first {first:?} roof {roof}", face.index, face.z);
+    }
+    first.is_some_and(|z| (z - face.z).abs() <= FLOOR_EPS) && !roof
+}
+
+/// A seam is identified in the solid before comparing the two planar
+/// approximations. In particular, two sides of a thin rib have different
+/// wall face IDs, even when the gap disappears on the Boolean grid.
+#[derive(Default)]
+pub(crate) struct StepLinks {
+    seams: std::collections::BTreeMap<(usize, usize), Vec<Seam>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Seam {
+    Edge(P2, P2),
+    Circle(P2, f64),
+}
+
+impl StepLinks {
+    pub(crate) fn new(body: &ModelBody, frame: &StockFrame) -> Self {
+        let mut links = Self::default();
+        let mut rims = std::collections::BTreeMap::<usize, Vec<(usize, f64, P2, P2)>>::new();
+        let mut tops = std::collections::BTreeMap::<usize, f64>::new();
+        let solid = &body.body;
+        for (incident, points) in solid.edge_faces_and_points() {
+            let [a, b] = incident.as_slice() else { continue };
+            let (a, b) = (*a as usize, *b as usize);
+            let (Some(p), Some(q)) = (points.first(), points.last()) else { continue };
+            let top = points.iter().map(|v| v.z).fold(f64::NEG_INFINITY, f64::max);
+            for wall in [a, b] {
+                tops.entry(wall).and_modify(|z| *z = z.max(top)).or_insert(top);
+            }
+            if points.iter().any(|v| top - v.z > FLOOR_EPS) {
+                continue;
+            }
+            let start = P2::new(p.x - frame.centre.x, p.y - frame.centre.y);
+            let end = P2::new(q.x - frame.centre.x, q.y - frame.centre.y);
+            // Direct common edge of two coplanar patches.
+            links.seams.entry((a.min(b), a.max(b))).or_default().push(Seam::Edge(start, end));
+            for (wall, floor) in [(a, b), (b, a)] {
+                rims.entry(wall).or_default().push((floor, top, start, end));
+            }
+        }
+        for (wall, edges) in rims {
+            if edges.len() < 2 {
+                continue;
+            }
+            let mut vertical = None;
+            let mut cylinder = None;
+            for (i, &(a, z, p, q)) in edges.iter().enumerate() {
+                for &(b, w, r, s) in &edges[..i] {
+                    if a == b || (z - w).abs() <= 1e-9 || tops.get(&wall).is_none_or(|h| *h > z.max(w) + FLOOR_EPS) {
+                        continue;
+                    }
+                    if let Some((centre, radius)) = *cylinder.get_or_insert_with(|| match solidcraft_kernel::face_surface(solid, wall) {
+                        Some(solidcraft_kernel::FaceSurface::Cylinder { origin, axis, radius }) if axis.vec().x.hypot(axis.vec().y) < 1e-8 => {
+                            Some((P2::new(origin.x - frame.centre.x, origin.y - frame.centre.y), radius))
+                        }
+                        _ => None,
+                    }) {
+                        links.seams.entry((a.min(b), a.max(b))).or_default().push(Seam::Circle(centre, radius));
+                        vertical = Some(true);
+                    }
+                    if !(p.dist(r).max(q.dist(s)) <= FLOOR_EPS || p.dist(s).max(q.dist(r)) <= FLOOR_EPS) {
+                        continue;
+                    }
+                    // Only an upright side surface can authorize replacement
+                    // of unmatched chords. An inclined rib is not a step.
+                    if !*vertical.get_or_insert_with(|| {
+                        if let Some(plane) = solid.face_plane(wall).or_else(|| solid.planar_face(wall)) {
+                            return plane.normal().z.abs() <= 1e-6;
+                        }
+                        solid
+                            .face_normal_angle_interval(wall, solidcore_record::Vec3::new(0.0, 0.0, 1.0))
+                            .is_ok_and(|range| range.is_some_and(|limits| limits.iter().all(|a| (a - std::f64::consts::FRAC_PI_2).abs() <= 1e-6)))
+                    }) {
+                        continue;
+                    }
+                    links.seams.entry((a.min(b), a.max(b))).or_default().push(Seam::Edge(p, q));
+                }
+            }
+        }
+        links
+    }
+
+    fn between(&self, a: usize, b: usize) -> &[Seam] {
+        self.seams.get(&(a.min(b), a.max(b))).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn adjacent(&self, a: &FaceArea, b: &FaceArea) -> bool {
+        let seams = self.between(a.index, b.index);
+        if seams.is_empty() {
+            return false;
+        }
+        // A solid boss surrounded by the lower plate is a raised island.
+        // Its top keeps the ordinary open-edge overhang pass. A pocket
+        // shelf instead borders a lower floor on the inside or alongside it.
+        let (high, low) = if a.z > b.z { (a, b) } else { (b, a) };
+        if high.z - low.z > FLOOR_EPS
+            && high.region.loops().len() == 1
+            && low.region.loops().iter().enumerate().any(|(i, ring)| {
+                if !low.region.is_hole(i) {
+                    return false;
+                }
+                let hole = Region::new(vec![ring.clone()]);
+                (hole.area() - high.region.area()).abs() <= 1e-6 && super::job::poly_covered_by_region_f64(&high.region, &hole)
+            })
+        {
+            return false;
+        }
+        adjoining_floors(&a.region, &b.region) || seams.iter().any(|&seam| reconcile_seam(&a.region, &b.region, seam).is_some())
+    }
+}
+
+/// Replace only the boundary run between the two ends of a certified
+/// common edge. Check both chord chains, including midpoints. No global
+/// buffer or closing operation is applied to a pocket or its islands.
+fn reconcile_seam(a: &Region, b: &Region, seam: Seam) -> Option<Region> {
+    fn runs(region: &Region, p: P2, q: P2) -> impl Iterator<Item = (usize, usize, Vec<P2>)> + '_ {
+        region.loops().iter().enumerate().filter_map(move |(i, ring)| {
+            let start = ring.iter().position(|v| v.dist(p) <= FLOOR_EPS)?;
+            let mut run = vec![ring[start]];
+            for point in ring.iter().cycle().skip(start + 1).take(ring.len()) {
+                run.push(*point);
+                if point.dist(q) <= FLOOR_EPS {
+                    return Some((i, start, run));
+                }
+            }
+            None
+        })
+    }
+    fn follows(x: &[P2], y: &[P2]) -> bool {
+        let near = |p| y.windows(2).any(|w| cam_core::geom::point_segment_distance(p, w[0], w[1]) < 0.02);
+        x.windows(2).all(|w| near(w[0]) && near(P2::new((w[0].x + w[1].x) * 0.5, (w[0].y + w[1].y) * 0.5)))
+    }
+    let winding = |path: &[P2]| path.windows(2).map(|w| w[0].x * w[1].y - w[0].y * w[1].x).sum::<f64>();
+    let (p, q) = match seam {
+        Seam::Edge(p, q) => (p, q),
+        // A periodic trim has no distinguished first vertex. Find a unique
+        // complete rim on each side of this upright cylindrical wall.
+        Seam::Circle(centre, radius) => {
+            let rim = |region: &Region| {
+                let mut candidates = region.loops().iter().enumerate().filter(|(_, ring)| {
+                    ring.iter().all(|v| (v.dist(centre) - radius).abs() < 0.02) && Region::new(vec![ring.to_vec()]).contains(centre)
+                });
+                let (i, ring) = candidates.next()?;
+                if candidates.next().is_some() {
+                    return None;
+                }
+                Some((i, ring.iter().chain(ring.first()).copied().collect::<Vec<_>>()))
+            };
+            let (_, run) = rim(a)?;
+            let (i, other) = rim(b)?;
+            if winding(&run) * winding(&other) >= 0.0 || !follows(&run, &other) || !follows(&other, &run) {
+                return None;
+            }
+            let mut loops = b.loops().to_vec();
+            *loops.get_mut(i)? = run.into_iter().skip(1).rev().collect();
+            return Some(Region::new(loops));
+        }
+    };
+    for (u, v) in [(p, q), (q, p)] {
+        for (_, _, run) in runs(a, u, v) {
+            for (ring, start, other) in runs(b, v, u) {
+                if !follows(&run, &other) || !follows(&other, &run) {
+                    continue;
+                }
+                // Closed seams must also run in opposite directions.
+                if u.dist(v) <= FLOOR_EPS && winding(&run) * winding(&other) >= 0.0 {
+                    continue;
+                }
+                let mut loops = b.loops().to_vec();
+                let l = loops.get_mut(ring)?;
+                l.rotate_left(start);
+                let n = other.len().min(l.len());
+                l.splice(..n, run.iter().rev().copied().take(run.len() - usize::from(other.len() > l.len())));
+                return Some(Region::new(loops));
+            }
+        }
+    }
+    None
+}
+
+/// One setup walk owns these readings. They cannot survive a model edit, a
+/// different index angle, or a reload. Only geometry is reused, never stock.
+pub(crate) struct FloorCache {
+    body: ModelBody,
+    mesh: solidcraft_geom::Mesh,
+    surface: crate::cmd::cam_plan::PartSurface,
+    links: StepLinks,
+    faces: std::collections::BTreeMap<usize, FaceArea>,
+}
+
+pub(crate) fn resolve_stepped(
+    cache: &mut Option<FloorCache>,
+    s: &Session,
+    job: &CamJob,
+    spec: &solidcraft_doc::cam::CamOperation,
+    cmd: &'static str,
+) -> Result<(FaceArea, Cleared)> {
+    crate::cmd::cam_rest::check_level_reference(job, spec).map_err(|why| bad(cmd, why))?;
+    resolve_floor_members(cache, s, job, spec, cmd)
+}
+
+pub(crate) fn resolve_floor_members(
+    cache: &mut Option<FloorCache>,
+    s: &Session,
+    job: &CamJob,
+    spec: &solidcraft_doc::cam::CamOperation,
+    cmd: &'static str,
+) -> Result<(FaceArea, Cleared)> {
+    let invalid = |why: &str| bad(cmd, format!("stepped level `{}`: {why}", spec.id));
+    if cache.is_none() {
+        let body = body_for_setup(s, job, spec.setup, cmd)?;
+        let tol = (body.body.size() * 2e-3).max(1e-9);
+        let mesh = body.body.mesh(&solidcraft_kernel::MeshTolerance::chord(tol))?;
+        let surface = if (0.01..=0.25).contains(&tol) {
+            crate::cmd::cam_plan::PartSurface::from_mesh(&mesh, job, tol)
+        } else {
+            crate::cmd::cam_plan::PartSurface::of_body(&body, job)
+        }
+        .map_err(|why| invalid(&why))?;
+        let links = StepLinks::new(&body, &job.frame);
+        *cache = Some(FloorCache { body, mesh, surface, links, faces: Default::default() });
+    }
+    let data = cache.as_mut().ok_or_else(|| invalid("missing setup geometry"))?;
+    let members = &spec.member_faces;
+    let anchor = spec.face.and_then(|f| usize::try_from(f).ok()).ok_or_else(|| invalid("missing floor face"))?;
+    if !matches!(spec.op.trim().to_ascii_lowercase().as_str(), "pocket" | "rest")
+        || spec.region.is_some()
+        || members.len() > data.body.body.face_count()
+        || members.windows(2).any(|p| p[0] >= p[1])
+        || !members.contains(&(anchor as u64))
+    {
+        return Err(invalid("invalid face list, re-plan the level"));
+    }
+    let mut regions = Vec::with_capacity(members.len());
+    for &id in members {
+        let index = usize::try_from(id).map_err(|_| invalid("face index is too large"))?;
+        if let std::collections::btree_map::Entry::Vacant(entry) = data.faces.entry(index) {
+            let face = operation_face_with(&data.body, index, &job.frame, Some(&data.mesh))?;
+            if !accessible_floor(&data.body, &job.frame, &face, &data.surface) {
+                return Err(invalid(&format!("face {id} is inaccessible from this setup")));
+            }
+            entry.insert(face);
+        }
+        let face = data.faces.get(&index).ok_or_else(|| invalid("missing member face"))?;
+        if !spec.depth.is_some_and(|d| d > 0.0 && face.z + d <= FLOOR_EPS && (index != anchor || (face.z + d).abs() <= FLOOR_EPS)) {
+            return Err(invalid("face is above the floor or the anchor depth changed"));
+        }
+        regions.push((index, face.region.clone()));
+    }
+    let face = data.faces.get(&anchor).ok_or_else(|| invalid("missing anchor"))?;
+    let region = union_floors(regions, &data.links).map_err(|why| invalid(&why))?;
+    Ok((face.clone(), Cleared { region, from_leftover: false }))
+}
+
+/// Clipper can remove a vertex that became collinear on the micron grid.
+/// When every internal edge has an exact opposite, restore the exterior
+/// directly from the source edges, including all holes and shallow kinks.
+/// Any ambiguity (fork, open chain, overlapping interior) fails closed.
+fn original_boundary(floors: &[Region]) -> Option<Region> {
+    let key = |p: P2| (p.x.to_bits(), p.y.to_bits());
+    let mut boundary = std::collections::BTreeMap::new();
+    for ring in floors.iter().flat_map(|r| r.loops()) {
+        for (&a, &b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            if boundary.remove(&(key(b), key(a))).is_none() && boundary.insert((key(a), key(b)), (a, b)).is_some() {
+                return None;
+            }
+        }
+    }
+    let mut next = std::collections::BTreeMap::new();
+    for (a, b) in boundary.into_values() {
+        if next.insert(key(a), (a, b)).is_some() {
+            return None;
+        }
+    }
+    let mut rings = Vec::new();
+    while let Some((start, (first, mut at))) = next.pop_first() {
+        let mut ring = vec![first];
+        while key(at) != start {
+            ring.push(at);
+            at = next.remove(&key(at))?.1;
+        }
+        if ring.len() < 3 {
+            return None;
+        }
+        rings.push(ring);
+    }
+    let candidate = Region::new(rings);
+    let total = floors.iter().map(|r| r.area().abs()).sum::<f64>();
+    ((candidate.area().abs() - total).abs() <= 1e-10 * total.max(1.0)).then_some(candidate)
+}
+
+/// Use the same deterministic seam resolution in discovery and in every
+/// rebuild. Reconcile all shared runs before the micron-grid union.
+pub(crate) fn union_floors(mut floors: Vec<(usize, Region)>, links: &StepLinks) -> std::result::Result<Region, String> {
+    floors.sort_by_key(|(id, _)| *id);
+    for i in 0..floors.len() {
+        let (left, right) = floors.split_at_mut(i);
+        let Some((b, piece)) = right.first_mut() else { continue };
+        for (a, other) in left {
+            for &seam in links.between(*a, *b) {
+                if let Some(same) = reconcile_seam(other, piece, seam) {
+                    *piece = same;
+                }
+            }
+        }
+    }
+    let mut joined = Vec::with_capacity(floors.len());
+    let mut ids = Vec::with_capacity(floors.len());
+    let mut region = Region::empty();
+    while !floors.is_empty() {
+        let next = floors
+            .iter()
+            .position(|(id, r)| {
+                joined.is_empty() || ids.iter().zip(&joined).any(|(a, other)| !links.between(*a, *id).is_empty() && adjoining_floors(r, other))
+            })
+            .ok_or_else(|| "the floor faces are no longer connected".to_string())?;
+        let (id, piece) = floors.remove(next);
+        region = region.union_unsimplified(&piece).map_err(|e| e.to_string())?;
+        ids.push(id);
+        joined.push(piece);
+    }
+    // The Boolean grid is one micron. Restore the input vertices of the
+    // surviving boundaries before checking that no wall became cutting area.
+    if joined.len() > 1 {
+        let key = |p: P2| ((p.x * 1000.0).round() as i64, (p.y * 1000.0).round() as i64);
+        let vertices: std::collections::BTreeMap<_, _> = joined.iter().flat_map(|r| r.loops().iter().flatten()).map(|&p| (key(p), p)).collect();
+        let mut loops = region.into_loops();
+        for p in loops.iter_mut().flatten() {
+            if let Some(&raw) = vertices.get(&key(*p)) {
+                *p = raw;
+            }
+        }
+        region = Region::new(loops);
+        if !super::job::poly_covered_by_union_f64(&region, &joined) {
+            region = original_boundary(&joined)
+                .filter(|exact| super::job::poly_covered_by_union_f64(exact, &joined))
+                .ok_or_else(|| "the floor union crosses material outside the member faces".to_string())?;
+        }
+    }
+    if !super::job::try_split_region_components(&region).is_ok_and(|parts| parts.len() == 1) {
+        return Err("the floor union is disconnected".to_string());
+    }
+    Ok(region)
+}
+
 /// **What a level row really clears, and which reading produced it.**
 ///
 /// [`cleared_elsewhere`] answers with this rather than a bare region because two readers need the
@@ -326,6 +716,22 @@ pub(crate) struct Cleared {
 /// `cam.plan.accept` installs), `cam::job::plan_job` (what a job rebuilt from a document plans) and
 /// `cam::ops` (what `cam.toolpath.add` plans).
 pub(crate) fn cleared_elsewhere(
+    s: &Session,
+    job: &CamJob,
+    spec: &solidcraft_doc::cam::CamOperation,
+    elsewhere: Option<&FaceArea>,
+    stock: Option<&StockModel>,
+    cmd: &'static str,
+) -> Result<Option<Cleared>> {
+    if !spec.member_faces.is_empty() {
+        // The full floor is also the safe limit for a rest pass. Per-pass stock
+        // clipping happens after this, identically for proposed and stored rows.
+        return resolve_stepped(&mut None, s, job, spec, cmd).map(|(_, c)| Some(c));
+    }
+    Ok(single_face_clear(s, job, spec, elsewhere, stock, cmd))
+}
+
+fn single_face_clear(
     s: &Session,
     job: &CamJob,
     spec: &solidcraft_doc::cam::CamOperation,
@@ -2888,7 +3294,7 @@ pub(crate) fn reads_the_part(op: &str, spec: &solidcraft_doc::cam::CamOperation)
 /// shorter depth, wider tolerance or cleverer offset makes one number correct on both sides of a
 /// step, and that is the pinned E13g job (its outline runs outside the part over most of its 75 mm
 /// and across a 3.65 mm slot floor for the rest).
-fn contour_crosses_a_step(operation: &Operation, job_tool: &JobTool, part: &cam_verify::Target, at: f64) -> Option<cam_verify::Under> {
+pub(crate) fn contour_crosses_a_step(operation: &Operation, job_tool: &JobTool, part: &cam_verify::Target, at: f64) -> Option<cam_verify::Under> {
     let mut cur: Option<[f64; 3]> = None;
     let mut views: Vec<CamMoveView> = Vec::new();
     let mut segs: Vec<u32> = Vec::new();
@@ -3261,6 +3667,7 @@ impl LevelRoom {
 /// band, so every mill was refused, and `cam.verify` charged the whole band as material the
 /// program never planned to remove. The cutter does not need the level under its axis; over ground
 /// at or below the same floor it is cutting air, so the room is the apron there too.
+#[cfg(test)]
 pub(crate) fn level_room(job_stock: [f64; 3], region: &Region, part: &cam_verify::Target, floor_z: f64, reach: f64) -> Option<LevelRoom> {
     let stand = standing_above(job_stock, region, part, floor_z).unwrap_or_else(StandingAbove::empty);
     level_room_on(job_stock, region, part, floor_z, reach, stand)
@@ -4443,7 +4850,7 @@ pub(crate) fn take_material(
             if std::env::var_os("SC_CAM_TAKE_DEBUG").is_some() {
                 eprintln!("take_material: {} op={op} depth={depth:.3} swept={} claim={}", spec.id, swept.len(), if hit { "sweep" } else { "region" });
             }
-            if hit {
+            if hit || !spec.member_faces.is_empty() {
                 return;
             }
             if let Some(region) = region {
@@ -4458,7 +4865,7 @@ pub(crate) fn take_material(
         "rest" => {
             let sweep_clip = if !place.planned.is_empty() { Some(&place.planned) } else { Some(&place.area) };
             let hit = job.tool_for(Some(place.tool)).is_some_and(|tool| crate::cmd::cam_plan::take_swept(stock, swept, tool.tool.diameter, crate::cmd::cam_field::Tip::of(&tool.tool), sweep_clip));
-            if !hit {
+            if !hit && spec.member_faces.is_empty() {
                 let left = spec.cut.stock_to_leave.unwrap_or(0.0).max(0.0);
                 stock.cut_region(&place.area, (depth - left).max(0.0));
             }
@@ -4577,7 +4984,7 @@ pub(crate) fn take_material(
 /// a level leaves the holes' own mouths uncut (a full-height pillar, and every hole in that level
 /// measured from the blank's top). It is `None` for every row that is not an area-clearing row on
 /// another face, and then the regions here mean what they always meant.
-pub(super) fn plan_operation(
+pub(crate) fn plan_operation(
     job: &CamJob,
     spec: &solidcraft_doc::cam::CamOperation,
     elsewhere: Option<&FaceArea>,
@@ -4587,12 +4994,38 @@ pub(super) fn plan_operation(
     rotary_top_z: Option<f64>,
     cmd: &'static str,
 ) -> Result<(Operation, OpPlacement)> {
+    match plan_or_empty_rest(job, spec, elsewhere, cleared, part, stock, rotary_top_z, cmd)? {
+        Planned::Cut(operation, placement) => Ok((operation, placement)),
+        Planned::Cleared(why) => Err(bad(cmd, why)),
+    }
+}
+
+/// Only automatic level finishes may disappear when the measured roughing
+/// path clears more than its estimate. Manual and saved rows still refuse.
+pub(crate) enum Planned {
+    Cut(Operation, OpPlacement),
+    Cleared(String),
+}
+
+pub(crate) fn plan_or_empty_rest(
+    job: &CamJob,
+    spec: &solidcraft_doc::cam::CamOperation,
+    elsewhere: Option<&FaceArea>,
+    cleared: Option<&Cleared>,
+    part: Option<&cam_verify::Target>,
+    stock: Option<&StockModel>,
+    rotary_top_z: Option<f64>,
+    cmd: &'static str,
+) -> Result<Planned> {
     let op = spec.op.trim().to_ascii_lowercase();
     let id = spec.id.trim().to_string();
     // **What the level reading resolved**, and whether it is that level's *leftover*: `cleared` is
     // the region an area-clearing row on another face really takes ([`cleared_elsewhere`]), and
     // `from_leftover` is true only when it is the level minus the ground the rows ahead already
     // opened — the one reading a loop-named row below is allowed to be trimmed to.
+    if !spec.member_faces.is_empty() && cleared.is_none() {
+        return Err(bad(cmd, format!("stepped level `{id}` needs its resolved floor faces")));
+    }
     let cleared_region = cleared.map(|c| &c.region);
     let from_leftover = cleared.is_some_and(|c| c.from_leftover);
     if id.is_empty() {
@@ -5037,45 +5470,43 @@ pub(super) fn plan_operation(
                  ignore material that is not there",
             ));
         }
-        let rest = match crate::cmd::cam_rest::derive(job, spec, source_kind, spec.reference_tool, threshold, spec.depth) {
-            Ok(r) => r,
-            Err(first_err) => {
-                // During `cam.plan` measurement, proposed rows are not yet installed in `job.operations`,
-                // so a face-targeted level rest pass derives directly from the planner's in-process `stock`
-                // and the level's own kept face + safe room.
-                if let (Some(stock_model), Some(face_area), Some(depth_want)) = (stock, elsewhere, spec.depth) {
-                    let base = cleared.map_or(&face_area.region, |c| &c.region);
-                    let ref_r = spec
-                        .reference_tool
-                        .and_then(|s| job.tool_for(Some(s)))
-                        .map_or(job_tool.tool.diameter / 2.0, |t| t.tool.diameter / 2.0);
-                    let tool_r = job_tool.tool.diameter / 2.0;
-                    let (kept, ref_room, tool_room) = if let Some(p) = part {
-                        let stand = standing_above(job.stock.size, base, p, -depth_want)
-                            .unwrap_or_else(StandingAbove::empty);
-                        let lr_ref = level_room_on(job.stock.size, base, p, -depth_want, ref_r, stand.clone());
-                        let lr_tool = level_room_on(job.stock.size, base, p, -depth_want, tool_r, stand);
-                        let kept = lr_ref.as_ref().map_or_else(|| base.clone(), |lr| lr.kept.clone());
-                        let r_room = lr_ref.map_or_else(|| kept.clone(), |lr| lr.room);
-                        let t_room = lr_tool
-                            .map_or_else(|| r_room.clone(), |lr| lr.room.union(&r_room).unwrap_or(lr.room));
-                        (kept, r_room, t_room)
+        let rest = if !spec.member_faces.is_empty() {
+            let target = cleared_region.ok_or_else(|| bad(cmd, "missing stepped rest region"))?;
+            let live = stock.ok_or_else(|| bad(cmd, "missing stock for stepped rest pass"))?;
+            let depth = spec.depth.ok_or_else(|| bad(cmd, "missing stepped rest depth"))?;
+            let env = envelope_of(job_tool, &job.machine);
+            let (usable, _) =
+                cam_keepout::clip(target, &keepouts, &env, depth, job_tool.tool.radius()).map_err(|why| bad(cmd, format!("`{id}`: {why}")))?;
+            crate::cmd::cam_rest::derive_proposed_level(job, spec, live, &usable, &usable, &usable, depth, threshold)
+                .map_err(|m| bad(cmd, format!("`{id}`: {m}")))?
+        } else {
+            match crate::cmd::cam_rest::derive(job, spec, source_kind, spec.reference_tool, threshold, spec.depth) {
+                Ok(r) => r,
+                Err(first_err) => {
+                    // During `cam.plan` measurement, proposed rows are not yet installed in `job.operations`,
+                    // so a face-targeted level rest pass derives directly from the planner's in-process `stock`
+                    // and the level's own kept face + safe room.
+                    if let (Some(stock_model), Some(face_area), Some(depth_want)) = (stock, elsewhere, spec.depth) {
+                        let base = cleared.map_or(&face_area.region, |c| &c.region);
+                        let ref_r =
+                            spec.reference_tool.and_then(|s| job.tool_for(Some(s))).map_or(job_tool.tool.diameter / 2.0, |t| t.tool.diameter / 2.0);
+                        let tool_r = job_tool.tool.diameter / 2.0;
+                        let (kept, ref_room, tool_room) = if let Some(p) = part {
+                            let stand = standing_above(job.stock.size, base, p, -depth_want).unwrap_or_else(StandingAbove::empty);
+                            let lr_ref = level_room_on(job.stock.size, base, p, -depth_want, ref_r, stand.clone());
+                            let lr_tool = level_room_on(job.stock.size, base, p, -depth_want, tool_r, stand);
+                            let kept = lr_ref.as_ref().map_or_else(|| base.clone(), |lr| lr.kept.clone());
+                            let r_room = lr_ref.map_or_else(|| kept.clone(), |lr| lr.room);
+                            let t_room = lr_tool.map_or_else(|| r_room.clone(), |lr| lr.room.union(&r_room).unwrap_or(lr.room));
+                            (kept, r_room, t_room)
+                        } else {
+                            (base.clone(), base.clone(), base.clone())
+                        };
+                        crate::cmd::cam_rest::derive_proposed_level(job, spec, stock_model, &kept, &ref_room, &tool_room, depth_want, threshold)
+                            .map_err(|m| bad(cmd, format!("`{id}`: {m} ({first_err})")))?
                     } else {
-                        (base.clone(), base.clone(), base.clone())
-                    };
-                    crate::cmd::cam_rest::derive_proposed_level(
-                        job,
-                        spec,
-                        stock_model,
-                        &kept,
-                        &ref_room,
-                        &tool_room,
-                        depth_want,
-                        threshold,
-                    )
-                    .map_err(|m| bad(cmd, format!("`{id}`: {m} ({first_err})")))?
-                } else {
-                    return Err(bad(cmd, format!("`{id}`: {first_err}")));
+                        return Err(bad(cmd, format!("`{id}`: {first_err}")));
+                    }
                 }
             }
         };
@@ -5083,7 +5514,11 @@ pub(super) fn plan_operation(
         // asked for the material the last tool left; there is none, and the row has to say which
         // reading of the stock it looked at and why the threshold left nothing.
         if rest.empty() {
-            return Err(bad(cmd, format!("`{id}`: {}", rest.nothing_left())));
+            let reason = format!("`{id}`: {}", rest.nothing_left());
+            if rest.remove_area < 1e-6 {
+                return Ok(Planned::Cleared(reason));
+            }
+            return Err(bad(cmd, reason));
         }
         Some(rest)
     } else {
@@ -5509,7 +5944,7 @@ pub(super) fn plan_operation(
             // row's own region, so a grown ring is a refusal). Growth is the level clear's privilege;
             // a named row keeps the ground it declared and the plan's `skipped` entry names what it
             // leaves.
-            if !named {
+            if !named && spec.member_faces.is_empty() {
                 let mut room = kept.clone();
                 let mut extended = false;
                 if let Some(over) = level_open_overhang(job.stock.size, &kept, p, -floor, radius) {
@@ -5549,12 +5984,15 @@ pub(super) fn plan_operation(
             // air beside it, and a row that declared its region may not be planned outside it (the
             // check below would refuse the row): a row whose own ground cannot hold the cutter is
             // planned as it stands, and the note says so.
-            let room = if named {
+            let room = if named || !spec.member_faces.is_empty() {
                 None
             } else {
                 level_apron_dist(job.stock.size, region, p, -floor, job_tool.tool.diameter + p.cell_mm.max(1e-3))
                     .and_then(|a| if has_step { a.difference(&stand.bare).ok() } else { Some(a) })
             };
+            if !spec.member_faces.is_empty() {
+                return Err(bad(cmd, format!("no room for this cutter on stepped level `{id}`")));
+            }
             match room {
                 Some(a) if !a.inflate(-(job_tool.tool.diameter / 2.0)).is_empty() => {
                     notes.push(level_apron_note(-floor, &format!("T{} (Ø{:.3} mm)", job_tool.number, job_tool.tool.diameter), &stand, &kept, &a));
@@ -5833,7 +6271,7 @@ pub(super) fn plan_operation(
                 let mut strokes = None;
                 if let Some(r) = rest.as_ref() {
                     if !r.strokes.is_empty() {
-                        strokes = Some(crate::cmd::cam_rest::stroke_segments(&settings, floor, &r.strokes));
+                        strokes = Some(crate::cmd::cam_rest::stroke_segments(&settings, r.surface, floor, &r.strokes));
                     }
                 }
                 // A rest pass with neither a stroke nor a site would be an empty program; the
@@ -7139,7 +7577,7 @@ pub(super) fn plan_operation(
                     // level below and is cut by its own row.
                     (Some(k), _, _) => k.clone(),
                     (None, Some(c), _) => c.clone(),
-                    (None, None, _) => face_region.clone(),
+                    (None, None, resolved) => resolved.unwrap_or(face_region).clone(),
                 },
                 (None, _) => face_region.clone(),
             };
@@ -7149,7 +7587,7 @@ pub(super) fn plan_operation(
             // plan row's advisory prints, so "why did this hole plunge?" is answered by the plan
             // that planned it, not by reading the program.
             push_entry_notes(&mut notes, &operation);
-            Ok((
+            Ok(Planned::Cut(
                 operation,
                 OpPlacement {
                     face: face_index,
@@ -7159,9 +7597,12 @@ pub(super) fn plan_operation(
                     // **The ground this row was given**, which the coverage audit measures its own
                     // path against — not the credited level, which includes mouths and aprons another
                     // row owns.
-                    planned: match (&picked, op.as_str()) {
-                        (Some(s), _) => s.area.clone(),
-                        (None, "drill" | "bore" | "trace") => Region::empty(),
+                    // A pencil rest's selected patch contains tool centres. The disc
+                    // sweeps beyond that patch, up to the clipped cumulative boundary.
+                    planned: match (&picked, op.as_str(), &rest) {
+                        (_, "rest", Some(r)) if !spec.member_faces.is_empty() => r.limit.clone(),
+                        (Some(s), _, _) => s.area.clone(),
+                        (None, "drill" | "bore" | "trace", _) => Region::empty(),
                         _ => planned_region.clone().unwrap_or_else(|| face_region.clone()),
                     },
                     depth: floor,
@@ -7486,7 +7927,7 @@ pub(crate) fn plan_proposed_on_face(
     // The surface this operation would cut, for the same refusal `cam.toolpath.add` makes: a
     // proposal that `cam.plan.accept` installs must be one the planner would accept by hand.
     let part = part_under(s, job, spec.setup, spec.cell, cmd);
-    let cleared = cleared_elsewhere(s, job, spec, elsewhere.as_ref(), stock, cmd);
+    let cleared = cleared_elsewhere(s, job, spec, elsewhere.as_ref(), stock, cmd)?;
     match plan_operation(job, spec, elsewhere.as_ref(), cleared.as_ref(), part.as_ref(), stock, rotary_top_z, cmd) {
         Ok(v) => Ok(v),
         // **A region cut back to the leftover is only taken when it still plans.** Taking out the
@@ -7494,8 +7935,8 @@ pub(crate) fn plan_proposed_on_face(
         // enter where the face let it ride in, and a proposal that the planner itself refuses is
         // worse than one that re-passes some air. The unclipped reading is the row's own feature,
         // so that is the fallback — and it is the behaviour this build had before the clip existed.
-        Err(first) if cleared.is_some() => {
-            let full = cleared_elsewhere(s, job, spec, elsewhere.as_ref(), None, cmd);
+        Err(first) if cleared.is_some() && spec.member_faces.is_empty() => {
+            let full = cleared_elsewhere(s, job, spec, elsewhere.as_ref(), None, cmd)?;
             if full.is_some() {
                 plan_operation(job, spec, elsewhere.as_ref(), full.as_ref(), part.as_ref(), stock, rotary_top_z, cmd).map_err(|_| first)
             } else {

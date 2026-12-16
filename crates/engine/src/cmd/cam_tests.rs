@@ -12935,3 +12935,354 @@ fn non_final_setup_silhouette_contour_leaves_bridge_above_back_flange() {
         "Setup B accepts cleanly without part-release hold failure: {taken_b}"
     );
 }
+
+/// A 44 mm wide mouth with a 4 x 4 post, a 16 x 14 second step and
+/// a 5 x 6 well. The centre of each deeper step is under open floor.
+fn three_terraces(height: i32) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":64,"width":50,"height":10,"body_name":"Plate"}));
+    for (name, x, y, z, w, h) in [("Shelf", 10.0, 25 - height / 2, 8, 44, height), ("Middle", 24.0, 18, 6, 16, 14), ("Well", 29.5, 22, 4, 5, 6)] {
+        run(&mut s, "solid.box", json!({"corner":[x,y,z],"length":w,"width":h,"height":12-z,"body_name":name}));
+        run(&mut s, "solid.combine", json!({"target":"Plate","tools":[name],"operation":"cut"}));
+    }
+    run(&mut s, "solid.box", json!({"corner":[17,23,8],"length":4,"width":4,"height":2,"body_name":"Post"}));
+    run(&mut s, "solid.combine", json!({"target":"Plate","tools":["Post"],"operation":"join"}));
+    s.selection = vec![crate::Sel::Body { name: "Plate".into() }];
+    run(
+        &mut s,
+        "cam.job.create",
+        json!({
+            "stock":[76,62,10],"part_offset":[0,0,0],"material":"softwood",
+            "feed":1200,"plunge":350,"stepdown":1.0,"stepover":1.2,
+            "tools":[
+                {"number":1,"diameter":6,"shank":6,"flute_length":16,"overall_length":40,"flutes":2,"rpm":12000},
+                {"number":2,"diameter":3,"shank":3,"flute_length":16,"overall_length":40,"flutes":2,"rpm":12000}
+            ]
+        }),
+    );
+    s
+}
+
+#[test]
+fn stepped_pocket_three_terraces_replay_the_same_connected_floors() {
+    use cam_core::geom::P2;
+    let mut s = three_terraces(28);
+    let reply = run(&mut s, "cam.plan", json!({"auto_load":false,"outline":{"tabs":{"count":4,"width":4.0,"height":1.0}}}));
+    let plan = s.cam_plan.clone().unwrap();
+    let levels: Vec<_> = plan.ops.iter().filter(|r| !r.spec.member_faces.is_empty() && r.spec.op == "pocket").collect();
+    assert_eq!(levels.len(), 3, "{reply}");
+    let mut stock = super::StockModel::blank([76.0, 62.0, 10.0]);
+    for (i, row) in levels.iter().enumerate() {
+        let depth = [2.0, 4.0, 6.0][i];
+        let area = [44.0 * 28.0 - 4.0 * 4.0, 16.0 * 14.0, 5.0 * 6.0][i];
+        assert!(!row.estimated, "expected a measured cut at {depth}");
+        assert_eq!(row.spec.member_faces.len(), 3 - i);
+        assert!(row.spec.member_faces.contains(&row.spec.face.unwrap()));
+        assert_eq!(row.spec.tool, Some([1, 1, 2][i]));
+        assert!(row.spec.after.is_none());
+        assert!((row.spec.depth.unwrap() - depth).abs() < 1e-7);
+        assert!((row.area - area).abs() < 1e-6, "{}", row.area);
+        let crate::cmd::cam_plan::Target::Level { planned, .. } = &row.target else { panic!("expected a level") };
+        assert!((planned.area() - area).abs() < 1e-6);
+        assert!(planned.contains(P2::ORIGIN));
+        assert!(!planned.contains(P2::new(-13.0, 0.0)));
+        assert_eq!(row.surface, stock.highest_surface_in(planned));
+        assert!((row.surface + depth - 2.0).abs() < 1e-6, "depth {depth}, start {}", row.surface);
+        assert!(crate::cmd::cam_plan::take_swept(&mut stock, &row.motion, row.tool_diameter, crate::cmd::cam_field::Tip::Flat, Some(planned)));
+        assert!((stock.depth_at(0.0, 0.0) - depth).abs() < 1e-6);
+        assert_eq!(stock.depth_at(-13.0, 0.0), 0.0);
+        if i < 2 {
+            // Both sides of the former inner boundary are swept in the same pass.
+            let edge = [8.0, 2.5][i];
+            for x in [edge - 0.4, edge, edge + 0.4] {
+                assert!((stock.depth_at(x, 0.0) - depth).abs() < 1e-6);
+            }
+        }
+    }
+    for level in &levels[..2] {
+        let rest = plan.ops.iter().find(|r| r.spec.op == "rest" && r.spec.member_faces == level.spec.member_faces).expect("corner rest pass");
+        let crate::cmd::cam_plan::Target::Level { planned, .. } = &rest.target else { panic!("expected a level") };
+        assert!((planned.area() - level.area).abs() < 1e-6);
+        assert_eq!(rest.spec.depth, level.spec.depth);
+        assert_eq!(rest.spec.tool, Some(2));
+    }
+    let outline = plan.ops.iter().find(|r| r.spec.tabs.is_some()).expect("tabbed release");
+    assert_eq!(outline.spec.tabs.as_ref().unwrap().count, 4);
+    assert_eq!(reply["hold"]["status"], "held");
+    run(&mut s, "cam.plan.accept", json!({}));
+    let job = s.cam.as_ref().unwrap();
+    let saved = serde_json::to_string(&job.setup).unwrap();
+    let setup = serde_json::from_str(&saved).unwrap();
+    let rebuilt = super::job::plan_setup_over(&s, &setup, None, 0, Some(job.machine.clone()), "cam.job").unwrap();
+    for candidate in [job, &rebuilt] {
+        for row in plan.ops.iter().filter(|r| !r.spec.member_faces.is_empty()) {
+            let spec = candidate.setup.operations.iter().find(|o| o.id == row.spec.id).unwrap();
+            assert_eq!(spec.member_faces, row.spec.member_faces);
+            let place = &candidate.placement[&spec.id];
+            assert!((place.region.area - row.area).abs() < 1e-6);
+            let op = candidate.operations.iter().find(|o| o.id == spec.id).unwrap();
+            assert!((op.min_z() + spec.depth.unwrap()).abs() < 1e-6);
+            assert_eq!(op.segments.len(), row.motion.len(), "{}", spec.id);
+            for (actual, expected) in op.segments.iter().zip(&row.motion) {
+                assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{}", spec.id);
+            }
+        }
+        assert_eq!(candidate.setup.operations.iter().find_map(|o| o.tabs.as_ref()).unwrap().count, 4);
+    }
+    let mut stale = levels[2].spec.clone();
+    stale.member_faces = levels[0].spec.member_faces.clone();
+    assert!(!crate::cmd::cam_plan::specs_geometry_equal(&stale, &levels[2].spec));
+    assert!(super::plan::plan_proposed_on_face(&s, job, &stale, Some(&stock), "cam.job").is_err());
+    stale.member_faces = vec![u64::MAX];
+    assert!(super::plan::plan_proposed_on_face(&s, job, &stale, Some(&stock), "cam.job").is_err());
+}
+
+#[test]
+fn stepped_pocket_requires_shared_edges_and_preserves_order_even_without_motion() {
+    use cam_core::geom::{Bounds, P2};
+    use cam_core::region::Region;
+    let square = |x, y| Region::rect(Bounds { min: P2::new(x, y), max: P2::new(x + 4.0, y + 4.0) });
+    let a = square(0.0, 0.0);
+    assert!(super::plan::adjoining_floors(&a, &square(4.0, 1.0)));
+    assert!(!super::plan::adjoining_floors(&a, &square(4.0, 4.0)));
+    assert!(!super::plan::adjoining_floors(&a, &square(4.0001, 0.0)));
+    let rows: Vec<_> = [1, 2, 1]
+        .into_iter()
+        .enumerate()
+        .map(|(i, tool)| super::sequence::Row {
+            id: i.to_string(),
+            tool,
+            after: None,
+            member_faces: (i as u64..3).collect(),
+            release: false,
+            deburr: false,
+        })
+        .collect();
+    let pass = super::sequence::sequence(&rows, [20.0, 20.0, 10.0], |_, _| {});
+    assert!(!pass.moved);
+}
+
+#[test]
+fn stepped_pocket_coplanar_shelves_join_across_a_distinct_twenty_micron_step_only() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 36, "height": 10, "body_name": "Plate"}));
+    // The middle slot divides one floor into two equal-height shelves. The
+    // separate 8 mm pocket at the same depth is across a 2 mm solid wall.
+    for (name, x, width, z) in [("Mouth", 5, 36, 8.0), ("Slot", 17, 12, 7.98), ("Separate", 43, 8, 8.0)] {
+        run(&mut s, "solid.box", json!({"corner": [x, 10, z], "length": width, "width": 16, "height": 5, "body_name": name}));
+        run(&mut s, "solid.combine", json!({"target": "Plate", "tools": [name], "operation": "cut"}));
+    }
+    s.selection = vec![crate::Sel::Body { name: "Plate".into() }];
+    run(&mut s, "cam.job.create", json!({"face_allowance": 0, "tool_diameter": 3, "stepdown": 1, "stepover": 1.2, "material": "softwood"}));
+    let reply = run(&mut s, "cam.plan", json!({"auto_load": false}));
+    let plan = s.cam_plan.as_ref().unwrap();
+    let rows: Vec<_> = plan.ops.iter().filter(|r| !r.spec.member_faces.is_empty() && r.spec.op == "pocket").collect();
+    assert_eq!(rows.len(), 2, "{reply}");
+    for (row, (members, depth, area)) in rows.into_iter().zip([(3, 2.0, 36.0 * 16.0), (1, 2.02, 12.0 * 16.0)]) {
+        assert_eq!(row.spec.member_faces.len(), members);
+        assert!((row.spec.depth.unwrap() - depth).abs() < 1e-7);
+        assert!((row.area - area).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn stepped_pocket_priced_mouth_credits_only_reachable_stock_and_finishes() {
+    // The first floor has a 16 mm inscribed radius, over the 15 mm measurement budget.
+    let mut s = three_terraces(32);
+    run(&mut s, "cam.plan", json!({"auto_load": false}));
+    let plan = s.cam_plan.as_ref().unwrap();
+    let rows: Vec<_> = plan.ops.iter().filter(|r| !r.spec.member_faces.is_empty() && r.spec.op == "pocket").collect();
+    assert_eq!(rows.len(), 3);
+    assert!(rows[0].estimated && rows[0].motion.is_empty());
+    assert!(!rows[1].estimated && !rows[1].motion.is_empty());
+    // A 6 mm mill sweeps the centre of the mouth. Its centre must
+    // stay at least 3 mm from each wall and so cannot reach a point
+    // 0.1 mm from both walls (2.9 * sqrt(2) > 3).
+    use cam_core::geom::P2;
+    let crate::cmd::cam_plan::Target::Level { estimate: Some(open), .. } = &rows[0].target else { panic!("missing reachable opening") };
+    assert!(open.contains(P2::ORIGIN));
+    assert!(!open.contains(P2::new(21.9, 15.9)));
+    assert!(!open.contains(P2::new(-13.0, 0.0)));
+    assert!((rows[1].surface + 2.0).abs() < 1e-6);
+    let rest =
+        plan.ops.iter().find(|r| r.spec.op == "rest" && r.spec.member_faces == rows[0].spec.member_faces).expect("priced level owes a corner pass");
+    assert_eq!(rest.spec.reference_tool, rows[0].spec.tool);
+    assert_eq!(rest.spec.tool, Some(2));
+    assert!(!rest.motion.is_empty());
+    let id = rest.spec.id.clone();
+    run(&mut s, "cam.plan.accept", json!({}));
+    let job = s.cam.as_ref().unwrap();
+    let built = job.operations.iter().find(|o| o.id == id).expect("real corner residual");
+    assert!((built.min_z() + 2.0).abs() < 1e-6);
+}
+
+#[test]
+fn stepped_pocket_partial_stock_repeats_the_unswept_stepdowns() {
+    use cam_core::geom::P2;
+    let mut s = three_terraces(28);
+    run(&mut s, "cam.plan", json!({"auto_load":false}));
+    let plan = s.cam_plan.as_ref().unwrap();
+    let levels: Vec<_> = plan.ops.iter().filter(|r| !r.spec.member_faces.is_empty() && r.spec.op == "pocket").collect();
+    assert_eq!(levels.len(), 3);
+    // Leave one half of the middle terrace at the blank top. This forces
+    // the path to take the first two stepdowns again on the unswept side.
+    let mut partial = super::StockModel::blank([76.0, 62.0, 10.0]);
+    partial.cut_region(&cam_core::region::Region::rect(cam_core::geom::Bounds { min: P2::new(-10.0, -10.0), max: P2::new(0.0, 10.0) }), 2.0);
+    let job = s.cam.as_ref().unwrap();
+    let mut cut = levels[1].spec.clone();
+    cut.cut.stepdown = Some(1.0);
+    let (retry, place) = super::plan::plan_proposed_on_face(&s, job, &cut, Some(&partial), "cam.plan").unwrap();
+    assert_eq!(partial.highest_surface_in(&place.planned), 0.0);
+    assert_eq!(retry.settings.stepdown, 1.0);
+    for depth in [1.0, 2.0, 3.0, 4.0] {
+        assert!(
+            retry.segments.windows(2).any(|pair| pair[1].is_cut() && pair.iter().all(|seg| (seg.to()[2] + depth).abs() < 1e-6)),
+            "missing cut at depth {depth}, first moves {:?}", retry.segments.iter().take(10).collect::<Vec<_>>()
+        );
+    }
+    let mut unproven = partial.clone();
+    super::take_material(&mut unproven, job, &levels[1].spec, &place, None, &[]);
+    assert_eq!(unproven.depth_at(4.0, 0.0), 0.0);
+}
+
+#[test]
+fn stepped_pocket_mismatched_arc_chords_need_a_real_step_wall() {
+    use super::plan::{StepLinks, union_floors};
+    use cam_core::geom::P2;
+    use cam_core::region::Region;
+    // A circular step and a separate pocket across 0.01 mm of retained
+    // metal. Both gaps are below the chord-matching allowance.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":60,"width":40,"height":10,"body_name":"Plate"}));
+    for (name, x, r, z) in [("Shelf", 20.0, 12.0, 8.0), ("Well", 20.0, 6.0, 6.0), ("Beyond", 37.01, 5.0, 7.0)] {
+        run(&mut s, "solid.cylinder", json!({"base":[x,20,z],"radius":r,"height":6,"body_name":name}));
+        run(&mut s, "solid.combine", json!({"target":"Plate","tools":[name],"operation":"cut"}));
+    }
+    s.selection = vec![crate::Sel::Body { name: "Plate".into() }];
+    run(&mut s, "cam.job.create", json!({"stock":[60,40,10],"tool_diameter":3.0,"material":"softwood"}));
+    let job = s.cam.as_ref().unwrap();
+    let body = super::plan::body_for_setup(&s, job, 0, "cam.plan").unwrap();
+    let links = StepLinks::new(&body, &job.frame);
+    let faces = super::machinable_faces(&body, &job.frame);
+    let at = |depth: f64| {
+        let &(index, _) = faces.iter().find(|(_, z)| (*z + depth).abs() < 1e-6).unwrap();
+        super::operation_face(&body, index, &job.frame).unwrap()
+    };
+    let (shelf, well, beyond) = (at(2.0), at(4.0), at(3.0));
+    let mut rings = well.region.loops().to_vec();
+    // Split each chord again with a 5 micron inset midpoint. Endpoints
+    // (including the actual seam vertices) still belong to the B-rep.
+    for ring in &mut rings {
+        *ring = ring
+            .iter()
+            .zip(ring.iter().cycle().skip(1))
+            .flat_map(|(&a, &b)| {
+                let p = P2::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
+                let d = p.dist(P2::new(-10.0, 0.0));
+                [a, P2::new(p.x - 0.005 * (p.x + 10.0) / d, p.y - 0.005 * p.y / d)]
+            })
+            .collect();
+    }
+    let adjusted = Region::new(rings);
+    assert!(!super::plan::adjoining_floors(&shelf.region, &adjusted));
+    let union = union_floors(vec![(shelf.index, shelf.region.clone()), (well.index, adjusted)], &links).unwrap();
+    assert_eq!(union.loops().len(), 1);
+    assert!((union.area() - shelf.outer.area()).abs() < 1e-5);
+    assert!(union.contains(P2::new(-10.0, 0.0)));
+    assert!(!union.contains(P2::new(2.005, 0.0)));
+    assert!(union_floors(vec![(shelf.index, shelf.region), (beyond.index, beyond.region)], &links).is_err());
+}
+
+#[test]
+fn stepped_pocket_rest_identity_and_reference_order() {
+    use crate::cmd::cam_plan::{op_key, specs_geometry_equal};
+    let mut s = three_terraces(28);
+    run(&mut s, "cam.plan", json!({"auto_load":false}));
+    let rest = s.cam_plan.as_ref().unwrap().ops.iter().find(|r| r.spec.op == "rest" && !r.spec.member_faces.is_empty()).unwrap().spec.clone();
+    let mut next = rest.clone();
+    next.tool = Some(3);
+    assert_ne!(op_key(&rest), op_key(&next));
+    assert!(!specs_geometry_equal(&rest, &next));
+    next.tool = rest.tool;
+    next.reference_tool = Some(4);
+    assert_ne!(op_key(&rest), op_key(&next));
+    assert!(!specs_geometry_equal(&rest, &next));
+    let check = crate::cmd::cam_rest::check_level_reference;
+    assert!(check(s.cam.as_ref().unwrap(), &rest).is_err());
+    // During a proposal edit the preceding reference is still a plan row.
+    run(&mut s, "cam.plan.set", json!({"id": rest.id, "tool":rest.tool}));
+    run(&mut s, "cam.plan.accept", json!({}));
+    let mut job = s.cam.as_ref().unwrap().clone();
+    job.setup.operations.reverse();
+    assert!(check(&job, &rest).is_ok());
+    let i = job.operations.iter().position(|r| r.id == rest.id).unwrap();
+    job.operations.swap(i, 0);
+    assert!(check(&job, &rest).is_err());
+}
+
+#[test]
+fn stepped_pocket_pencil_respects_live_surface_and_partial_last_step() {
+    use crate::cmd::cam_rest::{Stroke, stroke_segments};
+    use cam_core::geom::P2;
+    let settings = cam_core::Settings { stepdown: 0.75, ..Default::default() };
+    let strokes = [Stroke { pts: vec![P2::ORIGIN, P2::new(2.0, 0.0)], length_mm: 2.0, place: 0 }];
+    let segments = stroke_segments(&settings, -1.0, 3.0, &strokes).unwrap();
+    let planes: Vec<_> = segments.windows(2).filter(|w| w[1].is_cut() && w[0].to()[0] != w[1].to()[0]).map(|w| w[1].to()[2]).collect();
+    assert_eq!(planes, vec![-1.75, -2.5, -3.0]);
+}
+
+#[test]
+fn stepped_pocket_explicit_region_edit_drops_inferred_members() {
+    let mut s = three_terraces(28);
+    run(&mut s, "cam.plan", json!({"auto_load":false}));
+    run(&mut s, "cam.plan.accept", json!({}));
+    let job = s.cam.as_ref().unwrap();
+    let well = job.setup.operations.iter().find(|o| o.op == "pocket" && o.member_faces.len() == 1).unwrap();
+    let id = well.id.clone();
+    run(&mut s, "cam.toolpath.set", json!({"id":id,"region":{"kind":"face","loops":[]}}));
+    let changed = s.cam.as_ref().unwrap().setup.operations.iter().find(|o| o.id == id).unwrap();
+    assert!(changed.member_faces.is_empty());
+}
+
+#[test]
+fn stepped_pocket_attachment_reuse_matches_replay_through_release() {
+    use crate::cmd::cam_stock::StockModel;
+    use cam_core::geom::{Bounds, P2};
+    use cam_core::region::Region;
+    let square = |r: f64| Region::rect(Bounds { min: P2::new(-r, -r), max: P2::new(r, r) });
+    let part = square(3.0);
+    let mut stock = StockModel::blank([18.0, 18.0, 8.0]);
+    let mut prefix = vec![stock.clone()];
+    stock.cut_disc(P2::ORIGIN, 1.4, 2.0);
+    prefix.push(stock.clone());
+    let trench = square(5.0).difference(&part).unwrap();
+    stock.cut_region(&trench, 6.0);
+    prefix.push(stock.clone());
+    stock.cut_region(&trench, 8.0);
+    prefix.push(stock);
+    let fresh: Vec<_> = prefix.iter().map(|s| super::job::stock_part_attachment(s, &part, false, false, false)).collect();
+    assert_eq!(fresh.first(), Some(&super::job::Attachment::Held));
+    assert_eq!(fresh.last(), Some(&super::job::Attachment::Detached));
+    assert_eq!(super::job::flat_prefix_readings(&prefix, &part), fresh);
+}
+
+#[test]
+fn stepped_pocket_repeated_arcs_share_only_identical_flat_sweeps() {
+    use crate::cmd::cam_field::{ArcGeom, Field, SweptCut};
+    let mut field = Field::default();
+    let mut cut = SweptCut::flat_const([1.0, 0.0], [0.0, 1.0], 0.4, 0.0, 1.0);
+    let arc = ArcGeom { center: [0.0, 0.0], radius: 1.0, a0: 0.0, sweep: std::f64::consts::FRAC_PI_2, r_tol: 0.0 };
+    cut.arc = Some(arc);
+    cut.chord_err = 1.0 - 0.5_f64.sqrt();
+    field.push_swept_cut(cut);
+    field.rebuild_swept_index();
+    cut.d_hi_a = 2.0;
+    cut.d_hi_b = 2.0;
+    field.push_swept_cut(cut);
+    assert_eq!(field.subcell_capsules, vec![cut]);
+    cut.arc = Some(ArcGeom { sweep: -3.0 * arc.sweep, ..arc });
+    field.push_swept_cut(cut);
+    cut.clip_idx = Some(0);
+    field.push_swept_cut(cut);
+    assert_eq!(field.subcell_capsules.len(), 3);
+}

@@ -91,6 +91,7 @@ pub(super) fn order(s: &mut Session, p: &Value) -> Result<Value> {
             Row {
                 id: op.id.clone(),
                 tool,
+                member_faces: spec.map_or_else(Vec::new, |s| s.member_faces.clone()),
                 after: spec
                     .and_then(|spec| spec.after.as_ref())
                     .and_then(|anchor| slots.iter().position(|other| &job.operations[*other].id == anchor)),

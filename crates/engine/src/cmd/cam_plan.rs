@@ -112,7 +112,7 @@ use solidcore_record::Vec3;
 use crate::cmd::cam::{
     bit_matches, body_for_setup, circle_of, cleared_elsewhere, contour_step_ceiling, dia_text, ensure_cam, face_refusal_reason, job_changed, job_create,
     refuse_degenerate_body,
-    level_room, level_room_on, LevelRoom, StandingAbove, library_cutter, machinable_faces,
+    level_room_on, LevelRoom, StandingAbove, library_cutter, machinable_faces,
     nearest_drills, operation_area_on, operation_face, operation_face_with, plan_proposed, plan_proposed_on_face, resolve_cutter, start_stock,
     top_face, write_setup, CamJob, setup_choices, setup_label,
     standing_above,
@@ -455,7 +455,7 @@ pub enum Target {
     },
     /// A whole level of the part the machined face does not reach: a shelf or a rim standing
     /// below the blank's top and outside the face's own boundary, cleared across its own face.
-    Level { face: u64, area: f64, depth: f64, loops: Vec<u64> },
+    Level { face: u64, area: f64, depth: f64, loops: Vec<u64>, planned: Region, estimate: Option<Region> },
     /// **A hole right through the part, cut from this side even though this setup's machined face
     /// does not carry its mouth.**
     ///
@@ -710,9 +710,7 @@ pub(crate) fn take_swept(
 /// depth, the outline's kerf — so the next row's flute reach and shank clearance read the surface
 /// the program will really have there when that row runs.
 ///
-/// A level names a face, not a region: its own pocket clears that whole face, which is resolved
-/// here from the body the setup machines. Without the body there is nothing to resolve and nothing
-/// is claimed — a surface that is too high is the conservative direction, never a cut let through.
+/// A measured level carries the exact usable region its path was built on.
 ///
 /// **An area-clearing row is credited with the ground its own path sweeps, not the region it was
 /// drawn in** ([`take_swept`]). The region is an intention; the path is what the machine does. A
@@ -724,12 +722,11 @@ pub(crate) fn take_swept(
 /// cuts it on its own pass.
 ///
 /// `motion` is the row's own path, as the plan built it ([`PlanOp::motion`]). A row priced from
-/// geometry has none yet — there is no path to sweep, so its region is all there is to claim, and
-/// the region is also what the row will be planned from when it is accepted.
+/// geometry has none yet. For a level we wait for a real path before taking material.
 fn take_target(
     stock: &mut StockModel,
     job: &CamJob,
-    body: Option<&solidcraft_doc::ModelBody>,
+    _body: Option<&solidcraft_doc::ModelBody>,
     target: &Target,
     motion: &[cam_core::model::Segment],
     tool_diameter: f64,
@@ -796,52 +793,16 @@ fn take_target(
                 }
             }
         }
-        Target::Level { face, depth, .. } => {
-            // The row's own path, when the plan has built it: the level the pocket really clears,
-            // band for band, hole mouths included and stranded narrow ground excluded.
-            let owned = body.and_then(|body| {
-                operation_face(body, usize::try_from(*face).unwrap_or(usize::MAX), &job.frame)
-                    .ok()
-                    .map(|found| (body, found))
-            });
-            if let Some((body, found)) = owned {
-                // **The region the level's own pocket clears — with its hole mouths filled in.**
-                // A level's face has inner loops of two kinds and the pocket's region treats them
-                // apart: an island stays subtracted (it is material the pocket must not cut), and a
-                // hole through the plate is *filled*, because above the level the column is only
-                // air in the design while the blank is solid there — the pocket has to take that
-                // pillar, and it is what the rows after it measure their holes from.
-                //
-                // Both halves of that sentence are load-bearing and each was learned the hard way.
-                // Cutting `found.outer` here — the boundary with *no* inner loops — claimed the
-                // islands were gone too: the Ø26.6 bore and all eight Ø3.4 openings on the pinned
-                // two-setup E13g job were reported "cleared by `b-plan-4-pocket` on its way past"
-                // while that row's nearest move stopped 4.70 mm from each hole's centre, and
-                // `cam.sim.check` then found 25.50 mm of stock still standing where the design
-                // wants a hole. Cutting `found.region` — every inner loop subtracted — swings the
-                // other way: the pocket routes round the hole's mouth, leaves a full-height pillar
-                // standing on the shelf, and every hole in that level is then measured from the
-                // blank's top. `level_region` is the distinction, and it is the same region the
-                // row itself is planned from.
-                if take_swept(stock, motion, tool_diameter, tool_tip, None) {
-                    return;
+        Target::Level { planned, depth, estimate, .. } => {
+            // Only a priced proposal has an opening. Acceptance and saved jobs
+            // always advance from the path they actually built.
+            if motion.is_empty() {
+                if let Some(open) = estimate {
+                    stock.cut_region(open, *depth);
                 }
-                let surface = PartSurface::of_body(body, job).ok();
-                let region = level_region(&found, surface.as_ref(), Some((body, job)));
-                // Priced (`estimated: true`) level row has no motion yet: credit only what this
-                // cutter's disc can actually sweep (`erode(r).inflate(r)`), so a narrower rest pass
-                // planned right after it sees the real unreachable corners instead of an empty diff!
-                let r = tool_diameter / 2.0;
-                let reachable = if r > 1e-9 { region.erode(r).inflate(r) } else { region.clone() };
-                if !reachable.is_empty() {
-                    stock.cut_region(&reachable, *depth);
-                } else {
-                    stock.cut_region(&region, *depth);
-                }
-                return;
+            } else {
+                take_swept(stock, motion, tool_diameter, tool_tip, Some(planned));
             }
-            // No face to read the region from: the path is all the truth there is.
-            take_swept(stock, motion, tool_diameter, tool_tip, None);
         }
         Target::Through { ring, floor, .. } => {
             // The mouth's own area to the part's own underside: the whole column, which is what the
@@ -889,26 +850,13 @@ fn take_target(
 /// Used for one sentence only — naming *which* row of this setup emptied a spot the plan then
 /// finds nothing to cut — so it answers about the geometry the row commands, not about the cutter
 /// that runs it. `Outline` is false: a release cut walks a loop and clears no interior.
-fn target_reaches(job: &CamJob, body: Option<&solidcraft_doc::ModelBody>, target: &Target, at: P2) -> bool {
+fn target_reaches(job: &CamJob, _body: Option<&solidcraft_doc::ModelBody>, target: &Target, at: P2) -> bool {
     match target {
         Target::Face { .. } => Region::rect(job.stock.xy_bounds()).contains(at),
         Target::Drill { holes, .. } | Target::Bore { holes, .. } => holes.iter().any(|h| h.centre.dist(at) <= h.diameter / 2.0),
         Target::Pocket { loops, .. } | Target::Finish { loops, .. } => region_of_loops(&job.loops, loops).is_some_and(|r| r.contains(at)),
         Target::Engrave { loops, .. } => region_of_loops(&job.loops, loops).is_some_and(|r| r.contains(at)),
-        // **The region the level's pocket really takes**, not the face's outer boundary and not its
-        // subtracted region — the same one [`take_target`] takes, so the two cannot disagree about
-        // what a row emptied. A level's face has inner loops: an island is excluded from what the
-        // pocket cuts, and a hole's mouth is *not* — the pocket sweeps it with the rest of the shelf
-        // ([`level_region`]). Naming a row for a point depends on that distinction: it said
-        // `b-plan-4-pocket` reached the Ø26.6 opening "on its way past" while the row's region
-        // excluded it and its nearest move stopped 4.70 mm from the hole's centre.
-        Target::Level { face, .. } => usize::try_from(*face)
-            .ok()
-            .and_then(|index| body.and_then(|b| operation_face(b, index, &job.frame).ok()))
-            .is_some_and(|area| {
-                let surface = body.and_then(|b| PartSurface::of_body(b, job).ok());
-                level_region(&area, surface.as_ref(), body.map(|b| (b, job))).contains(at)
-            }),
+        Target::Level { planned, .. } => planned.contains(at),
         Target::Through { ring, .. } => Region::new(vec![ring.clone()]).contains(at),
         Target::Outline { .. } | Target::Deburr { .. } => false,
     }
@@ -1671,7 +1619,6 @@ struct Measured {
     /// A proposal's second row over the same level is decided from this: the leftover is read off
     /// the area the first row's own plan will cut, so the two rows cannot disagree about what the
     /// rough left.
-    #[allow(dead_code)]
     region: Region,
     /// **What this row's own path leaves standing inside [`Measured::region`]**, measured at the
     /// cutter's radius with `cam_coverage` — the height in millimetres, not only the area. `None`
@@ -2052,7 +1999,20 @@ fn plan_set(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // --- the row itself ----------------------------------------------------------------------
     plan_stage(s, CMD, &format!("re-measuring `{}` on its new cutter", q.id), 0)?;
-    let m = match measure_on(s, job, &spec, Some(&stock), spec.setup, CMD) {
+    let stepped_rest = if !spec.member_faces.is_empty() && spec.op == "rest" {
+        if !plan.ops.iter().take(position).any(|o| o.state == "proposed" && crate::cmd::cam_rest::is_level_reference(&spec, &o.spec)) {
+            crate::cmd::cam_rest::check_level_reference(job, &spec).map_err(|why| bad(CMD, why))?;
+        }
+        let (face, clear) = crate::cmd::cam::plan::resolve_floor_members(&mut None, s, job, &spec, CMD)?;
+        Some((face, clear, part_under(s, job, spec.setup, spec.cell, CMD)))
+    } else {
+        None
+    };
+    let remeasure = |probe: &CamOperation| match &stepped_rest {
+        Some((face, clear, part)) => measure_level(job, probe, &stock, face, &clear.region, part.as_ref(), CMD),
+        None => measure_on(s, job, probe, Some(&stock), spec.setup, CMD),
+    };
+    let m = match remeasure(&spec) {
         Ok(m) => m,
         Err(e) => {
             // Refused by name, with the widest cutter in the rack that does fit: a swap that cannot
@@ -2064,7 +2024,7 @@ fn plan_set(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 let mut probe = current_spec.clone();
                 probe.tool = Some(other.number);
-                if measure_on(s, job, &probe, Some(&stock), spec.setup, CMD).is_ok() {
+                if remeasure(&probe).is_ok() {
                     fits.push((other.tool.diameter, other.number));
                 }
             }
@@ -2104,6 +2064,11 @@ fn plan_set(s: &mut Session, p: &Value) -> Result<Value> {
         op.alternatives = alternatives;
         op.stage = stage;
         op.leave = leave;
+        if let Target::Level { planned, estimate, .. } = &mut op.target {
+            *estimate = None;
+            op.surface = stock.highest_surface_in(&m.region);
+            *planned = m.region;
+        }
         op.motion = m.motion;
         op.coverage = m.coverage;
         op.spec = spec;
@@ -2303,6 +2268,7 @@ fn stage_rows(
             ),
         ));
     }
+    let mut floor_cache = None;
     let mut accepted_tabless_release: Option<String> = None;
     let pre_batch_stock = stock.clone();
     let pre_batch_contours = active_contours.clone();
@@ -2360,7 +2326,33 @@ fn stage_rows(
             spec.edge_targets = targets.clone();
         }
 
-        let (operation, placement) = plan_proposed_on_face(s, &staged, &spec, Some(&stock), cmd)?;
+        // A roughing estimate leaves the unreachable corners in stock. Real
+        // motion can sweep them on the way past. Retire a generated finish
+        // only on a positive empty-stock reading after its actual reference.
+        let automatic_rest = matches!(op.target, Target::Level { .. })
+            && spec.op == "rest"
+            && built.iter().any(|(_, _, _, prior)| crate::cmd::cam_rest::is_level_reference(&spec, prior));
+        let (operation, placement, resolved_face) = if spec.member_faces.is_empty() && !automatic_rest {
+            let (op, place) = plan_proposed_on_face(s, &staged, &spec, Some(&stock), cmd)?;
+            (op, place, None)
+        } else {
+            use crate::cmd::cam::plan::{self, Planned};
+            let (face, clear) = if spec.member_faces.is_empty() {
+                (plan::face_area_of(s, &staged, &spec, cmd)?, None)
+            } else {
+                let (face, clear) = plan::resolve_stepped(&mut floor_cache, s, &staged, &spec, cmd)?;
+                (Some(face), Some(clear))
+            };
+            let part = part_under(s, &staged, site, spec.cell, cmd);
+            match plan::plan_or_empty_rest(&staged, &spec, face.as_ref(), clear.as_ref(), part.as_ref(), Some(&stock), None, cmd)? {
+                Planned::Cut(op, place) => (op, place, face),
+                Planned::Cleared(why) if automatic_rest => {
+                    replay_notes.push(why);
+                    continue;
+                }
+                Planned::Cleared(why) => return Err(bad(cmd, why)),
+            }
+        };
         let actual_motion = operation.segments.clone();
         staged.placement.insert(operation.id.clone(), placement.clone());
         staged.operations.push(operation.clone());
@@ -2368,7 +2360,7 @@ fn stage_rows(
         built.push((index, operation, placement.clone(), spec.clone()));
         // R2-P0-03: Advance acceptance stock via `take_material` with the actual built motion &
         // placement so proposal, acceptance, and rebuild stock models stay identical!
-        let area = if spec.face.is_some() {
+        let area = if resolved_face.is_some() { resolved_face } else if spec.face.is_some() {
             body_for_setup(s, &staged, spec.setup, cmd)
                 .ok()
                 .and_then(|b| operation_area_on(&b, &staged, spec.face, cmd).ok())
@@ -3505,6 +3497,7 @@ fn plan_order(
         .map(|o| sequence::Row {
             id: o.spec.id.clone(),
             tool: o.spec.tool.unwrap_or_default(),
+            member_faces: o.spec.member_faces.clone(),
             after: o.spec.after.as_ref().and_then(|a| ops.iter().position(|p| &p.spec.id == a)),
             // The planner already knows which row releases the part — it is the feature it planned
             // as the outline — so the sequencer need not read the operation back to find it.
@@ -5025,6 +5018,9 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
         // region at one depth below the top of the blank — a wall cut against the mouth's own
         // rim, which the check charges as a gouge (t_ab3b255a).
         if is_open_loop(&throughs, points) {
+            continue;
+        }
+        if q.depth.is_none() && stepped_mouth(&ops, points) {
             continue;
         }
         match circle_of(points) {
@@ -8814,11 +8810,13 @@ fn level_finish_row(
     s: &Session,
     job: &CamJob,
     body: &solidcraft_doc::ModelBody,
-    face_index: usize,
+    face: &FaceArea,
+    part: Option<&cam_verify::Target>,
+    resolved: &Region,
     depth: f64,
     area_mm2: f64,
     outer_loops: &[u64],
-    level_surface: f64,
+    members: &[u64],
     stock: &mut StockModel,
     ops: &mut Vec<PlanOp>,
     warnings: &mut Vec<String>,
@@ -8826,13 +8824,15 @@ fn level_finish_row(
     site: u8,
     rough: &JobTool,
     kept: &Region,
-    already_swept: Option<&Region>,
     cmd: &'static str,
 ) {
+    let face_index = face.index;
     let dbg = std::env::var_os("SC_CAM_LEVEL_DEBUG").is_some();
     let t_finish = std::time::Instant::now();
     let t_missed = std::time::Instant::now();
-    let mut remaining = level_remaining_after_swept(&level_unreachable(kept, rough.tool.diameter / 2.0), already_swept);
+    let swept = stock_open_below(job.stock_envelope(), kept, stock, depth);
+    let missed = if members.is_empty() { level_unreachable(kept, rough.tool.diameter / 2.0) } else { kept.clone() };
+    let mut remaining = level_remaining_after_swept(&missed, swept.as_ref());
     let missed_ms = t_missed.elapsed().as_secs_f64() * 1000.0;
     // **More than one narrower mill may be owed.** A level over a relief is frequently a ladder of
     // widths — the E13g lid's bowl rim is 1.07 mm across in most places and wider at its bulges —
@@ -8916,6 +8916,7 @@ fn level_finish_row(
             id: format!("plan-{}-rest", ops.len() + 1),
             op: "rest".to_string(),
             face: Some(face_index as u64),
+            member_faces: members.to_vec(),
             tool: Some(tool.number),
             reference_tool: Some(last.number),
             depth: Some(depth),
@@ -8923,7 +8924,13 @@ fn level_finish_row(
             ..CamOperation::default()
         };
         let t_measure = std::time::Instant::now();
-        let measured = measure_on(s, job, &spec, Some(stock), site, cmd);
+        let measured = if members.is_empty() {
+            measure_on(s, job, &spec, Some(stock), site, cmd)
+        } else if ops.iter().any(|row| crate::cmd::cam_rest::is_level_reference(&spec, &row.spec)) {
+            measure_level(job, &spec, stock, face, resolved, part, cmd)
+        } else {
+            Err(bad(cmd, "missing prior stepped pocket or rest pass"))
+        };
         let measure_ms = t_measure.elapsed().as_secs_f64() * 1000.0;
         if dbg {
             eprintln!("  candidate face {face_index} T{} rest measured in {measure_ms:.0} ms", tool.number);
@@ -9028,6 +9035,7 @@ fn level_finish_row(
         id: format!("plan-{}-rest", ops.len() + 1),
         op: "rest".to_string(),
         face: Some(face_index as u64),
+        member_faces: members.to_vec(),
         tool: Some(tool.number),
         reference_tool: Some(last.number),
         depth: Some(depth),
@@ -9043,7 +9051,7 @@ fn level_finish_row(
             alternatives: Vec::new(),
             state: state_of(job, &spec),
             spec,
-            surface: level_surface,
+            surface: stock.highest_surface_in(&m.region),
             tool_source: "plan",
             tool_name: tool.name.clone(),
             tool_diameter: tool.tool.diameter,
@@ -9063,7 +9071,7 @@ fn level_finish_row(
             finishes: None,
             coverage: m.coverage.clone(),
             motion: m.motion.clone(),
-            target: Target::Level { face: face_index as u64, area: area_mm2, depth, loops: outer_loops.to_vec() },
+            target: Target::Level { face: face_index as u64, area: area_mm2, depth, loops: outer_loops.to_vec(), planned: m.region, estimate: None },
         },
     );
         // **The row is in the plan; ask the world narrower again.** What this cutter could not enter
@@ -9071,8 +9079,92 @@ fn level_finish_row(
         rows += 1;
         last = tool;
         ceiling = tool.tool.diameter;
-        remaining = after_region;
+        let target = if members.is_empty() { &after_region } else { kept };
+        let swept = stock_open_below(job.stock_envelope(), target, stock, depth);
+        remaining = level_remaining_after_swept(target, swept.as_ref());
     }
+}
+
+/// The rim's own loop must not create a second blind pocket across the
+/// steps (including any post the cumulative floor deliberately left out).
+fn stepped_mouth(ops: &[PlanOp], ring: &[P2]) -> bool {
+    let mouth = Region::new(vec![ring.to_vec()]);
+    ops.iter().any(|op| {
+        if op.spec.member_faces.is_empty() || op.spec.op != "pocket" {
+            return false;
+        }
+        let Target::Level { planned, .. } = &op.target else { return false };
+        planned.loops().iter().enumerate().any(|(i, boundary)| {
+            if planned.is_hole(i) {
+                return false;
+            }
+            let outline = Region::new(vec![boundary.clone()]);
+            (outline.area() - mouth.area()).abs() <= 1e-6 && mouth.difference_unsimplified(&outline).is_ok_and(|d| d.is_empty())
+        })
+    })
+}
+
+/// One row per connected component that has a floor at the current depth.
+/// A deeper patch can join multiple coplanar shelves. It remains eligible for
+/// its own pass, but that pass cannot use the shallower shelves as a bridge.
+struct FloorGroup {
+    anchor: usize,
+    members: Vec<u64>,
+    peers: Vec<usize>,
+}
+
+fn floor_groups(
+    faces: &[FaceArea],
+    body: &ModelBody,
+    frame: &StockFrame,
+    surface: Option<&PartSurface>,
+    links: &crate::cmd::cam::plan::StepLinks,
+) -> Vec<FloorGroup> {
+    use crate::cmd::cam::plan::{FLOOR_EPS, accessible_floor};
+    let mut edges = vec![Vec::new(); faces.len()];
+    if let Some(surface) = surface {
+        let mut usable = vec![None; faces.len()];
+        for (i, a) in faces.iter().enumerate() {
+            for (j, b) in faces[..i].iter().enumerate() {
+                if links.adjacent(a, b)
+                    && *usable[i].get_or_insert_with(|| accessible_floor(body, frame, a, surface))
+                    && *usable[j].get_or_insert_with(|| accessible_floor(body, frame, b, surface))
+                {
+                    edges[i].push(j);
+                    edges[j].push(i);
+                }
+            }
+        }
+    }
+    let mut groups = Vec::new();
+    let mut emitted = vec![false; faces.len()];
+    for (i, anchor) in faces.iter().enumerate() {
+        if emitted[i] {
+            continue;
+        }
+        let mut stack = vec![i];
+        let mut seen = std::collections::BTreeSet::new();
+        let mut members = Vec::new();
+        let mut peers = Vec::new();
+        while let Some(j) = stack.pop() {
+            if !seen.insert(j) || faces[j].z > anchor.z + FLOOR_EPS {
+                continue;
+            }
+            if !edges[i].is_empty() {
+                members.push(faces[j].index as u64);
+            }
+            if (faces[j].z - anchor.z).abs() <= FLOOR_EPS {
+                emitted[j] = true;
+                if i != j {
+                    peers.push(j);
+                }
+            }
+            stack.extend(edges[j].iter().copied());
+        }
+        members.sort_unstable();
+        groups.push(FloorGroup { anchor: i, members, peers });
+    }
+    groups
 }
 
 /// The blank the machined face does not reach, cleared level by level.
@@ -9092,12 +9184,9 @@ fn level_finish_row(
 /// it, so it is a level of its own (t_537aa27c, where treating it as the rim's own ground posted
 /// 6.30 mm of standing stock over the bowl).
 ///
-/// Each level is cleared with a pocket on **its own face**, which is the only way to cut a surface
-/// that is not the job's: the depth is measured from the top of the stock either way, so planning a
-/// level against the job's face would look right on the row and cut the wrong surface in the
-/// program. Round holes in a level are drilled to their own floors for the same reason a pocket
-/// cannot take them — a pocket clears the area its outer loop encloses and leaves its holes
-/// standing, and here a hole is a hole in the part, not an opening to finish.
+/// Each row keeps a face as its absolute floor anchor. Connected floors at or
+/// below it supply the cutting area. Holes remain attached to their original
+/// face and are handled after all levels have advanced the stock.
 fn blank_levels(
     s: &Session,
     job: &CamJob,
@@ -9214,21 +9303,10 @@ fn blank_levels(
     // What was detected, kept aside: every branch below must leave an entry for each of these
     // levels, and the pass after the loop proves it did.
     let detected = levels.clone();
-    // Ground already swept on each level depth (within `LEVEL_SAME_MM`) by earlier rows in this
-    // setup, so `level_finish_row` discounts leftovers already cleared before offering a second row.
-    const LEVEL_SAME_MM: f64 = 0.05;
-    let mut level_swept: Vec<(f64, Region)> = Vec::new();
+    let mut floors = Vec::new();
+    let mut mouth_floors = std::collections::BTreeSet::new();
     for (index, z) in levels {
-        // **A clock over the whole level**, printed with `SC_CAM_LEVEL_DEBUG`. The blank-level walk
-        // is where a plan of a real relief spends its minutes, and once a level costs thousands of
-        // seconds there is nothing in the reply that says so: the stage line only brackets the whole
-        // walk. Each segment below adds to these accumulators so one line per level names the part
-        // of it that is expensive instead of leaving the next reader a hang.
         let t_level = std::time::Instant::now();
-        let mut room_ms = 0.0_f64;
-        let mut room_calls = 0_usize;
-        let mut measure_ms = 0.0_f64;
-        let mut measures = 0_usize;
         if dbg_levels {
             eprintln!("LEVEL-AT {} ms start face {index}", t_blanks.elapsed().as_millis());
         }
@@ -9463,7 +9541,12 @@ fn blank_levels(
                         })
                 })
             });
-        if enclosed(&face.outer, &job.outer) && (!in_face_hole || level_is_face_hole) {
+        // A tiny well can occupy less than five percent of a mouth. Defer
+        // this heuristic until we know whether the floor joins another step.
+        if level_is_face_hole {
+            mouth_floors.insert(index);
+        }
+        if enclosed(&face.outer, &job.outer) && !in_face_hole {
             // What changes for the level that *is* the face's own ground is that it is no longer
             // *invisible*. A recess the face's pockets do reach is `covered`; if the height field
             // later shows material standing there, `cam.verify` says so about a level the plan
@@ -9494,7 +9577,32 @@ fn blank_levels(
             });
             continue;
         }
-        let (_, inner) = face.region.max_inscribed_point().unwrap_or((P2::ORIGIN, 0.0));
+        floors.push(face);
+    }
+
+    // Resolve every group before emitting its row. FaceArea.z is the stock-frame
+    // plane height, so descending Z gives increasing absolute depth.
+    floors.sort_by(|a, b| b.z.total_cmp(&a.z).then(a.index.cmp(&b.index)));
+    let links = crate::cmd::cam::plan::StepLinks::new(body, &job.frame);
+    let groups = floor_groups(&floors, body, &job.frame, surface, &links);
+    for group in &groups {
+        let face = &floors[group.anchor];
+        let (index, z) = (face.index, face.z);
+        if group.members.is_empty() && mouth_floors.contains(&index) {
+            ledger.push(PlanLevel {
+                face: index,
+                z,
+                area_mm2: face.region.area().abs(),
+                state: "covered",
+                operation: None,
+                why: Some(format!("the pocket on face {} owns this opening and its floor", job.face)),
+            });
+            continue;
+        }
+        let depth = -z;
+        let t_level = std::time::Instant::now();
+        let (mut room_ms, mut room_calls) = (0.0_f64, 0_usize);
+        let (mut measure_ms, mut measures) = (0.0_f64, 0_usize);
         let outer_loops: Vec<u64> = (0..face.loops.len())
             .filter(|i| !face.loops.is_hole(*i) && face.loops.depth(*i) == 0)
             .map(|i| i as u64 + 1)
@@ -9503,6 +9611,7 @@ fn blank_levels(
             id: format!("plan-{}-pocket", ops.len() + 1),
             op: "pocket".to_string(),
             face: Some(index as u64),
+            member_faces: group.members.clone(),
             depth: Some(depth),
             // **The setup this row belongs to.** `measure_on` re-plans the row from this spec, and
             // a spec that does not say which setup it is resolves its face on the *world* body:
@@ -9511,31 +9620,33 @@ fn blank_levels(
             setup: site,
             ..CamOperation::default()
         };
-        // The widest mounted mill that has room, measured through the planner itself: a level is
-        // only proposed with a cutter that can actually be planned on that face.
-        let mut chosen: Option<(&JobTool, Measured)> = None;
-        let mut priced: Option<(&JobTool, Work)> = None;
-        let mut refusals: Vec<String> = Vec::new();
-        // **The room a cutter of this radius really has on this level.** The level's own polygon is
-        // a height-field reading, not a machining statement; `level_room` is the planner's own reading
-        // of what a level clear may stand in — the level's loop, or the ground beside it that stands
-        // at or below the same floor, grown by the cutter's reach (see `level_apron` in `cam::plan`).
-        // Asking it **before** refusing a mill is what lets a fin a millimetre wide be cut at all:
-        // this part's levels at −9.15 and −11.35 mm are exactly that, and the planner used to skip
-        // them because only their own polygon was measured, while the disc has lower ground on both
-        // sides to ride in. Only consulted when the level's own half-width is too small, so a level
-        // that can hold the cutter is decided by the old arithmetic exactly as it always was.
-        // **The face this row will be measured on when it is accepted, not a second reading of it.**
-        // `cam.plan.accept` rebuilds a level row's region from `spec.face` through the same
-        // resolution `cam.toolpath.add` uses; the planner's enumeration reading (`face`) fills a
-        // through-mouth differently, and the two disagreed by exactly one Ø10 mouth (1884.95 mm²
-        // against 1963.48 mm²) on the twin-sided fixture — a plan and a program over different
-        // ground. Resolving the face here through `cam::plan::face_area_of` makes the row's region
-        // the same one accept will build (t_67e2f95c).
-        let accepted_face = crate::cmd::cam::face_area_of(s, job, &probe, cmd).ok().flatten();
-        let level_cleared = cleared_elsewhere(s, job, &probe, accepted_face.as_ref().or(Some(&face)), Some(&*stock), cmd)
-            .map(|c| c.region)
-            .unwrap_or_else(|| face.region.clone());
+        let resolved = if group.members.is_empty() {
+            cleared_elsewhere(s, job, &probe, Some(face), Some(stock), cmd)
+        } else {
+            let regions =
+                floors.iter().filter(|f| group.members.binary_search(&(f.index as u64)).is_ok()).map(|f| (f.index, f.region.clone())).collect();
+            crate::cmd::cam::plan::union_floors(regions, &links)
+                .map(|region| Some(crate::cmd::cam::plan::Cleared { region, from_leftover: false }))
+                .map_err(|why| bad(cmd, why))
+        };
+        let level_cleared = match resolved {
+            Ok(Some(c)) => c.region,
+            Ok(None) => face.region.clone(),
+            Err(e) => {
+                let (skip, entry, warning) = unreadable_face_refusal(index, z, face.region.area().abs(), &e.to_string());
+                warnings.push(warning);
+                ledger.push(entry);
+                skipped.push(skip);
+                continue;
+            }
+        };
+        let stepped = !probe.member_faces.is_empty();
+        if stepped && dbg_levels {
+            eprintln!("STEP-UNION face {index} z {z:.6} members {:?} area {:.6} mm2", group.members, level_cleared.area().abs());
+        }
+        let ground = if stepped { &level_cleared } else { &face.region };
+        let area_mm2 = ground.area().abs();
+        let inner = ground.max_inscribed_point().map_or(0.0, |(_, r)| r);
         let read_ms = t_level.elapsed().as_secs_f64() * 1000.0;
         if dbg_levels {
             eprintln!(
@@ -9549,7 +9660,9 @@ fn blank_levels(
         // already taken to this level's own floor. If that leaves nothing of a face that really has
         // ground, every pass a row would make is travel through air: the level is reported, naming
         // the row that opened it, rather than planned at full depth.
-        if level_cleared.area().abs() < 1.0 && area_mm2 >= 1.0 && state_of(job, &probe) != "present" {
+        if (level_cleared.area().abs() < 1.0 && area_mm2 >= 1.0 || stepped && stock.highest_surface_in(ground) <= z)
+            && state_of(job, &probe) != "present"
+        {
             let at = face.region.max_inscribed_point().map(|(a, _)| a).unwrap_or(P2::ORIGIN);
             let opener = ops.iter().rev().find(|o| target_reaches(job, setup_body, &o.target, at)).map(|o| format!("`{}`", o.spec.id));
             let stood = stock.depth_at(at.x, at.y);
@@ -9587,6 +9700,10 @@ fn blank_levels(
         // is held here across the radii and the finish row reuses the room the same radius already
         // read. `rooms` keeps the whole `LevelRoom`, not only the two numbers, so nothing the plan
         // needs is thrown away and read a second time.
+        let mut chosen: Option<(&JobTool, Measured)> = None;
+        let mut priced: Option<(&JobTool, Work)> = None;
+        let mut refusals = Vec::new();
+        let travel = if stepped { (depth + stock.highest_surface_in(&level_cleared)).max(0.0) } else { depth };
         let mut stand_cache: Option<StandingAbove> = None;
         let mut rooms: Vec<(f64, Option<LevelRoom>)> = Vec::new();
         let mut room_of = |radius: f64, rooms: &mut Vec<(f64, Option<LevelRoom>)>| -> Option<(f64, f64)> {
@@ -9632,7 +9749,7 @@ fn blank_levels(
         for tool in flat_mills_widest_first(job) {
             let radius = tool.tool.diameter / 2.0;
             let (inner, area_here) = if tool.tool.diameter > 2.0 * inner + 1e-9 {
-                match room_of(radius, &mut rooms) {
+                match if stepped { None } else { room_of(radius, &mut rooms) } {
                     Some((half, area)) => (half, area),
                     None => {
                         // **A level whose own ground is a sliver has no coded room in it.** Quoting
@@ -9659,7 +9776,7 @@ fn blank_levels(
             } else {
                 (inner, area_mm2)
             };
-            let work = pocket_work(area_here, inner, tool.tool.diameter, &tool.settings, depth);
+            let work = pocket_work(area_here, inner, tool.tool.diameter, &tool.settings, travel);
             // Over the planning budget: priced, not dropped — the same bargain the face's own
             // pockets get, and the path is made when the operator accepts the row.
             //
@@ -9695,12 +9812,48 @@ fn blank_levels(
             // reach (t_ab3b255a: the E13g lid's carried side, whose level rows would otherwise leave
             // that setup with no plan at all).
             if !work.fits(inner) {
+                // A price alone cannot resolve a partial roof. Before banking
+                // any clearance there, test the proposed stepover against the
+                // same part map and chord walk used for a contour crossing a
+                // step. A centre ray alone can miss a lip at the far rim.
+                if !stepped
+                    && surface.is_some_and(|mesh| mesh.over_floor(face))
+                    && let Some(target) = part.as_ref()
+                {
+                    let spec = CamOperation {
+                        tool: Some(tool.number),
+                        cut: solidcraft_doc::cam::CamOverrides {
+                            stepover: work.within_budget_stepover(inner, tool.tool.diameter),
+                            ..Default::default()
+                        },
+                        ..probe.clone()
+                    };
+                    match plan_proposed_on_face(s, job, &spec, Some(stock), cmd) {
+                        Ok((path, _)) => {
+                            if let Some(hit) = crate::cmd::cam::plan::contour_crosses_a_step(&path, tool, target, radius) {
+                                refusals.push(format!(
+                                    "T{} crosses material over face {index} at ({:.2}, {:.2}), {:.2} mm below the part surface at z = {:.2} mm",
+                                    tool.number, hit.at[0], hit.at[1], hit.into, hit.surface
+                                ));
+                                continue;
+                            }
+                        }
+                        Err(e) => {
+                            refusals.push(format!("T{}: {e}", tool.number));
+                            continue;
+                        }
+                    }
+                }
                 priced = Some((tool, work));
                 break;
             }
             let spec = CamOperation { tool: Some(tool.number), ..probe.clone() };
             let t_measure = std::time::Instant::now();
-            let measured = measure_on(s, job, &spec, Some(stock), site, cmd);
+            let measured = if stepped {
+                measure_level(job, &spec, stock, face, &level_cleared, part.as_ref(), cmd)
+            } else {
+                measure_on(s, job, &spec, Some(stock), site, cmd)
+            };
             measure_ms += t_measure.elapsed().as_secs_f64() * 1000.0;
             measures += 1;
             match measured {
@@ -9741,13 +9894,27 @@ fn blank_levels(
                 Err(e) => refusals.push(format!("T{}: {e}", tool.number)),
             }
         }
-        let level = Target::Level { face: index as u64, area: area_mm2, depth, loops: outer_loops.clone() };
-        // **What the flip left over this level, and the surface it is measured from.** A carried
-        // setup's level is a face of the block the previous setup finished: the number below is
-        // measured from the face the flip leaves on top, and the material over it is what setup A
-        // did not take from the other side. Both go on the row, because a level's depth is the one
-        // number on a two-setup job that looks the same whether the stock was carried or invented.
-        let level_surface = if stock.carried() { stock.highest_surface_in(&face.region) } else { 0.0 };
+        let mut planned = chosen.as_ref().map_or_else(|| level_cleared.clone(), |(_, m)| m.region.clone());
+        let mut estimate = None;
+        if chosen.is_none()
+            && let Some((tool, _)) = &priced
+        {
+            let radius = tool.tool.radius();
+            let env = crate::cmd::cam::plan::envelope_of(tool, &job.machine);
+            match crate::cmd::cam_keepout::clip(&planned, &job.keepouts, &env, depth, radius) {
+                Ok((usable, _)) if !usable.is_empty() => {
+                    planned = usable;
+                    let opening = planned.erode(radius).inflate(radius);
+                    estimate = opening.intersection_unsimplified(&planned).ok();
+                }
+                _ => {
+                    refusals.push(format!("T{}: the keep-outs leave no usable pocket on this level", tool.number));
+                    priced = None;
+                }
+            }
+        }
+        let level_surface = stock.highest_surface_in(&planned);
+        let level = Target::Level { face: index as u64, area: area_mm2, depth, loops: outer_loops.clone(), planned: planned.clone(), estimate };
         let level_note = match stock.origin() {
             crate::cmd::cam_stock::StockOrigin::Carried { setup, .. } if stock.carried() => {
                 let before_level = char::from(b'a' + *setup);
@@ -9758,46 +9925,7 @@ fn blank_levels(
             }
             _ => String::new(),
         };
-        let finish_radius = chosen
-            .as_ref()
-            .map(|(t, _)| t.tool.diameter)
-            .or_else(|| priced.as_ref().map(|(t, _)| t.tool.diameter))
-            .map_or(0.0, |d| d / 2.0);
-        // **What the first row really cuts**, so the second row's leftover is read off that and not
-        // off the level's whole loop: the room the planner will give the row, with the ground
-        // standing above the floor taken out (`level_room`). A leftover read off the unclipped loop
-        // charges the row for ground it was never allowed to cut, and the second pass is then either
-        // refused or sent after material the step itself holds.
-        // **The room the finish pass plans over, from the reading already made for that cutter.**
-        // The chosen row's own radius was asked for a few lines above; asking `level_room` again
-        // re-read the ground, the apron and the ring set — the same answer at the price of a second
-        // sweep. The cached `LevelRoom` for that radius is exactly what the finish row needs.
-        let t_finish_room = std::time::Instant::now();
-        let cached_finish = rooms
-            .iter()
-            .find(|(r, _)| (*r - finish_radius).abs() <= 1e-9)
-            .and_then(|(_, room)| room.as_ref());
-        let finish_kept = match cached_finish {
-            Some(lr) => lr.room.clone(),
-            None => match part.as_ref().filter(|_| finish_radius > 0.0) {
-                Some(p) => level_room(job.stock.size, &level_cleared, p, -depth, finish_radius).map_or_else(|| face.region.clone(), |lr| lr.room),
-                None => face.region.clone(),
-            },
-        };
-        // **The level's own ground, for a refusal that has to say why no mill can enter it.** The
-        // *room* above is the level plus the air beside it the pass may swing over, and `kept` is
-        // the same reading with the ground above the floor taken out — but both are read off
-        // `level_cleared`, which deliberately refills the voids a face surrounds (a lid's ring is a
-        // disc there), so a width measured across them describes air and is useless here. The
-        // level's own enumerated region is the material that actually stands at this floor, and it
-        // is the area the skip's sentence quotes, so it is what the operator can go and measure.
-        let shown_ground = face.region.clone();
-        let finish_room_ms = t_finish_room.elapsed().as_secs_f64() * 1000.0;
-        // **Every mill's row was already asked this question, so `chosen` is a row that clears the
-        // part.** The plunge-through-a-roof and the flank-into-a-wall readings (`row_cuts_kept_material`)
-        // are applied inside the chooser above, where a mill that collides hands the level to the
-        // next one down instead of declining it; what the chooser cannot settle — a level no mill may
-        // enter at all — falls through to the refusal below with the collisions already in `refusals`.
+        let shown_ground = ground.clone();
         match (chosen, priced) {
             (Some((tool, m)), _) => {
                 let spec = CamOperation { tool: Some(tool.number), ..probe };
@@ -9833,46 +9961,33 @@ fn blank_levels(
                 // region the row really cuts (`m.region`, the face with the standing ground taken
                 // out) is what the leftover is read from, so this cannot disagree with the row
                 // ahead about what it left.
-                let prior_swept = level_swept
-                    .iter()
-                    .find(|(d, _)| (*d - depth).abs() <= LEVEL_SAME_MM)
-                    .map(|(_, r)| r);
                 level_finish_row(
                     s,
                     job,
                     body,
-                    index,
+                    face,
+                    part.as_ref(),
+                    &level_cleared,
                     depth,
                     area_mm2,
                     &outer_loops,
-                    level_surface,
+                    &group.members,
                     stock,
                     ops,
                     warnings,
                     skipped,
                     site,
                     tool,
-                    &finish_kept,
-                    prior_swept,
+                    &m.region,
                     cmd,
                 );
-                let swept_now = finish_kept.erode(tool.tool.diameter / 2.0).inflate(tool.tool.diameter / 2.0);
-                if !swept_now.is_empty() {
-                    if let Some((_, existing)) = level_swept.iter_mut().find(|(d, _)| (*d - depth).abs() <= LEVEL_SAME_MM) {
-                        if let Ok(u) = existing.union(&swept_now) {
-                            *existing = u;
-                        }
-                    } else {
-                        level_swept.push((depth, swept_now));
-                    }
-                }
                 ledger.push(level_row(index, z, area_mm2, op_state, op_id));
             }
             (None, Some((tool, work))) => {
                 let coarser = work.within_budget_stepover(inner, tool.tool.diameter);
                 let stepover = coarser.unwrap_or(work.stepover);
                 let settings = Settings { stepover, ..tool.settings };
-                let settled = pocket_work(area_mm2, inner, tool.tool.diameter, &settings, depth);
+                let settled = pocket_work(area_mm2, inner, tool.tool.diameter, &settings, travel);
                 let take = match coarser {
                     Some(s) => format!(
                         "the plan proposes a {s:.2} mm step ({:.0} % of the cutter) — {} — and generates the path when you accept the row",
@@ -9928,47 +10043,7 @@ fn blank_levels(
                 motion: Vec::new(),
                     target: level,
                 });
-                // **The level's second row, also when its first was only priced.** A level whose
-                // path is not built until acceptance has no `m.region` to read the leftover from,
-                // but its own face's region is the same ground: the ground standing above the floor
-                // is not part of the face at all (§`take_target`'s `Level` arm reads the same area),
-                // so the leftover a wider cutter cannot enter is read here exactly as it is for a
-                // measured row. Without this, every level big enough to be priced from geometry —
-                // which is every level a real part has — was silently exempt from the check, and
-                // the passage under its cutter stayed standing.
-                let prior_swept = level_swept
-                    .iter()
-                    .find(|(d, _)| (*d - depth).abs() <= LEVEL_SAME_MM)
-                    .map(|(_, r)| r);
-                level_finish_row(
-                    s,
-                    job,
-                    body,
-                    index,
-                    depth,
-                    area_mm2,
-                    &outer_loops,
-                    level_surface,
-                    stock,
-                    ops,
-                    warnings,
-                    skipped,
-                    site,
-                    tool,
-                    &finish_kept,
-                    prior_swept,
-                    cmd,
-                );
-                let swept_now = finish_kept.erode(tool.tool.diameter / 2.0).inflate(tool.tool.diameter / 2.0);
-                if !swept_now.is_empty() {
-                    if let Some((_, existing)) = level_swept.iter_mut().find(|(d, _)| (*d - depth).abs() <= LEVEL_SAME_MM) {
-                        if let Ok(u) = existing.union(&swept_now) {
-                            *existing = u;
-                        }
-                    } else {
-                        level_swept.push((depth, swept_now));
-                    }
-                }
+                level_finish_row(s, job, body, face, part.as_ref(), &level_cleared, depth, area_mm2, &outer_loops, &group.members, stock, ops, warnings, skipped, site, tool, &planned, cmd);
                 ledger.push(level_row(index, z, area_mm2, op_state, op_id));
             }
             (None, None) => {
@@ -10017,13 +10092,26 @@ fn blank_levels(
             // rack; `read` scales with the part's face and the stock model beside it.
             eprintln!(
                 "level-clock face {index} z {:.3}: read {read_ms:.0} ms (face+lines+cleared), room {room_ms:.0} ms in {room_calls} call(s), \
-                 measure {measure_ms:.0} ms in {measures} row(s), finish-room {finish_room_ms:.0} ms, total {:.0} ms, area {area_mm2:.2} mm2, rings {}",
+                 measure {measure_ms:.0} ms in {measures} row(s), total {:.0} ms, area {area_mm2:.2} mm2, rings {}",
                 -depth,
                 t_level.elapsed().as_secs_f64() * 1000.0,
                 face.region.loops().len()
             );
         }
         cleared.push((index, z));
+    }
+    // Every coplanar floor keeps its own ledger entry and hole ordinals.
+    for group in &groups {
+        let anchor = &floors[group.anchor];
+        for &i in &group.peers {
+            let peer = &floors[i];
+            if let Some(entry) = ledger.iter().find(|l| l.face == anchor.index).cloned() {
+                ledger.push(PlanLevel { face: peer.index, z: peer.z, area_mm2: peer.region.area().abs(), ..entry });
+            }
+            if cleared.iter().any(|(id, _)| *id == anchor.index) {
+                cleared.push((peer.index, peer.z));
+            }
+        }
     }
     // **Nothing detected leaves the planner unaccounted for.** Every branch above ends in a row
     // (`planned`/`present`), a ledger entry of its own (`covered`, `empty`) or a refusal — so this
@@ -10126,6 +10214,9 @@ fn blank_levels(
         }
         let mut engulfed: Vec<(usize, u64, f64, f64)> = Vec::new();
         for (at, op) in ops.iter().enumerate() {
+            if !op.spec.member_faces.is_empty() {
+                continue;
+            }
             let (index, depth) = match &op.target {
                 Target::Level { face, depth, .. } => (*face, *depth),
                 _ => continue,
@@ -10238,6 +10329,9 @@ fn level_holes(
         }
         let Some(points) = face.loops.loop_at(i) else { continue };
         let Some(hole) = circle_of(points) else { continue };
+        if stepped_mouth(ops, points) {
+            continue;
+        }
         let centre = P2::new(hole.centre.x, hole.centre.y);
         // **A loop bigger than the level it opens in is not a mouth in that level.**
         //
@@ -11794,11 +11888,12 @@ impl PlanOp {
                     ),
                 }
             },
-            Target::Level { face, area, depth, loops } => format!(
+            Target::Level { face, area, depth, loops, .. } => format!(
                 "face {face} is a level of the part {depth:.2} mm below the top of the blank that the machined face's own rows do not \
                  clear — its ground stands where the facing pass and this face's features never go, either outside that face's boundary \
-                 or in a recess the boundary merely surrounds — so the blank is cleared down to it across {area:.0} mm² ({}) with {tool}",
-                if loops.len() == 1 { format!("loop {}", loops.first().copied().unwrap_or(0)) } else { format!("{} outer loops", loops.len()) }
+                 or in a recess the boundary merely surrounds — so the blank is cleared down to it across {area:.0} mm² ({}) with {tool}{}",
+                if loops.len() == 1 { format!("loop {}", loops.first().copied().unwrap_or(0)) } else { format!("{} outer loops", loops.len()) },
+                self.surface_clause(*depth)
             ),
         };
         format!("{sentence}.")
@@ -11836,6 +11931,22 @@ fn measure_on(s: &Session, job: &CamJob, spec: &CamOperation, stock: Option<&Sto
     let (operation, placement) = plan_proposed_on_face(s, job, &aimed, stock, cmd)?;
     let tool = spec.tool.and_then(|n| job.tools.iter().find(|t| t.number == n));
     Ok(numbers_of(job, &operation, &placement, tool, map_cell_of(stock)))
+}
+
+/// Discovery already read and checked all members on this setup. Only
+/// cutter-dependent fitting and live stock change between measurements.
+fn measure_level(
+    job: &CamJob,
+    spec: &CamOperation,
+    stock: &StockModel,
+    face: &FaceArea,
+    region: &Region,
+    part: Option<&cam_verify::Target>,
+    cmd: &'static str,
+) -> Result<Measured> {
+    let clear = crate::cmd::cam::plan::Cleared { region: region.clone(), from_leftover: false };
+    let (op, place) = crate::cmd::cam::plan::plan_operation(job, spec, Some(face), Some(&clear), part, Some(stock), None, cmd)?;
+    Ok(numbers_of(job, &op, &place, job.tool_for(spec.tool), map_cell_of(Some(stock))))
 }
 
 fn numbers_of(job: &CamJob, operation: &Operation, placement: &OpPlacement, tool: Option<&JobTool>, map_cell: f64) -> Measured {
@@ -11883,7 +11994,7 @@ fn numbers_of(job: &CamJob, operation: &Operation, placement: &OpPlacement, tool
             })
             .collect(),
         area: placement.region.area,
-        region: placement.area.clone(),
+        region: if placement.planned.is_empty() { placement.area.clone() } else { placement.planned.clone() },
         coverage,
         motion: operation.segments.clone(),
     }
@@ -13153,6 +13264,11 @@ fn spec_covered_by_with_stock(
 /// `pinned_for_stage`, `keep_mounted`, and `propose_auto_deburr` so 0.10 mm quantized `op_key`
 /// buckets are NEVER treated as geometric equality on sub-0.10 mm displaced polygons/holes/paths!
 pub(crate) fn specs_geometry_equal(a: &CamOperation, b: &CamOperation) -> bool {
+    if a.member_faces != b.member_faces
+        || ((a.op.eq_ignore_ascii_case("rest") || b.op.eq_ignore_ascii_case("rest")) && (a.tool, a.reference_tool) != (b.tool, b.reference_tool))
+    {
+        return false;
+    }
     let a_col = a.region.as_ref().is_some_and(|r| r.column);
     let b_col = b.region.as_ref().is_some_and(|r| r.column);
     if a_col != b_col {
@@ -13342,7 +13458,7 @@ fn canonical_rim_signature(rim: &[[f64; 2]]) -> String {
     out
 }
 
-fn op_key(spec: &CamOperation) -> (u8, String, Option<u64>, Vec<u64>, String) {
+pub(crate) fn op_key(spec: &CamOperation) -> (u8, String, Option<u64>, Vec<u64>, String) {
     // **The form of the region is part of the feature.** A `contour` round the part's own ring and a
     // `contour` round the whole face both name no loops, and they are not the same cut: without a
     // word for the silhouette here, accepting a release row would tell the planner the face was
@@ -13402,6 +13518,8 @@ fn op_key(spec: &CamOperation) -> (u8, String, Option<u64>, Vec<u64>, String) {
         ),
         _ => String::new(),
     };
+    let members = if spec.member_faces.is_empty() { String::new() } else { format!(":members={:?}", spec.member_faces) };
+    let rest_tools = if op_lc == "rest" { format!(":rest={:?}/{:?}", spec.tool, spec.reference_tool) } else { String::new() };
     let col_sig = if spec.region.as_ref().is_some_and(|r| r.column) { ":col=1" } else { "" };
     let path_sig = if !spec.path.is_empty() {
         let mut s = String::from(":path=");
@@ -13431,7 +13549,7 @@ fn op_key(spec: &CamOperation) -> (u8, String, Option<u64>, Vec<u64>, String) {
         spec.face,
         spec.region.as_ref().map(|r| r.loops.clone()).unwrap_or_default(),
         format!(
-            "{}{form}{col_sig}{side_sig}{holes_sig}{path_sig}{}{}",
+            "{}{form}{members}{rest_tools}{col_sig}{side_sig}{holes_sig}{path_sig}{}{}",
             spec.hole_diameter.map_or_else(String::new, |d| format!("{d:.4}")),
             if !spec.edge_targets.is_empty() {
                 let mut sigs: Vec<String> = spec
@@ -13791,6 +13909,22 @@ pub(crate) struct PartSurface {
 }
 
 impl PartSurface {
+    /// Veto any roof above an otherwise eligible planar patch. Use the same
+    /// open-interior test as attachment, so a vertical wall on the rim is fine.
+    pub(crate) fn over_floor(&self, face: &FaceArea) -> bool {
+        self.triangles.iter().any(|t| {
+            if t.iter().all(|p| p[2] <= face.z + crate::cmd::cam::plan::FLOOR_EPS) {
+                return false;
+            }
+            let [a, b, c] = t.map(|p| [p[0], p[1]]);
+            // Above an exposed up-facing floor, any obstructing solid
+            // must first present an underside. Top caps and upright walls
+            // can overlap the neighbouring rim just from chord error.
+            let nz = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            nz < -1e-10 && crate::cmd::cam::job::tri_overlaps_region_interior_f64(a, b, c, &face.region)
+        })
+    }
+
     /// The part as a setup sees it: the body the setup's operations are planned against — the
     /// world's copy for side A, the turned-over part for side B — read into the job's own frame.
     /// Reading the *job's* body for a side-B plan would give the floors of the face that is now
@@ -13816,6 +13950,10 @@ impl PartSurface {
             .body
             .mesh(&solidcraft_kernel::MeshTolerance::chord(tol))
             .map_err(|e| format!("the body could not be triangulated: {e:?}"))?;
+        Self::from_mesh(&mesh, job, tol)
+    }
+
+    pub(crate) fn from_mesh(mesh: &solidcraft_geom::Mesh, job: &CamJob, tol: f64) -> std::result::Result<Self, String> {
         let centre = job.frame.centre;
         let top = job.frame.top;
         let mut triangles: Vec<[[f64; 3]; 3]> = Vec::with_capacity(mesh.triangles.len());
