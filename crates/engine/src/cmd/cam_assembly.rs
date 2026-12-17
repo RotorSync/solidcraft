@@ -154,6 +154,8 @@ impl Default for Geometry {
 pub struct ToolAssembly {
     geometry: Geometry,
     sections: Vec<Section>,
+    // Indexed by Section::body, in first occurrence order of distinct names.
+    body_slots: Vec<usize>,
     /// The machine's measured nose and holder, when the job's profile has one: what gives the
     /// holder sections above their own names and shapes.
     holder: Option<Holder>,
@@ -240,9 +242,11 @@ impl ToolAssembly {
     /// 41.6 mm boss behind it. See [`Holder`](crate::machine::Holder).
     pub fn of_held(geometry: Geometry, holder: Option<&Holder>) -> ToolAssembly {
         let sections = sections_of(&geometry, holder);
+        let body_slots = holder.map_or_else(Vec::new, |h| Self::index_bodies(h, &[]));
         ToolAssembly {
             geometry,
             sections,
+            body_slots,
             holder: holder.filter(|h| !h.sections.is_empty()).cloned(),
             shank_clearance: 0.0,
             holder_clearance: 0.0,
@@ -379,61 +383,115 @@ impl ToolAssembly {
     /// holder's is kept per body, so the line names the collar and the boss by their own gaps.
     pub fn clearances(&self, offset: [f64; 2], surface: f64, tip_z: f64, at: [f64; 3]) -> Clearance {
         let mut out = Clearance { shank: None, holder: None, bodies: Vec::new() };
-        for s in &self.sections {
-            if s.part == Part::Flute {
-                continue;
-            }
-            let clearance = self.clearance_of(s.part);
-            let bottom = tip_z + s.z0;
-            let mm = if surface <= bottom {
-                bottom - surface
-            } else {
-                s.gap_at(offset) + clearance
-            };
-            let gap = Gap { mm, surface, at };
-            let slot = if s.part == Part::Holder { &mut out.holder } else { &mut out.shank };
-            if slot.as_ref().is_none_or(|g: &Gap| mm < g.mm) {
-                *slot = Some(gap);
-            }
-            if let Some(body) = s.body {
-                let word = self.body_word(body).unwrap_or("section of the holder").to_string();
-                match out.bodies.iter_mut().find(|b| b.word == word) {
-                    Some(b) if mm < b.gap.mm => b.gap = gap,
-                    Some(_) => {}
-                    None => out.bodies.push(BodyGap { word, gap }),
-                }
-            }
-        }
+        self.enter_and_update(offset, surface, tip_z, at, f64::INFINITY, &mut out);
         out
     }
 
-    /// Zero-allocation in-place merge equivalent to `self.clearances(...)` merged into `seen`.
+    fn index_bodies(holder: &Holder, existing: &[BodyGap]) -> Vec<usize> {
+        let mut names = rustc_hash::FxHashMap::<&str, usize>::default();
+        for (i, b) in existing.iter().enumerate() {
+            names.entry(&b.word).or_insert(i);
+        }
+        let mut next = existing.len();
+        holder.sections.iter().map(|s| {
+            *names.entry(&s.word).or_insert_with(|| {
+                let slot = next;
+                next += 1;
+                slot
+            })
+        }).collect()
+    }
+
+    /// Merge into an existing report, which may contain bodies from another assembly.
     pub fn update_clearances(&self, offset: [f64; 2], surface: f64, tip_z: f64, at: [f64; 3], seen: &mut Clearance) {
+        // The public API can also merge two different tools' reports. Only
+        // that case needs a remap. The verifier never compares body names.
+        if let Some(holder) = &self.holder
+            && self.body_slots.iter().enumerate().any(|(body, &slot)| {
+                seen.bodies.get(slot).is_some_and(|b| holder.sections[body].word != b.word)
+            })
+        {
+            let slots = Self::index_bodies(holder, &seen.bodies);
+            self.measure(offset, surface, tip_z, at, f64::INFINITY, seen, &slots);
+        } else {
+            self.enter_and_update(offset, surface, tip_z, at, f64::INFINITY, seen);
+        }
+    }
+
+    /// A vertical gap that cannot improve any recorded minimum requires
+    /// no scalar work. Use the original subtraction order, including for
+    /// each named body. Material above a bottom still needs its lateral gap.
+    #[inline(always)]
+    pub(super) fn clearance_lanes<S: fearless_simd::Simd>(
+        &self, simd: S, surface: S::f64s, z: S::f64s, seen: Option<&Clearance>,
+    ) -> S::mask64s {
+        use fearless_simd::{SimdBase, SimdFloat};
+        let Some(seen) = seen else { return S::mask64s::splat(simd, -1) };
+        let mut needed = S::mask64s::splat(simd, 0);
         for s in &self.sections {
             if s.part == Part::Flute {
                 continue;
             }
-            let clearance = self.clearance_of(s.part);
+            let part = if s.part == Part::Holder { seen.holder } else { seen.shank };
+            let mut limit = part.map_or(f64::INFINITY, |g| g.mm);
+            if let Some(body) = s.body {
+                let slot = self.body_slots[usize::from(body)];
+                limit = limit.max(seen.bodies[slot].gap.mm);
+            }
+            let bottom = z + s.z0;
+            needed |= !surface.simd_le(bottom) | (bottom - surface).simd_lt(limit);
+        }
+        needed
+    }
+
+    /// The verifier owns one accumulator per tool. Record the first contact in
+    /// section order, but keep walking for the other bodies' clearance minima.
+    #[inline(always)]
+    pub(super) fn enter_and_update(
+        &self, offset: [f64; 2], surface: f64, tip_z: f64, at: [f64; 3], tol: f64, seen: &mut Clearance,
+    ) -> Option<Enter> {
+        self.measure(offset, surface, tip_z, at, tol, seen, &self.body_slots)
+    }
+
+    #[inline(always)]
+    fn measure(
+        &self, offset: [f64; 2], surface: f64, tip_z: f64, at: [f64; 3], tol: f64, seen: &mut Clearance, slots: &[usize],
+    ) -> Option<Enter> {
+        let mut radial = None;
+        let mut first = None;
+        for s in &self.sections {
+            if s.part == Part::Flute {
+                continue;
+            }
             let bottom = tip_z + s.z0;
             let mm = if surface <= bottom {
                 bottom - surface
             } else {
-                s.gap_at(offset) + clearance
+                let lateral = s.gap_with_radius(offset, &mut radial) + self.clearance_of(s.part);
+                if first.is_none() && !(surface <= bottom + tol) && !(lateral >= 0.0) {
+                    first = Some(Enter {
+                        into: surface - bottom, part: s.part, body: s.body,
+                        above: s.z0, bottom, surface, lateral: -lateral,
+                    });
+                }
+                lateral
             };
             let gap = Gap { mm, surface, at };
             let slot = if s.part == Part::Holder { &mut seen.holder } else { &mut seen.shank };
-            if slot.as_ref().is_none_or(|g: &Gap| mm < g.mm) {
+            if slot.is_none_or(|g| mm < g.mm) {
                 *slot = Some(gap);
             }
             if let Some(body) = s.body {
-                let word = self.body_word(body).unwrap_or("section of the holder");
-                match seen.bodies.iter_mut().find(|b| b.word == word) {
-                    Some(b) if mm < b.gap.mm => b.gap = gap,
-                    Some(_) => {}
-                    None => seen.bodies.push(BodyGap { word: word.to_string(), gap }),
+                let i = slots[usize::from(body)];
+                if i == seen.bodies.len() {
+                    let word = self.body_word(body).unwrap_or("section of the holder").to_owned();
+                    seen.bodies.push(BodyGap { word, gap });
+                } else if mm < seen.bodies[i].gap.mm {
+                    seen.bodies[i].gap = gap;
                 }
             }
         }
+        first
     }
 }
 
@@ -581,3 +639,56 @@ fn tip_sections(g: &Geometry, cutter: f64, flute: f64) -> Vec<Section> {
 
 /// The included angle a twist drill has when the library publishes none: ISO 118°.
 const SELF_DRILL_ANGLE: f64 = 118.0;
+
+#[test]
+fn wave8_preindexed_bodies_keep_first_contact_and_equal_minima() {
+    use crate::machine::HolderSection;
+    let section = |word: &str, from: f64, radius: Option<f64>| HolderSection {
+        word: word.to_owned(), from, to: from + 1.0, radius, half: radius.is_none().then_some([3.0, 4.0]),
+        centre: None, drawn: None,
+    };
+    let holder = Holder {
+        sections: vec![section("collar", 0.0, Some(2.0)), section("boss", 1.0, None), section("collar", 2.0, Some(3.0))],
+        ..Holder::default()
+    };
+    let tool = ToolAssembly::of_held(
+        Geometry { cutter: 1.0, shank: 1.0, flute: Some(1.0), overall: Some(2.0), ..Geometry::default() },
+        Some(&holder),
+    ).with_clearances(0.125, 0.25);
+    let mut seen = Clearance { shank: None, holder: None, bodies: Vec::new() };
+    let mut expected = seen.clone();
+    for (step, (x, surface)) in [(0.0, -5.0), (1.5, 0.0), (-1.5, 0.0), (0.0, 0.0), (-0.0, 0.0)].into_iter().enumerate() {
+        let offset = [x, 0.0];
+        let at = [x, step as f64, -6.0];
+        let hit = tool.enter_and_update(offset, surface, -6.0, at, 0.02, &mut seen);
+        assert_eq!(hit, tool.enter(offset, surface, -6.0, 0.02));
+        // Independent section walk with the original name-based reduction.
+        for s in tool.sections().iter().filter(|s| s.part != Part::Flute) {
+            let bottom = at[2] + s.z0;
+            let mm = if surface <= bottom { bottom - surface } else { s.gap_at(offset) + tool.clearance_of(s.part) };
+            let gap = Gap { mm, surface, at };
+            let slot = if s.part == Part::Holder { &mut expected.holder } else { &mut expected.shank };
+            if slot.is_none_or(|old| mm < old.mm) {
+                *slot = Some(gap);
+            }
+            if let Some(body) = s.body {
+                let word = tool.body_word(body).unwrap_or("section of the holder");
+                match expected.bodies.iter_mut().find(|b| b.word == word) {
+                    Some(b) if mm < b.gap.mm => b.gap = gap,
+                    Some(_) => {}
+                    None => expected.bodies.push(BodyGap { word: word.to_owned(), gap }),
+                }
+            }
+        }
+        assert_eq!(seen, expected);
+    }
+    assert_eq!(seen.bodies.len(), 2);
+    assert_eq!(seen.bodies[0].word, "collar");
+    assert_eq!(seen.bodies[0].gap.mm, -2.75);
+    assert_eq!(seen.bodies[0].gap.at[1], 3.0);
+    let mut reordered = tool.clearances([8.0, 0.0], 0.0, -6.0, [0.0; 3]);
+    reordered.bodies.reverse();
+    tool.update_clearances([0.0, 0.0], 0.0, -6.0, [0.0, 3.0, -6.0], &mut reordered);
+    reordered.bodies.reverse();
+    assert_eq!(reordered, seen);
+}

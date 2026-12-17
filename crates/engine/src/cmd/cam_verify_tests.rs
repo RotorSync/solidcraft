@@ -385,7 +385,7 @@ fn a_holding_tab_cut_by_a_later_operation_is_reported() {
     let report = verify(&program, STOCK, 0.2, Some(&target), 24);
     assert_eq!(verification_sweep(&program, None), VerificationSweep::Full);
     let reference = verify_with_sweep(
-        &program, STOCK, 0.2, Some(&target), 24, &Bench::default(), true, None, &[], VerificationSweep::Reference,
+        Level::fallback(), &program, STOCK, 0.2, Some(&target), 24, &Bench::default(), true, None, &[], VerificationSweep::Reference,
     );
     assert_eq!(report.findings, reference.findings);
     let cut: Vec<&Finding> = report.findings.iter().filter(|f| f.kind == "collision").collect();
@@ -3318,7 +3318,7 @@ fn a_pass_is_credited_with_the_corner_of_every_cell_it_entered_and_nothing_wider
 
     // The band the disc clipped: cell centres from just outside the edge out to the corner's reach.
     let clipped = field_with_band(cell, radius, radius + half_diagonal);
-    let (places, cells, _found, note) = uncut_scan(&target, &clipped, STOCK[2], &program, 24, &[]);
+    let (places, cells, _found, note) = uncut_scan(Level::new(), &target, &clipped, STOCK[2], &program, 24, &[]);
     assert!(places.is_empty(), "a band inside the pass's own corner is credited: {places:?}");
     assert_eq!(cells, 0, "no cell is charged");
     let note = note.unwrap_or_else(|| panic!("the check says what it credited"));
@@ -3327,7 +3327,7 @@ fn a_pass_is_credited_with_the_corner_of_every_cell_it_entered_and_nothing_wider
 
     // Three times as wide, and it is material the pass never entered: still a place, still a failure.
     let missed = field_with_band(cell, radius + 4.0 * half_diagonal, radius + 8.0 * half_diagonal);
-    let (places, cells, _found, note) = uncut_scan(&target, &missed, STOCK[2], &program, 24, &[]);
+    let (places, cells, _found, note) = uncut_scan(Level::new(), &target, &missed, STOCK[2], &program, 24, &[]);
     let place = places.first().unwrap_or_else(|| panic!("a band clear of the pass is missed material"));
     assert_eq!(place.severity, "failure", "{place:?}");
     assert!(cells > 3, "the band is charged, cell by cell: {cells}");
@@ -3364,7 +3364,7 @@ fn verification_reports_match_reference_for_plain_and_split_stock() {
             program.tools[0].tip_angle = Some(90.0);
             let mut actual = verify_on_from(&program, STOCK, 0.5, Some(&target), 50, &bench(), true, Some(&start));
             let mut reference = verify_with_sweep(
-                &program, STOCK, 0.5, Some(&target), 50, &bench(), true, Some(&start), &[], VerificationSweep::Reference,
+                Level::fallback(), &program, STOCK, 0.5, Some(&target), 50, &bench(), true, Some(&start), &[], VerificationSweep::Reference,
             );
             assert!(!reference.findings.is_empty());
             actual.ms = 0.0;
@@ -3527,7 +3527,7 @@ fn cam_wave3_partial_cells_before_tabs_change_the_tab_rectangle_even_at_equal_de
     let pad = [0.0, 0.0, -5.0];
     let radius = 3.175;
     assert!(full.sweep_reference(pad, pad, radius, crate::cmd::cam_field::Tip::Flat).is_some());
-    mixed.sweep_verification_depth(pad, pad, radius, crate::cmd::cam_field::Tip::Flat);
+    mixed.sweep_at_level::<true>(fearless_simd::Level::new(), pad, pad, radius, crate::cmd::cam_field::Tip::Flat, 0.0, 1.0);
     assert_eq!(full.depth, mixed.depth);
     assert!(!full.non_disc_intervals.is_empty());
     assert!(mixed.non_disc_intervals.is_empty());
@@ -3671,5 +3671,184 @@ fn wave5_preferred_chip_is_distinct_from_the_rubbing_threshold() {
         let why = &report.findings.iter().find(|f| f.kind == "chipload_under").unwrap().why;
         assert!(why.contains("80%") && why.contains("30%"));
         assert_eq!(why.contains("In the rubbing/melting hazard band"), share < 0.3);
+    }
+}
+
+#[test]
+fn wave8_full_tab_program_matches_scalar_and_four_corner_reference() {
+    let (target, _) = Target::build(&slab(-12.0, -12.0, 12.0, 12.0, -6.0), STOCK, 0.37).unwrap();
+    for j in 0..target.ny {
+        for i in 0..target.nx {
+            let x = -target.width / 2.0 + (i as f64 + 0.5) * target.cw;
+            let y = -target.height / 2.0 + (j as f64 + 0.5) * target.ch;
+            let border = i == 0 || j == 0 || i + 1 == target.nx || j + 1 == target.ny;
+            let edge = border || (j - 1..=j + 1).any(|row| (i - 1..=i + 1).any(|col| !target.top[row * target.nx + col].is_finite()));
+            assert_eq!(target.edge_here(x, y), edge);
+        }
+    }
+    let mut ops = one_op(1.0, 2.0);
+    ops[0].id = "contour-1".into();
+    ops[0].kind = "contour".into();
+    ops[0].tab_height = Some(1.0);
+    ops.extend(one_op(1.0, 2.0));
+    let mut program = Program {
+        moves: vec![
+            move_of(0, [-10., 0., -6.], [-6., 0., -6.], false, 3.175),
+            move_of(1, [-1., 0., -5.], [1., 0., -5.], false, 3.175),
+            move_of(2, [-10., 0., -5.5], [10., 0., -5.5], false, 3.175),
+            move_of(3, [10., 0., -5.5], [10., 0., 1.], true, 3.175),
+        ],
+        ops, tools: vec![tool(Some(17.0))], spindle: None,
+    };
+    program.moves[2].op = 1;
+    program.moves[3].op = 1;
+    program.moves[2].arc_pad = 0.03;
+    assert_eq!(verification_sweep(&program, None), VerificationSweep::Full);
+    let run = |level, sweep| {
+        let mut report = verify_with_sweep(level, &program, STOCK, 0.37, Some(&target), 64, &Bench::default(), true, None, &[], sweep);
+        report.ms = 0.0;
+        report
+    };
+    let native = run(Level::new(), VerificationSweep::Full);
+    assert!(native.findings.iter().any(|f| f.why.contains("holding tab")));
+    assert_eq!(native, run(Level::fallback(), VerificationSweep::Full));
+    assert_eq!(native, run(Level::fallback(), VerificationSweep::Reference));
+}
+
+#[test]
+fn wave8_uncut_thresholds_and_carried_tail_match_scalar() {
+    let mut field = Field::at_cell([6.7, 0.3, 8.0], 0.1);
+    let mut ends = vec![8.0; field.depth.len()];
+    let mut need = vec![0.0; field.depth.len()];
+    for i in 0..need.len() {
+        field.depth[i] = if i % 3 == 0 { 0.0 } else { 0.25 };
+        ends[i] = if i % 5 == 0 { field.depth[i] } else { 8.0 };
+        need[i] = [MISSED_TOL_MM, MISSED_TOL_MM.next_up(), 0.30, 0.31][i % 4];
+    }
+    let compare = |f: &Field| {
+        let run = |level| dispatch!(level, simd => uncut_masks(simd, &need, f));
+        assert_eq!(run(Level::new()), run(Level::fallback()));
+    };
+    compare(&field);
+    compare(&field.with_ends(ends));
+}
+
+#[test]
+fn wave8_pre_cut_projection_and_engagement_match_in_lane_order() {
+    use crate::cmd::cam_field::Bull;
+    let mut field = Field::at_cell([6.7, 1.1, 4.0], 0.1);
+    let ends = (0..field.depth.len()).map(|i| if i % 3 == 0 { 0.0 } else { 4.0 }).collect();
+    field = field.with_ends(ends);
+    for tip in [
+        FieldTip::Flat,
+        FieldTip::Ball(Ball::new(1.25).unwrap()),
+        FieldTip::Bull(Bull::new(1.25, 0.4).unwrap()),
+        FieldTip::Cone(Cone::new(0.15, 0.6, 1.25).unwrap()),
+    ] {
+        for (from, to) in [
+            ([-2.7, -0.4, 0.1], [2.8, 0.7, -1.1]),
+            ([1.2, 0.3, 0.1], [1.2, 0.3, -1.0]),
+            ([0.2, -0.1, -1.0], [0.20000001, -0.1, 0.1]),
+        ] {
+            let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+            let len2 = dx * dx + dy * dy;
+            let segment = Segment { from, to, dx, dy, len2, vertical: len2 <= 1e-12 };
+            let run = |level| {
+                let mut hits = Vec::new();
+                let flags = dispatch!(level, simd => pre_cut_scan(
+                    simd, &field, &segment, 2..field.nx, 0..field.ny, 1.5, 1.25, 0.05, tip, false, true, None,
+                    |at, cy, p, h, _| hits.push((at, [p.cx, cy, p.px, p.py, p.z, p.off2, h].map(f64::to_bits)))
+                ));
+                (flags.cuts, flags.engaged, flags.entering, hits)
+            };
+            assert_eq!(run(Level::new()), run(Level::fallback()));
+        }
+    }
+}
+
+#[test]
+fn wave8b_clean_chunks_skip_visits_and_preserve_clearance_ties() {
+    use crate::cmd::cam_field::Bull;
+    let size = [4.0, 1.0, 6.0];
+    let field = Field::at_cell(size, 0.25);
+    let (target, _) = Target::build(&plate(-2.0, -0.5, 2.0, 0.5, -4.0, -5.0), size, 0.25).unwrap();
+    let asm = ToolAssembly::plain(1.25, 1.8, Some(3.0), Some(5.0), 2.0);
+    let segment = Segment {
+        from: [-2.0, 0.0, -2.0], to: [2.0, 0.0, -2.0], dx: 4.0, dy: 0.0, len2: 16.0, vertical: false,
+    };
+    for tip in [
+        FieldTip::Flat,
+        FieldTip::Ball(Ball::new(1.25).unwrap()),
+        FieldTip::Bull(Bull::new(1.25, 0.375).unwrap()),
+        FieldTip::Cone(Cone::new(0.25, 0.6, 1.25).unwrap()),
+    ] {
+        for exceptions in [false, true] {
+            let mut intended = vec![f64::NEG_INFINITY; field.depth.len()];
+            let mut tabs = HashMap::new();
+            if exceptions {
+                intended[22] = -0.25;
+                tabs.insert(7, -0.5);
+            }
+            let run = |level| {
+                let mut seen = None;
+                let checks = ScanChecks {
+                    target: Some(&target), intended: Some(&intended), aligned: true,
+                    tabs: &tabs, climbs: false, retracting: false, cover2: 1.125_f64.powi(2),
+                    wall_flute: None, assembly: Some((&asm, &mut seen)),
+                };
+                let mut visits = Vec::new();
+                let flags = dispatch!(level, simd => pre_cut_scan(
+                    simd, &field, &segment, 0..field.nx, 0..field.ny, 1.5, 1.25, 0.125, tip, false, true, Some(checks),
+                    |at, _, _, z, hit| {
+                        assert!(hit.is_none());
+                        visits.push((at, z.to_bits()));
+                    }
+                ));
+                (seen.unwrap(), (flags.cuts, flags.engaged, flags.entering), visits)
+            };
+            let (scalar, flags, all) = run(Level::fallback());
+            let (native, actual, visits) = run(Level::new());
+            assert_eq!(native, scalar);
+            assert_eq!(actual, flags);
+            assert_eq!(native.shank.unwrap().at, [-1.875, 0.0, -2.0]);
+            assert_eq!(all.len(), field.depth.len());
+            if !Level::new().is_fallback() {
+                let expected = if exceptions { vec![all[7], all[22]] } else { Vec::new() };
+                assert_eq!(visits, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn wave8b_shaped_reports_preserve_gouges_through_counts_and_assembly_hits() {
+    let mut cutter = tool(Some(1.0));
+    cutter.overall_length = Some(2.0);
+    cutter.shank_radius = 4.0;
+    cutter.holder_radius = 5.0;
+    cutter.tip_angle = Some(90.0);
+    cutter.tip_diameter = Some(0.5);
+    let mut program = Program {
+        moves: vec![
+            move_of(0, [-7.1, 0.3, 0.5], [7.3, -0.7, -4.25], false, 3.175),
+            move_of(1, [7.3, -0.7, -4.25], [-7.1, 0.3, -4.25], false, 3.175),
+            move_of(2, [-7.1, 0.3, -4.25], [8.0, 3.0, -3.0], true, 3.175),
+        ],
+        ops: one_op(1.0, 1.0), tools: vec![cutter], spindle: None,
+    };
+    for cell in [0.25, 0.37] {
+        let (target, _) = Target::build(&plate(-10., -8., 10., 8., -1., -3.), STOCK, cell).unwrap();
+        for tip in [Tip::Ball, Tip::Cone] {
+            program.tools[0].tip = tip;
+            let run = |level, mode| {
+                let mut report = verify_with_sweep(level, &program, STOCK, 0.25, Some(&target), 64, &bench(), false, None, &[], mode);
+                report.ms = 0.0;
+                report
+            };
+            let native = run(Level::new(), VerificationSweep::DepthOnly);
+            assert!(!native.findings.is_empty());
+            assert_eq!(native, run(Level::fallback(), VerificationSweep::DepthOnly));
+            assert_eq!(native, run(Level::fallback(), VerificationSweep::Reference));
+        }
     }
 }

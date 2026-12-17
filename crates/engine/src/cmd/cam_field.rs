@@ -11,6 +11,7 @@
 //! never more than the stock is thick.
 
 use crate::cmd::cam_mesh::CellRect;
+use fearless_simd::{Level, dispatch, prelude::*};
 use rustc_hash::FxHashMap;
 
 /// Cells across the longer side of the field the viewport draws.
@@ -136,6 +137,26 @@ impl Tip {
     /// lowest point is `tip_z` mm below the surface (negative, as every cut is).
     pub fn depth_at(&self, off: f64, tip_z: f64) -> f64 {
         (-self.z_at(off, tip_z)).max(0.0)
+    }
+
+    /// Evaluate the same profile as `z_at` on nonnegative offsets. Keep
+    /// the two rounding steps in the radicand and the final addition.
+    #[inline(always)]
+    pub(super) fn z_chunk<S: Simd>(self, simd: S, off: S::f64s, z: S::f64s) -> S::f64s {
+        #[inline(always)]
+        fn arc<S: Simd>(simd: S, r: f64, t: S::f64s) -> S::f64s {
+            let t = t.min_precise(r);
+            let square = S::f64s::splat(simd, r * r);
+            S::f64s::splat(simd, r) - (square - t * t).max_precise(0.0).sqrt()
+        }
+        let zero = S::f64s::splat(simd, 0.0);
+        let rise = match self {
+            Tip::Flat => zero,
+            Tip::Ball(b) => arc(simd, b.radius, off),
+            Tip::Bull(b) => off.simd_le(b.flat_radius).select(zero, arc(simd, b.corner_radius, off - b.flat_radius)),
+            Tip::Cone(c) => ((off - c.tip_radius).max_precise(0.0) * c.cot).min_precise(c.waist_rise),
+        };
+        z + rise
     }
 
     /// Whether the shape is a cylinder, whose cut does not depend on the distance from the axis.
@@ -1395,6 +1416,94 @@ pub struct ObliqueRegion {
     pub d_hi: f64,
 }
 
+/// Centre projection shared by stock simulation and the pre-cut scan. The two
+/// callers have different thresholds for treating a move as vertical.
+pub(super) struct Segment {
+    pub from: [f64; 3],
+    pub to: [f64; 3],
+    pub dx: f64,
+    pub dy: f64,
+    pub len2: f64,
+    pub vertical: bool,
+}
+
+pub(super) struct Projection<T> {
+    pub cx: T,
+    pub px: T,
+    pub py: T,
+    pub z: T,
+    pub off2: T,
+}
+
+impl<T: std::ops::Index<usize, Output = f64>> Projection<T> {
+    #[inline(always)]
+    pub(super) fn lane(&self, k: usize) -> Projection<f64> {
+        Projection { cx: self.cx[k], px: self.px[k], py: self.py[k], z: self.z[k], off2: self.off2[k] }
+    }
+}
+
+// A rounded sum of squares can move hypot by one ulp even far from
+// the rim. Stock persists those bits, including on the curved flank.
+// An axial offset has only one nonzero component and needs no libm call.
+#[inline(always)]
+fn stock_offsets<S: Simd>(simd: S, p: &Projection<S::f64s>, cy: f64, outside: S::mask64s) -> S::f64s {
+    let x = (p.cx - p.px).abs();
+    let y = (S::f64s::splat(simd, cy) - p.py).abs();
+    let axial = x.simd_eq(0.0) | y.simd_eq(0.0);
+    let mut off = x + y;
+    if !(axial | outside).all_true() {
+        for k in 0..S::f64s::N {
+            if outside[k] == 0 && axial[k] == 0 {
+                off[k] = x[k].hypot(y[k]);
+            }
+        }
+    }
+    outside.select(S::f64s::splat(simd, f64::INFINITY), off)
+}
+
+#[inline(always)]
+fn lane_bits<S: Simd>(mask: S::mask64s) -> u64 {
+    let mut bits = 0;
+    for k in 0..S::f64s::N {
+        bits |= u64::from(mask[k] != 0) << k;
+    }
+    bits
+}
+
+impl Segment {
+    #[inline]
+    pub(super) fn project(&self, cx: f64, cy: f64) -> Projection<f64> {
+        let Self { from, to, dx, dy, len2, vertical } = *self;
+        let t = if vertical { 0.0 } else { (((cx - from[0]) * dx + (cy - from[1]) * dy) / len2).clamp(0.0, 1.0) };
+        let px = from[0] + dx * t;
+        let py = from[1] + dy * t;
+        let z = if vertical { from[2].min(to[2]) } else { from[2] + (to[2] - from[2]) * t };
+        let (ox, oy) = (cx - px, cy - py);
+        Projection { cx, px, py, z, off2: ox * ox + oy * oy }
+    }
+
+    // Native f64x2 on NEON/SSE4.2, f64x4 on AVX2. Match scalar evaluation
+    // order, including the division, signed zero at the clamp and no FMA.
+    #[inline(always)]
+    #[allow(clippy::cast_precision_loss)]
+    pub(super) fn project_chunk<S: Simd>(&self, simd: S, i: usize, left: f64, cw: f64, cy: f64) -> Projection<S::f64s> {
+        let Self { from, to, dx, dy, len2, vertical } = *self;
+        let v = |x| S::f64s::splat(simd, x);
+        let cx = v(left) + (S::f64s::from_fn(simd, |k| (i + k) as f64) + 0.5) * cw;
+        let t = if vertical {
+            v(0.0)
+        } else {
+            let t = ((cx - from[0]) * dx + (cy - from[1]) * dy) / len2;
+            t.simd_lt(0.0).select(v(0.0), t.simd_gt(1.0).select(v(1.0), t))
+        };
+        let px = v(from[0]) + v(dx) * t;
+        let py = v(from[1]) + v(dy) * t;
+        let z = if vertical { v(from[2].min(to[2])) } else { v(from[2]) + v(to[2] - from[2]) * t };
+        let (ox, oy) = (cx - px, v(cy) - py);
+        Projection { cx, px, py, z, off2: ox * ox + oy * oy }
+    }
+}
+
 /// Sparse conservative overrides. Keep the membership bits with the map, including
 /// across clone, replacement and take. Only values can be borrowed mutably.
 #[derive(Clone, Debug, Default)]
@@ -1415,6 +1524,18 @@ impl NonDiscIntervals {
     #[inline]
     pub fn contains_key(&self, &cell: &usize) -> bool {
         self.present.get(cell / 64).is_some_and(|&word| word & (1_u64 << (cell % 64)) != 0)
+    }
+
+    /// Low bit corresponds to base_cell, including chunks straddling two words.
+    #[inline]
+    fn interval_presence_mask(&self, base_cell: usize, width: usize) -> u64 {
+        debug_assert!((1..=64).contains(&width));
+        let (word, shift) = (base_cell / 64, base_cell % 64);
+        let mut bits = self.present.get(word).copied().unwrap_or(0) >> shift;
+        if shift + width > 64 {
+            bits |= self.present.get(word + 1).copied().unwrap_or(0) << (64 - shift);
+        }
+        bits & (u64::MAX >> (64 - width))
     }
 
     #[inline]
@@ -2249,7 +2370,7 @@ impl Field {
         chord_err: f64,
         snapshot_cell: impl FnMut(&Field, usize) -> Vec<(f64, f64)>,
     ) -> Option<CellRect> {
-        self.cut_piece::<false, true>(from, to, phys_radius, raster_pad, tip, chord_err, snapshot_cell)
+        self.cut_piece::<false, true>(Level::new(), from, to, phys_radius, raster_pad, tip, chord_err, snapshot_cell)
     }
 
     // Specialize the same projection and depth arithmetic for verification. Tests also
@@ -2257,6 +2378,48 @@ impl Field {
     #[allow(clippy::too_many_arguments)]
     fn cut_piece<const DEPTH_ONLY: bool, const FAST: bool>(
         &mut self,
+        level: Level,
+        from: [f64; 3],
+        to: [f64; 3],
+        phys_radius: f64,
+        raster_pad: f64,
+        tip: Tip,
+        chord_err: f64,
+        snapshot_cell: impl FnMut(&Field, usize) -> Vec<(f64, f64)>,
+    ) -> Option<CellRect> {
+        dispatch!(level, simd => self.cut_piece_simd::<DEPTH_ONLY, FAST, _>(
+            simd, from, to, phys_radius, raster_pad, tip, chord_err, snapshot_cell
+        ))
+    }
+
+    // Depth-only or ordinary cells proven fully covered. Select on strict increases
+    // so an equal depth or coverage within tolerance retains its old bits.
+    #[inline(always)]
+    fn cut_chunk<const DEPTH_ONLY: bool, S: Simd>(
+        &mut self, simd: S, start: usize, inside: S::mask64s, raw: S::f64s,
+    ) -> S::mask64s {
+        let cells = start..start + S::f64s::N;
+        let taken = self.end.as_ref().map_or(raw, |ends| {
+            raw.min_precise(S::f64s::from_slice(simd, &ends[cells.clone()]))
+        });
+        let depth = &mut self.depth[cells.clone()];
+        let old = S::f64s::from_slice(simd, depth);
+        let deeper = inside & taken.simd_gt(old);
+        deeper.select(taken, old).store_slice(depth);
+        if DEPTH_ONLY {
+            return deeper;
+        }
+        let cover = &mut self.cover[cells];
+        let old = S::f64s::from_slice(simd, cover);
+        let covered = inside & (old + 1e-9).simd_lt(1.0);
+        covered.select(S::f64s::splat(simd, 1.0), old).store_slice(cover);
+        deeper | covered
+    }
+
+    #[inline(always)]
+    fn cut_piece_simd<const DEPTH_ONLY: bool, const FAST: bool, S: Simd>(
+        &mut self,
+        simd: S,
         from: [f64; 3],
         to: [f64; 3],
         phys_radius: f64,
@@ -2272,7 +2435,6 @@ impl Field {
         }
         let radius = phys_radius;
         let ce = chord_err.max(0.0);
-        let raster_tip = tip;
         let [cw, ch] = self.cell_size();
         let r = (phys_radius + raster_pad.max(0.0)).max(cw.min(ch) * 0.5);
         let (hw, hh) = (cw * 0.5, ch * 0.5);
@@ -2283,10 +2445,18 @@ impl Field {
         let reject2 = r * r * (1.0 + 16.0 * f64::EPSILON) + f64::MIN_POSITIVE;
         // Distance to a segment increases by at most the cell half-diagonal.
         // Budget roundoff at the scale of the projection, and never include raster padding.
-        let inner = if flat_level && !DEPTH_ONLY {
+        // A level bull or truncated cone also has a flat core. The same
+        // bound must place all four corners inside that core, including ce.
+        let core = match tip {
+            Tip::Flat => radius,
+            Tip::Bull(b) => radius.min(b.flat_radius),
+            Tip::Cone(c) => radius.min(c.tip_radius),
+            Tip::Ball(_) => 0.0,
+        };
+        let inner = if FAST && from[2] == to[2] && core > 0.0 && !DEPTH_ONLY {
             let scale = self.width + self.height + radius.abs() + ce
                 + from[0].abs() + from[1].abs() + to[0].abs() + to[1].abs();
-            radius - ce - hw.hypot(hh) - (1e-9 + 64.0 * f64::EPSILON * scale)
+            core - ce - hw.hypot(hh) - (1e-9 + 64.0 * f64::EPSILON * scale)
         } else {
             -1.0
         };
@@ -2300,183 +2470,275 @@ impl Field {
             ((((y0 + self.height / 2.0) / ch).floor().max(0.0)) as usize, (((y1 + self.height / 2.0) / ch).ceil().min(self.ny as f64)) as usize);
         let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
         let len2 = dx * dx + dy * dy;
-        let mut changed: Option<CellRect> = None;
+        let segment = Segment { from, to, dx, dy, len2, vertical: !(len2 > 0.0) };
+        let lanes = if FAST && !simd.level().is_fallback() { S::f64s::N } else { 1 };
+        // A full sweep also needs saturated coverage and the four-corner
+        // guarantee. Leave a rounding band for scalar hypot at either boundary.
+        let safe_r = if DEPTH_ONLY && tip.is_flat() && from[2].is_finite() && to[2].is_finite() {
+            // Depth-only can also lower ramps lane by lane. Full ramps
+            // still require the independent corner height at each corner.
+            r
+        } else if inner > 0.0 && from[2].is_finite() && from[2] < -1e-9 && flat_depth > 1e-9 && flat_depth.is_finite() {
+            inner.min(r - cw.min(ch) * 0.5)
+        } else {
+            0.0
+        };
+        let interior2 = safe_r * safe_r * (1.0 - 16.0 * f64::EPSILON) - f64::MIN_POSITIVE;
+        let mut changed = None;
         for j in j0..j1.min(self.ny) {
             #[allow(clippy::cast_precision_loss)]
             let cy = -self.height / 2.0 + (j as f64 + 0.5) * ch;
-            for i in i0..i1.min(self.nx) {
-                let cell_idx = j * self.nx + i;
-                if DEPTH_ONLY && flat_level && self.depth[cell_idx] >= flat_depth {
-                    continue;
-                }
-                #[allow(clippy::cast_precision_loss)]
-                let cx = -self.width / 2.0 + (i as f64 + 0.5) * cw;
-                // The closest point of the move to this cell's centre.
-                let t = if len2 > 0.0 { (((cx - from[0]) * dx + (cy - from[1]) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
-                let px = from[0] + dx * t;
-                let py = from[1] + dy * t;
-                let (ox, oy) = (cx - px, cy - py);
-                if FAST && ox * ox + oy * oy > reject2 {
-                    continue;
-                }
-                let off = ox.hypot(oy);
-                if off > r {
-                    continue;
-                }
-                let z = if len2 > 0.0 { from[2] + (to[2] - from[2]) * t } else { from[2].min(to[2]) };
-                if z >= -1e-9 {
-                    continue;
-                }
-                // A cell is either under the tool's edge or it is not. Sharing it out by the
-                // fraction the rim covers leaves a fringe of cells standing at a dozen different
-                // heights along every wall, and a dozen heights is what fur looks like. The wall
-                // belongs to the mesh, which draws it as a vertical face. Never deeper than the
-                // stock, either.
-                //
-                // A cone is the exception, and it is not a rim effect: its flank *is* the wall,
-                // a straight slope from the point out to the groove's edge, and the depth a cell
-                // is taken to is that slope's own — which is what makes the mesh's wall sloped
-                // rather than vertical.
-                let raw_taken = raster_tip.depth_at(off, z).min(self.stock);
-                if DEPTH_ONLY {
-                    let taken = raw_taken.min(self.end_at(cell_idx));
-                    if raw_taken > 0.0 && taken > self.depth[cell_idx] {
-                        self.depth[cell_idx] = taken;
+            let (mut row_min_x, mut row_max_x) = (i1, 0);
+            for base in (i0..i1).step_by(lanes) {
+                let count = lanes.min(i1 - base);
+                let start = j * self.nx + base;
+                let mask = if DEPTH_ONLY || self.non_disc_intervals.is_empty() {
+                    0
+                } else if count == 1 {
+                    u64::from(self.non_disc_intervals.contains_key(&start))
+                } else {
+                    self.non_disc_intervals.interval_presence_mask(start, count)
+                };
+                let mut pending = (1_u64 << count) - 1;
+                let mut proven = 0;
+                let mut profiled = None;
+                if count > 1 && count == lanes {
+                    if DEPTH_ONLY && flat_level && S::f64s::from_slice(simd, &self.depth[start..start + lanes]).simd_ge(flat_depth).all_true() {
+                        continue;
                     }
-                    continue;
-                }
-                if raw_taken > 0.0 {
-                    // R16-P0-02: Compute the minimum depth guaranteed across ALL 4 corners of cell
-                    // `(cx ± cw/2, cy ± ch/2)` using the TRUE tool `radius` (never inflated `r`!).
-                    let full_corner_d = if off <= inner && raw_taken > 1e-9 && raw_taken.is_finite() {
-                        raw_taken
-                    } else {
-                        let mut min_corner_d = f64::INFINITY;
-                        let mut all_corners = true;
-                        for &(qx, qy) in &[
-                            (cx - hw, cy - hh),
-                            (cx + hw, cy - hh),
-                            (cx - hw, cy + hh),
-                            (cx + hw, cy + hh),
-                        ] {
-                            let tc = if len2 > 0.0 {
-                                (((qx - from[0]) * dx + (qy - from[1]) * dy) / len2).clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            };
-                            let c_off = (qx - (from[0] + dx * tc)).hypot(qy - (from[1] + dy * tc));
-                            let eff_off = c_off + ce;
-                            if eff_off > radius + 1e-9 {
-                                all_corners = false;
-                                break;
-                            }
-                            let c_z = if len2 > 0.0 { from[2] + (to[2] - from[2]) * tc } else { from[2].min(to[2]) };
-                            if c_z >= -1e-9 {
-                                all_corners = false;
-                                break;
-                            }
-                            let cd = tip.depth_at(eff_off, c_z).min(self.stock);
-                            if cd <= 1e-9 {
-                                all_corners = false;
-                                break;
-                            }
-                            min_corner_d = min_corner_d.min(cd);
+                    let p = segment.project_chunk(simd, base, -self.width / 2.0, cw, cy);
+                    let outside = p.off2.simd_gt(reject2);
+                    if outside.all_true() {
+                        continue;
+                    }
+                    let inside = p.off2.simd_lt(interior2);
+                    if DEPTH_ONLY && tip.is_flat() {
+                        let depth = if flat_level {
+                            S::f64s::splat(simd, flat_depth)
+                        } else {
+                            (-p.z).min_precise(self.stock)
+                        };
+                        self.cut_chunk::<true, _>(simd, start, inside & p.z.simd_lt(-1e-9), depth);
+                        // Only the rounding band needs the original hypot decision.
+                        let rim = !(inside | outside);
+                        if rim.all_false() {
+                            continue;
                         }
-                        if all_corners && min_corner_d.is_finite() { min_corner_d } else { 0.0 }
+                        pending = lane_bits::<S>(rim);
+                    } else if !DEPTH_ONLY && interior2 > 0.0 && !self.has_split_bands()
+                        && (inside | outside).all_true()
+                    {
+                        let dirty = self.cut_chunk::<false, _>(simd, start, inside, S::f64s::splat(simd, flat_depth));
+                        // No rim or split lane can invoke a snapshot here.
+                        // Advance just the overrides, including interval-only edits.
+                        let mut bits = lane_bits::<S>(dirty);
+                        if mask != 0 && flat_depth > 1e-6 {
+                            let mut overrides = mask & lane_bits::<S>(inside);
+                            while overrides != 0 {
+                                let k = overrides.trailing_zeros() as usize;
+                                overrides &= overrides - 1;
+                                if self.advance_non_disc_top(start + k, flat_depth) {
+                                    bits |= 1 << k;
+                                }
+                            }
+                        }
+                        if bits != 0 {
+                            row_min_x = row_min_x.min(base + bits.trailing_zeros() as usize);
+                            row_max_x = base + (64 - bits.leading_zeros()) as usize;
+                        }
+                        continue;
+                    } else if !tip.is_flat() || !flat_level {
+                        let off = stock_offsets(simd, &p, cy, outside);
+                        let raw = (-tip.z_chunk(simd, off, p.z)).max_precise(0.0).min_precise(self.stock);
+                        let active = !outside & !(off.simd_gt(r) | p.z.simd_ge(-1e-9));
+                        if DEPTH_ONLY {
+                            self.cut_chunk::<true, _>(simd, start, active & raw.simd_gt(0.0), raw);
+                            continue;
+                        }
+                        pending = lane_bits::<S>(active);
+                        profiled = Some((p.cx, off, raw));
+                    } else {
+                        // Retain only lane bits across callbacks. A snapshot may
+                        // observe earlier writes, never a later lane's new depth.
+                        pending = lane_bits::<S>(!outside);
+                        if !self.has_split_bands() {
+                            proven = lane_bits::<S>(inside);
+                        }
+                    }
+                }
+                while pending != 0 {
+                    let k = pending.trailing_zeros() as usize;
+                    pending &= pending - 1;
+                    let i = base + k;
+                    let cell_idx = start + k;
+                    if proven & (1 << k) != 0 {
+                        let taken = flat_depth.min(self.end_at(cell_idx));
+                        let deeper = taken > self.depth[cell_idx];
+                        let covered = 1.0 > self.cover[cell_idx] + 1e-9;
+                        if deeper {
+                            self.depth[cell_idx] = taken;
+                        }
+                        if covered {
+                            self.cover[cell_idx] = 1.0;
+                        }
+                        let advanced = mask & (1 << k) != 0 && flat_depth > 1e-6
+                            && self.advance_non_disc_top(cell_idx, flat_depth);
+                        if deeper || covered || advanced {
+                            row_min_x = row_min_x.min(i);
+                            row_max_x = i + 1;
+                        }
+                        continue;
+                    }
+                    if DEPTH_ONLY && flat_level && self.depth[cell_idx] >= flat_depth {
+                        continue;
+                    }
+                    #[allow(clippy::cast_precision_loss)]
+                    let (cx, off, raw_taken) = if let Some((cx, off, raw)) = &profiled {
+                        (cx[k], off[k], raw[k])
+                    } else {
+                        // Scalar reference, tail, or one exceptional lane. Do
+                        // not keep five projection vectors live over a snapshot.
+                        let cx = -self.width / 2.0 + (i as f64 + 0.5) * cw;
+                        let p = segment.project(cx, cy);
+                        if FAST && p.off2 > reject2 {
+                            continue;
+                        }
+                        let off = (cx - p.px).hypot(cy - p.py);
+                        if off > r || p.z >= -1e-9 {
+                            continue;
+                        }
+                        (cx, off, tip.depth_at(off, p.z).min(self.stock))
                     };
                     let mut cell_dirty = false;
-                    if full_corner_d + 1e-6 < raw_taken && !self.non_disc_intervals.contains_key(&cell_idx) {
-                        let snap = snapshot_cell(self, cell_idx);
-                        if !snap.is_empty() {
-                            self.non_disc_intervals.insert(cell_idx, snap);
+                    if DEPTH_ONLY {
+                        let taken = raw_taken.min(self.end_at(cell_idx));
+                        if raw_taken > 0.0 && taken > self.depth[cell_idx] {
+                            self.depth[cell_idx] = taken;
+                        }
+                        continue;
+                    }
+                    if raw_taken > 0.0 {
+                        // R16-P0-02: Compute the minimum depth guaranteed across ALL 4 corners of cell
+                        // `(cx ± cw/2, cy ± ch/2)` using the TRUE tool `radius` (never inflated `r`!).
+                        let full_corner_d = if off <= inner && raw_taken > 1e-9 && raw_taken.is_finite() {
+                            raw_taken
+                        } else {
+                            let mut min_corner_d = f64::INFINITY;
+                            let mut all_corners = true;
+                            for &(qx, qy) in &[
+                                (cx - hw, cy - hh),
+                                (cx + hw, cy - hh),
+                                (cx - hw, cy + hh),
+                                (cx + hw, cy + hh),
+                            ] {
+                                let tc = if len2 > 0.0 {
+                                    (((qx - from[0]) * dx + (qy - from[1]) * dy) / len2).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let c_off = (qx - (from[0] + dx * tc)).hypot(qy - (from[1] + dy * tc));
+                                let eff_off = c_off + ce;
+                                if eff_off > radius + 1e-9 {
+                                    all_corners = false;
+                                    break;
+                                }
+                                let c_z = if len2 > 0.0 { from[2] + (to[2] - from[2]) * tc } else { from[2].min(to[2]) };
+                                if c_z >= -1e-9 {
+                                    all_corners = false;
+                                    break;
+                                }
+                                let cd = tip.depth_at(eff_off, c_z).min(self.stock);
+                                if cd <= 1e-9 {
+                                    all_corners = false;
+                                    break;
+                                }
+                                min_corner_d = min_corner_d.min(cd);
+                            }
+                            if all_corners && min_corner_d.is_finite() { min_corner_d } else { 0.0 }
+                        };
+                        let mut has_intervals = mask & (1 << k) != 0;
+                        if full_corner_d + 1e-6 < raw_taken && !has_intervals {
+                            let snap = snapshot_cell(self, cell_idx);
+                            if !snap.is_empty() {
+                                self.non_disc_intervals.insert(cell_idx, snap);
+                                has_intervals = true;
+                                cell_dirty = true;
+                            }
+                        }
+                        if !self.split_bands.is_empty() && self.split_bands.contains_key(&cell_idx) {
+                            let old_d = self.depth[cell_idx];
+                            let old_e = self.end_at(cell_idx);
+                            let stock = self.stock;
+                            let remaining: Vec<(f64, f64)> = self
+                                .split_bands
+                                .get(&cell_idx)
+                                .map(|spans| {
+                                    spans
+                                        .iter()
+                                        .filter_map(|&(lo, hi)| {
+                                            let a = lo.max(raw_taken).clamp(0.0, stock);
+                                            let b = hi.clamp(0.0, stock);
+                                            if b - a > 1e-5 { Some((a, b)) } else { None }
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            match remaining.len() {
+                                0 => {
+                                    self.split_bands.remove(&cell_idx);
+                                    self.depth[cell_idx] = old_e;
+                                }
+                                1 => {
+                                    let (a, b) = remaining[0];
+                                    self.split_bands.remove(&cell_idx);
+                                    self.depth[cell_idx] = a;
+                                    if let Some(ends) = self.end.as_mut() {
+                                        ends[cell_idx] = b;
+                                    }
+                                }
+                                _ => {
+                                    let (a, b) = remaining[0];
+                                    self.depth[cell_idx] = a;
+                                    if let Some(ends) = self.end.as_mut() {
+                                        ends[cell_idx] = b;
+                                    }
+                                    self.split_bands.insert(cell_idx, remaining);
+                                }
+                            }
+                            if (self.depth[cell_idx] - old_d).abs() > 1e-9 || (self.end_at(cell_idx) - old_e).abs() > 1e-9 {
+                                cell_dirty = true;
+                            }
+                        } else {
+                            let taken = raw_taken.min(self.end_at(cell_idx));
+                            let cell = &mut self.depth[cell_idx];
+                            if taken > *cell {
+                                *cell = taken;
+                                cell_dirty = true;
+                            }
+                        }
+                        // R16-P0-02 & R18-P1-03: Only advance conservative intervals by the depth proven
+                        // across ALL four corners of the cell, and mark `changed` whenever conservative
+                        // intervals mutate even if raster `depth` was unchanged!
+                        if has_intervals && full_corner_d > 1e-6 && self.advance_non_disc_top(cell_idx, full_corner_d) {
                             cell_dirty = true;
                         }
                     }
-                    if !self.split_bands.is_empty() && self.split_bands.contains_key(&cell_idx) {
-                        let old_d = self.depth[cell_idx];
-                        let old_e = self.end_at(cell_idx);
-                        let stock = self.stock;
-                        let remaining: Vec<(f64, f64)> = self
-                            .split_bands
-                            .get(&cell_idx)
-                            .map(|spans| {
-                                spans
-                                    .iter()
-                                    .filter_map(|&(lo, hi)| {
-                                        let a = lo.max(raw_taken).clamp(0.0, stock);
-                                        let b = hi.clamp(0.0, stock);
-                                        if b - a > 1e-5 { Some((a, b)) } else { None }
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        match remaining.len() {
-                            0 => {
-                                self.split_bands.remove(&cell_idx);
-                                self.depth[cell_idx] = old_e;
-                            }
-                            1 => {
-                                let (a, b) = remaining[0];
-                                self.split_bands.remove(&cell_idx);
-                                self.depth[cell_idx] = a;
-                                if let Some(ends) = self.end.as_mut() {
-                                    ends[cell_idx] = b;
-                                }
-                            }
-                            _ => {
-                                let (a, b) = remaining[0];
-                                self.depth[cell_idx] = a;
-                                if let Some(ends) = self.end.as_mut() {
-                                    ends[cell_idx] = b;
-                                }
-                                self.split_bands.insert(cell_idx, remaining);
-                            }
-                        }
-                        if (self.depth[cell_idx] - old_d).abs() > 1e-9 || (self.end_at(cell_idx) - old_e).abs() > 1e-9 {
-                            let one = CellRect::new(i, j, i + 1, j + 1);
-                            changed = Some(match changed {
-                                Some(c) => c.union(one),
-                                None => one,
-                            });
-                        }
-                    } else {
-                        let taken = raw_taken.min(self.end_at(cell_idx));
-                        let cell = &mut self.depth[cell_idx];
-                        if taken > *cell {
-                            *cell = taken;
-                            let one = CellRect::new(i, j, i + 1, j + 1);
-                            changed = Some(match changed {
-                                Some(c) => c.union(one),
-                                None => one,
-                            });
-                        }
-                    }
-                    // R16-P0-02 & R18-P1-03: Only advance conservative intervals by the depth proven
-                    // across ALL four corners of the cell, and mark `changed` whenever conservative
-                    // intervals mutate even if raster `depth` was unchanged!
-                    if full_corner_d > 1e-6 && self.advance_non_disc_top(cell_idx, full_corner_d) {
+                    // Where the rim ran through this cell, kept as a share so a drawn wall can sit on
+                    // the curve the cutter traced rather than on the nearest cell edge.
+                    let share = ((r - off) / cw.min(ch) + 0.5).clamp(0.0, 1.0);
+                    let seen = &mut self.cover[j * self.nx + i];
+                    if share > *seen + 1e-9 {
+                        *seen = share;
                         cell_dirty = true;
                     }
                     if cell_dirty {
-                        let one = CellRect::new(i, j, i + 1, j + 1);
-                        changed = Some(match changed {
-                            Some(c) => c.union(one),
-                            None => one,
-                        });
+                        row_min_x = row_min_x.min(i);
+                        row_max_x = i + 1;
                     }
                 }
-                // Where the rim ran through this cell, kept as a share so a drawn wall can sit on
-                // the curve the cutter traced rather than on the nearest cell edge.
-                let share = ((r - off) / cw.min(ch) + 0.5).clamp(0.0, 1.0);
-                let seen = &mut self.cover[j * self.nx + i];
-                if share > *seen + 1e-9 {
-                    *seen = share;
-                    let one = CellRect::new(i, j, i + 1, j + 1);
-                    changed = Some(match changed {
-                        Some(c) => c.union(one),
-                        None => one,
-                    });
-                }
+            }
+            if row_min_x < row_max_x {
+                merge(&mut changed, Some(CellRect::new(row_min_x, j, row_max_x, j + 1)));
             }
         }
         changed
@@ -2494,27 +2756,26 @@ impl Field {
     ///
     /// Returns the box of the cells whose depth changed, exactly as [`Field::cut`] does.
     pub fn sweep_between(&mut self, from: [f64; 3], to: [f64; 3], radius: f64, tip: Tip, f0: f64, f1: f64) -> Option<CellRect> {
-        let mut changed = None;
-        Self::sweep_pieces(from, to, radius, f0, f1, |a, b| {
-            merge(&mut changed, self.cut(a, b, radius, tip));
-        });
-        changed
+        self.sweep_at_level::<false>(Level::new(), from, to, radius, tip, f0, f1)
     }
 
-    /// Only for the verifier's private working copy when no operation needs tab
-    /// rectangles and no split columns can reveal another band as the cut deepens.
-    pub(super) fn sweep_verification_depth(&mut self, from: [f64; 3], to: [f64; 3], radius: f64, tip: Tip) {
-        debug_assert!(!self.has_split_bands());
-        Self::sweep_pieces(from, to, radius, 0.0, 1.0, |a, b| {
-            let _ = self.cut_piece::<true, true>(a, b, radius, 0.0, tip, 0.0, |_, _| unreachable!());
+    /// Depth-only is valid only for a verifier without tabs or split bands.
+    pub(super) fn sweep_at_level<const DEPTH_ONLY: bool>(
+        &mut self, level: Level, from: [f64; 3], to: [f64; 3], radius: f64, tip: Tip, f0: f64, f1: f64,
+    ) -> Option<CellRect> {
+        debug_assert!(!DEPTH_ONLY || !self.has_split_bands());
+        let mut changed = None;
+        Self::sweep_pieces(from, to, radius, f0, f1, |a, b| {
+            merge(&mut changed, self.cut_piece::<DEPTH_ONLY, true>(level, a, b, radius, 0.0, tip, 0.0, Self::snapshot_cell));
         });
+        changed
     }
 
     #[cfg(test)]
     pub(super) fn sweep_reference(&mut self, from: [f64; 3], to: [f64; 3], radius: f64, tip: Tip) -> Option<CellRect> {
         let mut changed = None;
         Self::sweep_pieces(from, to, radius, 0.0, 1.0, |a, b| {
-            merge(&mut changed, self.cut_piece::<false, false>(a, b, radius, 0.0, tip, 0.0, Self::snapshot_cell));
+            merge(&mut changed, self.cut_piece::<false, false>(Level::fallback(), a, b, radius, 0.0, tip, 0.0, Self::snapshot_cell));
         });
         changed
     }

@@ -17999,26 +17999,26 @@ impl SlabCuts {
                     && c.d_hi_a.is_finite() && c.d_hi_b.is_finite() => c.d_hi_a.min(c.d_hi_b),
                 _ => f64::NEG_INFINITY,
             };
-            ids.sort_by(|&i, &j| depth(j).total_cmp(&depth(i)));
-            let mut deepest = std::collections::HashMap::new();
-            ids.retain(|&oi| {
-                let d = depth(oi);
-                if d <= 0.0 {
-                    return true;
+            // Cache only this slab's candidates. Stable sorting preserves the
+            // input order of equal-depth ramps, including duplicate chords.
+            let mut ranked: Vec<_> = ids.drain(..).map(|oi| (oi, depth(oi))).collect();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let mut deepest = rustc_hash::FxHashMap::<_, _>::default();
+            for (oi, d) in ranked {
+                if d > 0.0 && let ObsEntry::Swept(c) = obstacles[oi] {
+                    // Same directed chord and clip, same effective radii on
+                    // BOTH bounds. Endpoint containment implies containment at
+                    // every t. Never combine the depths of two crossing ramps.
+                    let key = ([c.a[0], c.a[1], c.b[0], c.b[1], c.radius, c.chord_err].map(f64::to_bits), c.clip_idx);
+                    let prior = deepest.entry(key).or_insert((f64::NEG_INFINITY, f64::NEG_INFINITY));
+                    if prior.0 >= c.d_hi_a && prior.1 >= c.d_hi_b {
+                        continue;
+                    }
+                    *prior = (c.d_hi_a, c.d_hi_b);
+                    full_depths.push(d);
                 }
-                let ObsEntry::Swept(c) = obstacles[oi] else { return true };
-                // Same directed chord and clip, same effective radii on
-                // BOTH bounds. Endpoint containment implies containment at
-                // every t. Never combine the depths of two crossing ramps.
-                let key = ([c.a[0], c.a[1], c.b[0], c.b[1], c.radius, c.chord_err].map(f64::to_bits), c.clip_idx);
-                let prior = deepest.entry(key).or_insert((f64::NEG_INFINITY, f64::NEG_INFINITY));
-                if prior.0 >= c.d_hi_a && prior.1 >= c.d_hi_b {
-                    return false;
-                }
-                *prior = (c.d_hi_a, c.d_hi_b);
-                full_depths.push(d);
-                true
-            });
+                ids.push(oi);
+            }
         }
         // A ramp can stay active after the end of its invariant range.
         // Bound the whole remaining suffix by BOTH endpoint depths.
@@ -18097,6 +18097,29 @@ mod wave6_tests {
         let xy = flat_candidates(&work, &cad, None).unwrap();
         assert!(!xy.parts.is_empty());
         assert!(matches!(xy.audit, FlatAudit::Remainder(_) | FlatAudit::Whole));
+    }
+
+    #[test]
+    fn wave8_slab_depth_order_and_duplicate_chords() {
+        use crate::cmd::cam_field::SweptCut;
+        let chord = SweptCut::flat_const([0.0, 0.0], [1.0, 0.0], 0.6, 0.0, 2.0);
+        let mut rising = chord;
+        rising.d_hi_b = 5.0;
+        let mut deep = chord;
+        deep.d_hi_a = 4.0;
+        deep.d_hi_b = 3.0;
+        let mut other = chord;
+        other.clip_idx = Some(1);
+        let mut obs = vec![ObsEntry::Swept(chord); 34];
+        obs.extend([other, rising, deep, rising].map(ObsEntry::Swept));
+        obs.push(ObsEntry::ObliqueRegion(0));
+        let ids: Vec<_> = (0..obs.len()).rev().collect();
+        let plan = SlabCuts::new(ids.clone(), &obs, false);
+        assert_eq!(plan.ids, [36, 37, 34, 38]);
+        assert_eq!(plan.full_depths, [3.0, 2.0, 2.0]);
+        assert_eq!(plan.suffix_max, [5.0, 5.0, 2.0]);
+        assert_eq!(SlabCuts::new(ids.clone(), &obs, true).ids, ids);
+        assert_eq!(SlabCuts::new(ids[..31].to_vec(), &obs, false).ids, ids[..31]);
     }
 
     #[test]

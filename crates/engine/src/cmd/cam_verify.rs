@@ -142,12 +142,14 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+use fearless_simd::{Level, dispatch, prelude::*};
+
 use cam_post::spindle::SpindleWord;
 use cam_core::geom::P2;
 use cam_core::region::Region;
 
 use crate::cmd::cam_assembly::{Clearance, Enter, Gap, Geometry, Tip, ToolAssembly};
-use crate::cmd::cam_field::{Ball, Cone, Field, Tip as FieldTip};
+use crate::cmd::cam_field::{Ball, Cone, Field, Projection, Segment, Tip as FieldTip};
 use crate::cmd::cam_keepout::{self, Part, Section};
 use crate::cmd::cam_mesh::CellRect;
 use crate::machine::Holder;
@@ -1155,6 +1157,7 @@ pub struct Target {
     cw: f64,
     ch: f64,
     top: Vec<f64>,
+    edges: Vec<u64>,
     bottom: Vec<f64>,
     /// The triangles that face up, which are the surface this map is made of.
     pub up_faces: usize,
@@ -1269,7 +1272,13 @@ impl Target {
         mark(&down, w, h, nx, ny, cw, ch, &mut present);
         enclose(&mut present, nx, ny);
         let cell = cw.max(ch);
-        Ok((Target { nx, ny, width: w, height: h, cw, ch, top, bottom, up_faces: up.len(), down_faces: down.len(), cell_mm: cell, plan_cell_mm: None, present, intent: Vec::new(), cad_bevels: Vec::new() }, note))
+        let mut edges = vec![0_u64; top.len().div_ceil(64)];
+        for at in 0..top.len() {
+            if Self::edge_cell(&top, nx, ny, at) {
+                edges[at / 64] |= 1 << (at % 64);
+            }
+        }
+        Ok((Target { nx, ny, width: w, height: h, cw, ch, top, edges, bottom, up_faces: up.len(), down_faces: down.len(), cell_mm: cell, plan_cell_mm: None, present, intent: Vec::new(), cad_bevels: Vec::new() }, note))
     }
 
     /// State the cell the program being judged was **planned** against, mm: see
@@ -1360,17 +1369,21 @@ impl Target {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn edge_here(&self, x: f64, y: f64) -> bool {
         let at = self.cell_of(x, y);
-        let (i, j) = (at % self.nx, at / self.nx);
-        if !self.top[at].is_finite() {
+        self.edges[at / 64] & (1 << (at % 64)) != 0
+    }
+
+    fn edge_cell(top: &[f64], nx: usize, ny: usize, at: usize) -> bool {
+        let (i, j) = (at % nx, at / nx);
+        if !top[at].is_finite() {
             return true;
         }
-        if i == 0 || j == 0 || i + 1 >= self.nx || j + 1 >= self.ny {
+        if i == 0 || j == 0 || i + 1 >= nx || j + 1 >= ny {
             return true;
         }
-        let n = self.nx;
+        let n = nx;
         [at - n - 1, at - n, at - n + 1, at - 1, at + 1, at + n - 1, at + n, at + n + 1]
             .iter()
-            .any(|k| !self.top[*k].is_finite())
+            .any(|k| !top[*k].is_finite())
     }
 
     /// Whether a cut `into` mm deep at `(x, y)` is within what this map can resolve: not deeper
@@ -3210,6 +3223,7 @@ fn footprint(program: &Program, op: usize, x0: f64, y0: f64, nx: usize, ny: usiz
 /// corner, not another pass, so it must not refuse a correct program.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
 fn missed_reading(
+    level: Level,
     target: &Target,
     field: &Field,
     stock: f64,
@@ -3217,7 +3231,7 @@ fn missed_reading(
     declined: &[DeclinedLevel],
     limit: usize,
 ) -> (Vec<Finding>, usize, usize, Option<String>) {
-    let (places, cells, found, swept) = uncut_scan(target, field, stock, program, limit, declined);
+    let (places, cells, found, swept) = uncut_scan(level, target, field, stock, program, limit, declined);
     (places.into_iter().map(UncutPlace::finding).collect(), cells, found, swept)
 }
 
@@ -3391,8 +3405,44 @@ pub fn uncut_places_declining(
     limit: usize,
     declined: &[DeclinedLevel],
 ) -> (Vec<UncutPlace>, usize, usize) {
-    let (places, cells, found, _) = uncut_scan(target, field, stock, program, limit, declined);
+    let (places, cells, found, _) = uncut_scan(Level::new(), target, field, stock, program, limit, declined);
     (places, cells, found)
+}
+
+/// Seed the distance transform while classifying the design footprint and
+/// remaining material. A carried column must still have material between
+/// its near depth and its own far face, even when the design needs a hole.
+#[inline(always)]
+fn uncut_masks<S: Simd>(simd: S, need: &[f64], field: &Field) -> (Vec<bool>, Vec<bool>, Vec<f32>) {
+    let mut wanted = Vec::with_capacity(need.len());
+    let mut short = Vec::with_capacity(need.len());
+    let mut half = Vec::with_capacity(need.len());
+    let n = S::f64s::N;
+    let mut at = 0;
+    if !simd.level().is_fallback() {
+        while at + n <= need.len() {
+            let load = |a: &[f64]| S::f64s::from_slice(simd, &a[at..at + n]);
+            let required = load(need);
+            let depth = load(&field.depth);
+            let end = field.end.as_deref().map_or_else(|| S::f64s::splat(simd, field.stock), load);
+            let want = required.simd_gt(MISSED_TOL_MM);
+            let left = want & (required - depth).simd_gt(MISSED_TOL_MM) & (end - depth).simd_gt(MISSED_TOL_MM);
+            for k in 0..n {
+                wanted.push(want[k] != 0);
+                short.push(left[k] != 0);
+                half.push(if left[k] != 0 { f32::INFINITY } else { 0.0 });
+            }
+            at += n;
+        }
+    }
+    for (i, &required) in need.iter().enumerate().skip(at) {
+        let want = required > MISSED_TOL_MM;
+        let left = want && required - field.depth[i] > MISSED_TOL_MM && field.end_at(i) - field.depth[i] > MISSED_TOL_MM;
+        wanted.push(want);
+        short.push(left);
+        half.push(if left { f32::INFINITY } else { 0.0 });
+    }
+    (wanted, short, half)
 }
 
 /// **The reading behind [`uncut_places_declining`], with the sentence that says what it forgave.**
@@ -3405,6 +3455,7 @@ pub fn uncut_places_declining(
 /// forgives a band of material without a word reads as a check that never saw it, and the post's
 /// header and the setup sheet carry the operator's copy.
 fn uncut_scan(
+    level: Level,
     target: &Target,
     field: &Field,
     stock: f64,
@@ -3502,36 +3553,8 @@ fn uncut_scan(
             }
         }
     }
-    // The cells that must come off. `wanted` is also the map the places are a *share* of.
-    let wanted: Vec<bool> = need.iter().map(|d| *d > MISSED_TOL_MM).collect();
-    // The cells the simulation has not taken down to what the design asks. A cell that needs
-    // nothing, or that is within the tolerance of the design's surface, is the part.
-    let mut short = vec![false; cells];
-    for at in 0..cells {
-        // **The material standing where the design has none.** `depth` is where a column's
-        // material starts; `end` is where it stops, which is the stock's own floor on a blank and
-        // the far face A left on a carried stock. Both halves are needed: a column whose material
-        // ends above the depth the design asks for is open there, and one that holds nothing at
-        // all is open however deep the field's single reading went. Reading the depth alone made
-        // every carried cell into material hung from the block's floor, so a mouth the plan had
-        // correctly finished read closed.
-        if need[at] > MISSED_TOL_MM
-            && need[at] - field.depth[at] > MISSED_TOL_MM
-            && field.end_at(at) - field.depth[at] > MISSED_TOL_MM
-        {
-            short[at] = true;
-        }
-    }
-    // **How wide is the material standing at each cell?** The distance from a standing cell to the
-    // nearest cell that is not standing is half the width of the place there, and that is what
-    // decides whether any cutter in the job could have entered it at all. A 4/8-neighbour chamfer
-    // transform over the standing cells: one pass down, one pass up, in cells.
-    let mut half = vec![f32::INFINITY; cells];
-    for at in 0..cells {
-        if !short[at] {
-            half[at] = 0.0;
-        }
-    }
+    let (wanted, mut short, mut half) = dispatch!(level, simd => uncut_masks(simd, &need, field));
+    // A 4/8-neighbour chamfer transform over the standing cells, in cells.
     let (side, diag) = (1.0_f32, std::f32::consts::SQRT_2);
     for j in 0..ny {
         for i in 0..nx {
@@ -4852,7 +4875,7 @@ pub fn verify_on_from_declining(
     declined: &[DeclinedLevel],
 ) -> Report {
     let sweep = verification_sweep(program, start);
-    verify_with_sweep(program, stock, cell_mm, target, limit, bench, uncut, start, declined, sweep)
+    verify_with_sweep(Level::new(), program, stock, cell_mm, target, limit, bench, uncut, start, declined, sweep)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4875,8 +4898,194 @@ fn verification_sweep(program: &Program, start: Option<&Field>) -> VerificationS
     }
 }
 
+#[derive(Default)]
+struct Engagement {
+    cuts: bool,
+    engaged: bool,
+    entering: bool,
+}
+
+/// Per-move inputs to the SIMD rejection tests. The scalar report writer
+/// still decides edge allowances, intent, attribution and tie order.
+struct ScanChecks<'a> {
+    target: Option<&'a Target>,
+    intended: Option<&'a [f64]>,
+    aligned: bool,
+    tabs: &'a HashMap<usize, f64>,
+    climbs: bool,
+    retracting: bool,
+    cover2: f64,
+    wall_flute: Option<f64>,
+    assembly: Option<(&'a ToolAssembly, &'a mut Option<Clearance>)>,
+}
+
+impl ScanChecks<'_> {
+    #[inline(always)]
+    fn candidates<S: Simd>(
+        &self, simd: S, start: usize, cy: f64, p: &Projection<S::f64s>, reach_z: S::f64s,
+        depth: S::f64s, end: S::f64s, r: f64, half: f64, rapid: bool,
+    ) -> S::mask64s {
+        let covered = p.off2.simd_le(self.cover2);
+        let mut needed = S::mask64s::splat(simd, 0);
+        if rapid {
+            if !self.retracting {
+                needed = covered & (-depth).simd_gt(reach_z + GOUGE_TOL_MM);
+            }
+            return needed;
+        }
+        if let Some(l) = self.wall_flute {
+            needed |= p.off2.simd_gt(r * r) & p.off2.simd_le((r + 2.0 * half).powi(2))
+                & depth.simd_lt(end) & (-depth - p.z - l).simd_gt(1e-6);
+        }
+        if covered.all_false() {
+            return needed;
+        }
+        if let Some(target) = self.target {
+            // Coarsened targets and carried fields need the actual map lookup.
+            let load = |map: &[f64]| {
+                if self.aligned {
+                    S::f64s::from_slice(simd, &map[start..start + S::f64s::N])
+                } else {
+                    S::f64s::from_fn(simd, |k| map[target.cell_of(p.cx[k], cy)])
+                }
+            };
+            let top = load(&target.top);
+            let bottom = load(&target.bottom);
+            // Keep the exact two comparisons from the report writer. The
+            // underside test also counts through-cuts that produce no finding.
+            let mut gouge = (top - reach_z).simd_gt(GOUGE_TOL_MM);
+            if let Some(map) = self.intended {
+                let meant = load(map);
+                let declared = meant.abs().simd_lt(f64::INFINITY);
+                gouge = (declared & (meant - reach_z).simd_gt(GOUGE_TOL_MM + INTEND_SLACK_MM)) | (!declared & gouge);
+            }
+            needed |= covered & top.abs().simd_lt(f64::INFINITY) & (gouge | reach_z.simd_lt(bottom - GOUGE_TOL_MM));
+        }
+        if !self.climbs && !self.tabs.is_empty() {
+            let tops = S::f64s::from_fn(simd, |k| self.tabs.get(&(start + k)).copied().unwrap_or(f64::NEG_INFINITY));
+            needed |= covered & reach_z.simd_lt(tops - TAB_TOL_MM);
+        }
+        needed
+    }
+
+    // The shank follows the cutter into its own hole. Outside that disc
+    // it can meet the full pre-move column. Keep positive zero in reports.
+    #[inline(always)]
+    fn assembly_at(&mut self, depth: f64, r: f64, cy: f64, p: &Projection<f64>) -> Option<Enter> {
+        let (asm, least) = self.assembly.as_mut()?;
+        let surface = if depth == 0.0 { 0.0 } else { -depth };
+        let surface = if p.off2 <= r * r { surface.min(p.z) } else { surface };
+        let seen = least.get_or_insert(Clearance { shank: None, holder: None, bodies: Vec::new() });
+        asm.enter_and_update([p.cx - p.px, cy - p.py], surface, p.z, [p.px, p.py, p.z], GOUGE_TOL_MM, seen)
+    }
+}
+
+/// Reduce engagement separately. Visit potential findings in row and
+/// lane order, including equal-depth ties. Tests can request every sample.
+#[inline(always)]
+#[allow(clippy::cast_precision_loss)]
+fn pre_cut_scan<S: Simd>(
+    simd: S, field: &Field, segment: &Segment, xs: std::ops::Range<usize>, ys: std::ops::Range<usize>,
+    reach: f64, r: f64, half: f64, tip: FieldTip, rapid: bool, check_spindle: bool,
+    mut checks: Option<ScanChecks<'_>>,
+    mut visit: impl FnMut(usize, f64, Projection<f64>, f64, Option<Enter>),
+) -> Engagement {
+    let [cw, ch] = field.cell_size();
+    let left = -field.width / 2.0;
+    let vertical = segment.vertical;
+    let descending = segment.to[2] - segment.from[2] < -1e-6;
+    let mut flags = Engagement::default();
+    let rim2 = (r + half).powi(2);
+    let reach2 = reach * reach;
+    // A flank reaches the centre and the engagement rim at different heights.
+    // Keep the original scalar path for fallback and incomplete chunks.
+    let scalar_contact = |at: usize, p: &Projection<f64>, flags: &mut Engagement| {
+        let off = p.off2.sqrt();
+        if !rapid && p.off2 <= rim2 && field.depth[at] < field.end_at(at) {
+            let rim_z = tip.z_at((off - half).max(0.0), p.z);
+            if -field.depth[at] > rim_z + 1e-6 {
+                flags.engaged |= !vertical;
+                flags.entering |= descending && (!vertical || p.off2 <= r * r);
+            }
+            flags.cuts |= check_spindle && -field.depth[at] > rim_z + GOUGE_TOL_MM;
+        }
+        tip.z_at(off, p.z)
+    };
+    let n = S::f64s::N;
+    for j in ys {
+        let cy = -field.height / 2.0 + (j as f64 + 0.5) * ch;
+        let mut i = xs.start;
+        if !simd.level().is_fallback() {
+            while i + n <= xs.end {
+                let start = j * field.nx + i;
+                let p = segment.project_chunk(simd, i, left, cw, cy);
+                i += n;
+                let outside = p.off2.simd_gt(reach2);
+                if outside.all_true() {
+                    continue;
+                }
+                let load = |a: &[f64]| S::f64s::from_slice(simd, &a[start..start + n]);
+                let depth = load(&field.depth);
+                let end = field.end.as_deref().map_or_else(|| S::f64s::splat(simd, field.stock), load);
+                // This scan has always used sqrt(off2), unlike the stock raster.
+                let off = if tip.is_flat() { S::f64s::splat(simd, 0.0) } else { p.off2.sqrt() };
+                let reach_z = tip.z_chunk(simd, off, p.z);
+                if !rapid {
+                    let standing = !outside & p.off2.simd_le(rim2) & depth.simd_lt(end);
+                    let rim_z = tip.z_chunk(simd, (off - half).max_precise(0.0), p.z);
+                    let contact = standing & (-depth).simd_gt(rim_z + 1e-6);
+                    flags.engaged |= !vertical && contact.any_true();
+                    if descending {
+                        let entry = if vertical { contact & p.off2.simd_le(r * r) } else { contact };
+                        flags.entering |= entry.any_true();
+                    }
+                    flags.cuts |= check_spindle && (standing & (-depth).simd_gt(rim_z + GOUGE_TOL_MM)).any_true();
+                }
+                let mut report = !outside;
+                let mut measure = S::mask64s::splat(simd, 0);
+                if let Some(check) = &checks {
+                    report &= check.candidates(simd, start, cy, &p, reach_z, depth, end, r, half, rapid);
+                    if !rapid && let Some((asm, seen)) = &check.assembly {
+                        let surface = p.off2.simd_le(r * r).select((-depth).min_precise(p.z), -depth);
+                        measure = !outside & asm.clearance_lanes(simd, surface, p.z, seen.as_ref());
+                    }
+                }
+                if (report | measure).all_false() {
+                    continue;
+                }
+                for k in 0..n {
+                    if report[k] == 0 && measure[k] == 0 {
+                        continue;
+                    }
+                    let sample = p.lane(k);
+                    let hit = if measure[k] != 0 {
+                        checks.as_mut().and_then(|c| c.assembly_at(depth[k], r, cy, &sample))
+                    } else {
+                        None
+                    };
+                    if report[k] != 0 || hit.is_some() {
+                        visit(start + k, cy, sample, reach_z[k], hit);
+                    }
+                }
+            }
+        }
+        for i in i..xs.end {
+            let at = j * field.nx + i;
+            let p = segment.project(left + (i as f64 + 0.5) * cw, cy);
+            if p.off2 > reach2 {
+                continue;
+            }
+            let reach_z = scalar_contact(at, &p, &mut flags);
+            let hit = if rapid { None } else { checks.as_mut().and_then(|c| c.assembly_at(field.depth[at], r, cy, &p)) };
+            visit(at, cy, p, reach_z, hit);
+        }
+    }
+    flags
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_with_sweep(
+    level: Level,
     program: &Program,
     stock: [f64; 3],
     cell_mm: f64,
@@ -5208,12 +5417,6 @@ fn verify_with_sweep(
         let mut fast: Option<Worst> = None;
         let mut tab: Option<Worst> = None;
         let mut held: Option<Meeting> = None;
-        // Whether this move removes material — its tip below the surface standing at a cell it
-        // covers. The one thing the spindle check needs from the geometry: a program that cuts
-        // nothing needs no spindle, and an air cut is exactly that program.
-        let mut cuts = false;
-        let mut engaged = false;
-        let mut entering = false;
         // A lateral cut beside a surviving column carries the unfluted
         // section past its crest even when every individual step is shallow.
         let wall_flute = flute.filter(|&l| {
@@ -5232,27 +5435,26 @@ fn verify_with_sweep(
             (((from[1].min(to[1]) - reach + height / 2.0) / ch).floor().max(0.0) as usize).min(ny),
             (((from[1].max(to[1]) + reach + height / 2.0) / ch).ceil().max(0.0) as usize).min(ny),
         );
-        for j in j0..j1 {
-            #[allow(clippy::cast_precision_loss)]
-            let cy = -height / 2.0 + (j as f64 + 0.5) * ch;
-            for i in i0..i1 {
-                #[allow(clippy::cast_precision_loss)]
-                let cx = -width / 2.0 + (i as f64 + 0.5) * cw;
-                let t = if vertical { 0.0 } else { (((cx - from[0]) * dx + (cy - from[1]) * dy) / len2).clamp(0.0, 1.0) };
-                let px = from[0] + dx * t;
-                let py = from[1] + dy * t;
-                let off2 = (cx - px) * (cx - px) + (cy - py) * (cy - py);
-                if off2 > reach * reach {
-                    continue;
-                }
-                // A vertical move spans its two heights; the lower one is what reaches material.
-                let z = if vertical { from[2].min(to[2]) } else { from[2] + dz * t };
-                // **What the cutter reaches at this cell.** A flat or a ball reaches `z`; a cone
-                // reaches the height its flank stands at, `off` mm from the axis — so a V-carve's
-                // shallow pass beside a wall is judged by the shallow cut it really makes instead
-                // of by the depth of its point.
-                let reach_z = tip.z_at(off2.sqrt(), z);
-                let at = j * nx + i;
+        let segment = Segment { from, to, dx, dy, len2, vertical };
+        let checks = ScanChecks {
+            target,
+            // merge_intent keeps one floor map per operation.
+            intended: target.and_then(|t| t.intent.iter().find(|i| i.op == m.op).map(|i| i.floor.as_slice())),
+            aligned: target.is_some_and(|t| {
+                t.nx == nx && t.ny == ny && t.width == width && t.height == height && t.cw == cw && t.ch == ch
+            }),
+            tabs: &tabs,
+            climbs,
+            retracting,
+            cover2,
+            wall_flute,
+            assembly: assemblies.get(m.slot).zip(least.get_mut(m.slot)),
+        };
+        let Engagement { cuts, engaged, entering } = dispatch!(level, simd => pre_cut_scan(
+            simd, &field, &segment, i0..i1, j0..j1, reach, r, half, tip, m.rapid, spindle_words.is_some(), Some(checks),
+            #[inline(always)]
+            |at, cy, p, reach_z, hit| {
+                let Projection { cx, px, py, z, off2 } = p;
                 if m.rapid {
                     // **A lift straight up is not a rapid into material.** The post writes exactly
                     // this move at every operation boundary (`program.rs:457`); a move that only
@@ -5265,7 +5467,7 @@ fn verify_with_sweep(
                             keep(&mut fast, surface - reach_z, [px, py, z], surface);
                         }
                     }
-                    continue;
+                    return;
                 }
                 // Include the first unswept row even when the tool rim
                 // lies just outside a row of cell centres.
@@ -5277,20 +5479,6 @@ fn verify_with_sweep(
                     let over = -field.depth[at] - z - l;
                     if over > 1e-6 && row.wall.is_none_or(|w| over > w.0) {
                         row.wall = Some((over, m.index, m.line, [px, py, z]));
-                    }
-                }
-                // Engagement includes cells straddling the rim. The eroded
-                // gouge footprint below intentionally excludes those cells.
-                if off2 <= (r + half).powi(2) && field.depth[at] < field.end_at(at) {
-                    let rim_z = tip.z_at((off2.sqrt() - half).max(0.0), z);
-                    if -field.depth[at] > rim_z + 1e-6 {
-                        engaged |= !vertical;
-                        entering |= dz < -1e-6 && (!vertical || off2 <= r * r);
-                    }
-                    if spindle_words.is_some() && -field.depth[at] > rim_z + GOUGE_TOL_MM {
-                        // The tip is below the material standing here, so this move takes some:
-                        // the surface is what the field holds *before* the move is swept in.
-                        cuts = true;
                     }
                 }
                 if off2 <= cover2 {
@@ -5365,46 +5553,14 @@ fn verify_with_sweep(
                         keep(&mut tab, top - reach_z, [px, py, z], top);
                     }
                 }
-                // **The assembly, not the diameter.** The material standing at this cell *before*
-                // this move (the field has been swept up to it, and nothing here has been swept
-                // yet) is tested against the whole tool: the flutes are the cutter doing its job —
-                // the gouge check owns the cut — while the shank above them and the collet and
-                // holder above that are not cutting anything, and the **lowest** of them the
-                // material reaches is what this move would hit. That is the crash the height field
-                // cannot catch by itself: the tip clears the wall it is cutting beside, and the
-                // part 17 mm up the tool does not.
-                let surface = -field.depth[at];
-                // `-0.0` prints as "-0.00", and a finding that measures from "-0.00 mm" reads like
-                // a sign error to the operator. The top of the blank is 0, not minus nothing.
-                let surface = if surface == 0.0 { 0.0 } else { surface };
-                // **What the tool can meet here, after this move's own cut.** Inside the cutter's
-                // own disc this move has just taken the cell down to the tip: a plunge deeper than
-                // the flutes leaves the column the flutes cut, and the shank follows it down that
-                // hole — there is nothing at `z + flute` for it to enter. The pre-move field
-                // describes the cell only *outside* the cutter's disc, which is where a shank wider
-                // than the flutes, or a wall standing beside the pass, really meets material.
-                //
-                // Measured on the E13g lid's Ø3.4 bores: each enters with `G1 Z-25.300` on T1's
-                // 17 mm flute, and judging the shank against the un-swept column reported 501
-                // "shank 7.80 mm into the wall at z = -8.30" failures on a program whose flutes had
-                // already cut that very column.
-                let surface = if off2 <= r * r { surface.min(z) } else { surface };
-                if let Some(asm) = assemblies.get(m.slot) {
-                    let offset = [cx - px, cy - py];
-                    if let Some(e) = asm.enter(offset, surface, z, GOUGE_TOL_MM) {
-                        let worst = if e.part == Part::Holder { &mut held } else { &mut crash };
-                        if worst.as_ref().is_none_or(|w: &Meeting| e.into > w.hit.into) {
-                            *worst = Some(Meeting { hit: e, at: [px, py, e.bottom] });
-                        }
+                if let Some(e) = hit {
+                    let worst = if e.part == Part::Holder { &mut held } else { &mut crash };
+                    if worst.as_ref().is_none_or(|w: &Meeting| e.into > w.hit.into) {
+                        *worst = Some(Meeting { hit: e, at: [px, py, e.bottom] });
                     }
-                    // The gap it kept instead: the least over the program is the sentence a clean
-                    // job is owed, so it is measured at every cell the tool could reach, not just
-                    // where it touched something.
-                    let seen = least[m.slot].get_or_insert(Clearance { shank: None, holder: None, bodies: Vec::new() });
-                    asm.update_clearances(offset, surface, z, [px, py, z], seen);
                 }
-            }
-        }
+            },
+        ));
         if clearance_cells > cleared_before {
             clearance_moves += 1;
         }
@@ -5653,11 +5809,8 @@ fn verify_with_sweep(
             });
         }
         let changed = match sweep {
-            VerificationSweep::DepthOnly => {
-                field.sweep_verification_depth(from, to, r, tip);
-                None
-            }
-            VerificationSweep::Full => field.sweep(from, to, r, tip),
+            VerificationSweep::DepthOnly => field.sweep_at_level::<true>(level, from, to, r, tip, 0.0, 1.0),
+            VerificationSweep::Full => field.sweep_at_level::<false>(level, from, to, r, tip, 0.0, 1.0),
             #[cfg(test)]
             VerificationSweep::Reference => field.sweep_reference(from, to, r, tip),
         };
@@ -5674,7 +5827,7 @@ fn verify_with_sweep(
     // stock still stands anywhere the design says it must not, once the whole program has run. It
     // is the last question because it is a question about the finished stock, not about a move.
     let (missed, missed_cells, missed_places, swept) = match target {
-        Some(target) if uncut => missed_reading(target, &field, stock[2], program, declined, limit),
+        Some(target) if uncut => missed_reading(level, target, &field, stock[2], program, declined, limit),
         _ => (Vec::new(), 0, 0, None),
     };
     for hits in clamps.into_values() {

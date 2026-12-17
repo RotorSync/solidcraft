@@ -894,87 +894,94 @@ impl StockModel {
         let half_cell_y = tch_init * 0.5;
 
         for j in 0..ny {
+            // Both the centre ray and the full-cell extrema depend only on Y.
+            let y_t = out.field.cell_centre(0, j)[1];
+            let y_cell_lo = y_t - half_cell_y;
+            let y_cell_hi = y_t + half_cell_y;
+            let row_blank = if is_cyl {
+                let y_c = ox * c0 + oy * s0;
+                let z_c = -ox * s0 + oy * c0;
+                let r_eff = r_cyl + 1e-4;
+                let dy = y_t - y_c;
+                let rem2 = r_eff * r_eff - dy * dy;
+                let raster_blank = if rem2 > 0.0 {
+                    let dz_cyl = rem2.sqrt();
+                    let lo = (axis_depth - (z_c + dz_cyl)).clamp(0.0, thickness);
+                    let hi = (axis_depth - (z_c - dz_cyl)).clamp(0.0, thickness);
+                    (hi - lo > 1e-5).then_some((lo, hi))
+                } else {
+                    None
+                };
+                // R20-P0-03: Exact conservative near/far extrema over ALL `y in [y_cell_lo, y_cell_hi]`:
+                // achieved at the closest `y` in the cell to cylinder axis `y_c`!
+                let dy_min = if y_c < y_cell_lo {
+                    y_cell_lo - y_c
+                } else if y_c > y_cell_hi {
+                    y_c - y_cell_hi
+                } else {
+                    0.0
+                };
+                let rem2_cons = r_eff * r_eff - dy_min * dy_min;
+                let cons_blank = if rem2_cons > 0.0 {
+                    let dz_max = rem2_cons.sqrt();
+                    let lo = (axis_depth - (z_c + dz_max)).clamp(0.0, thickness);
+                    let hi = (axis_depth - (z_c - dz_max)).clamp(0.0, thickness);
+                    (hi - lo > 1e-5).then_some((lo, hi))
+                } else {
+                    None
+                };
+                Some((raster_blank, cons_blank))
+            } else if let Some(sec) = rect_sec {
+                // R8-P0-04: Exact analytical per-column intersection of the vertical ray at
+                // `y_t` with the rotated rectangular/square section in the A0 section frame:
+                //   y_0(z_t) =  y_t * ca + z_t * sa  in [cy - hw, cy + hw]
+                //   z_0(z_t) = -y_t * sa + z_t * ca  in [cz - hh, cz + hh]
+                let hw = sec.width * 0.5 + 1e-5;
+                let hh = sec.height * 0.5 + 1e-5;
+                let [cy, cz] = sec.centre;
+                let z_min = axis_depth - thickness;
+                let z_max = axis_depth;
+                let raster_blank = clip_linear_slab(z_min, z_max, sa, y_t * ca - cy, hw)
+                    .and_then(|(lo, hi)| clip_linear_slab(lo, hi, ca, -y_t * sa - cz, hh))
+                    .and_then(|(z1, z2)| {
+                        let lo = (axis_depth - z2).clamp(0.0, thickness);
+                        let hi = (axis_depth - z1).clamp(0.0, thickness);
+                        (hi - lo > 1e-5).then_some((lo, hi))
+                    });
+                // R20-P0-03: Exact 2D convex polygon clipping of `[y_cell_lo, y_cell_hi] x [z_min, z_max]`
+                // against the 4 half-planes of the rotated rectangular section so even a rotated
+                // corner peaking inside `(y_cell_lo, y_cell_hi)` is captured with zero error!
+                let box_poly = [
+                    (y_cell_lo, z_min),
+                    (y_cell_hi, z_min),
+                    (y_cell_hi, z_max),
+                    (y_cell_lo, z_max),
+                ];
+                let p1 = clip_poly_hp(&box_poly, ca, sa, cy + hw);
+                let p2 = clip_poly_hp(&p1, -ca, -sa, -(cy - hw));
+                let p3 = clip_poly_hp(&p2, -sa, ca, cz + hh);
+                let p4 = clip_poly_hp(&p3, sa, -ca, -(cz - hh));
+                let cons_blank = if p4.len() >= 3 {
+                    let zc_min = p4.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+                    let zc_max = p4.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+                    let lo = (axis_depth - zc_max).clamp(0.0, thickness);
+                    let hi = (axis_depth - zc_min).clamp(0.0, thickness);
+                    (hi - lo > 1e-5).then_some((lo, hi))
+                } else {
+                    None
+                };
+                Some((raster_blank, cons_blank))
+            } else {
+                None
+            };
             for i in 0..nx {
                 let cell = j * nx + i;
-                let [x, y_t] = out.field.cell_centre(i, j);
-                let y_cell_lo = y_t - half_cell_y;
-                let y_cell_hi = y_t + half_cell_y;
-                let raster_blank: Option<(f64, f64)>;
-                let cons_blank: Option<(f64, f64)>;
-
-                if is_cyl {
-                    let y_c = ox * c0 + oy * s0;
-                    let z_c = -ox * s0 + oy * c0;
-                    let r_eff = r_cyl + 1e-4;
-                    let dy = y_t - y_c;
-                    let rem2 = r_eff * r_eff - dy * dy;
-                    raster_blank = if rem2 > 0.0 {
-                        let dz_cyl = rem2.sqrt();
-                        let lo = (axis_depth - (z_c + dz_cyl)).clamp(0.0, thickness);
-                        let hi = (axis_depth - (z_c - dz_cyl)).clamp(0.0, thickness);
-                        (hi - lo > 1e-5).then_some((lo, hi))
-                    } else {
-                        None
-                    };
-                    // R20-P0-03: Exact conservative near/far extrema over ALL `y in [y_cell_lo, y_cell_hi]`:
-                    // achieved at the closest `y` in the cell to cylinder axis `y_c`!
-                    let dy_min = if y_c < y_cell_lo {
-                        y_cell_lo - y_c
-                    } else if y_c > y_cell_hi {
-                        y_c - y_cell_hi
-                    } else {
-                        0.0
-                    };
-                    let rem2_cons = r_eff * r_eff - dy_min * dy_min;
-                    cons_blank = if rem2_cons > 0.0 {
-                        let dz_max = rem2_cons.sqrt();
-                        let lo = (axis_depth - (z_c + dz_max)).clamp(0.0, thickness);
-                        let hi = (axis_depth - (z_c - dz_max)).clamp(0.0, thickness);
-                        (hi - lo > 1e-5).then_some((lo, hi))
-                    } else {
-                        None
-                    };
-                    out.field.material[cell] = if raster_blank.is_some() { 1 } else { 0 };
-                } else if let Some(sec) = rect_sec {
-                    // R8-P0-04: Exact analytical per-column intersection of the vertical ray at
-                    // `y_t` with the rotated rectangular/square section in the A0 section frame:
-                    //   y_0(z_t) =  y_t * ca + z_t * sa  in [cy - hw, cy + hw]
-                    //   z_0(z_t) = -y_t * sa + z_t * ca  in [cz - hh, cz + hh]
-                    let hw = sec.width * 0.5 + 1e-5;
-                    let hh = sec.height * 0.5 + 1e-5;
-                    let [cy, cz] = sec.centre;
-                    let z_min = axis_depth - thickness;
-                    let z_max = axis_depth;
-                    raster_blank = clip_linear_slab(z_min, z_max, sa, y_t * ca - cy, hw)
-                        .and_then(|(lo, hi)| clip_linear_slab(lo, hi, ca, -y_t * sa - cz, hh))
-                        .and_then(|(z1, z2)| {
-                            let lo = (axis_depth - z2).clamp(0.0, thickness);
-                            let hi = (axis_depth - z1).clamp(0.0, thickness);
-                            (hi - lo > 1e-5).then_some((lo, hi))
-                        });
-                    // R20-P0-03: Exact 2D convex polygon clipping of `[y_cell_lo, y_cell_hi] x [z_min, z_max]`
-                    // against the 4 half-planes of the rotated rectangular section so even a rotated
-                    // corner peaking inside `(y_cell_lo, y_cell_hi)` is captured with zero error!
-                    let box_poly = [
-                        (y_cell_lo, z_min),
-                        (y_cell_hi, z_min),
-                        (y_cell_hi, z_max),
-                        (y_cell_lo, z_max),
-                    ];
-                    let p1 = clip_poly_hp(&box_poly, ca, sa, cy + hw);
-                    let p2 = clip_poly_hp(&p1, -ca, -sa, -(cy - hw));
-                    let p3 = clip_poly_hp(&p2, -sa, ca, cz + hh);
-                    let p4 = clip_poly_hp(&p3, sa, -ca, -(cz - hh));
-                    cons_blank = if p4.len() >= 3 {
-                        let zc_min = p4.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
-                        let zc_max = p4.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
-                        let lo = (axis_depth - zc_max).clamp(0.0, thickness);
-                        let hi = (axis_depth - zc_min).clamp(0.0, thickness);
-                        (hi - lo > 1e-5).then_some((lo, hi))
-                    } else {
-                        None
-                    };
-                    out.field.material[cell] = if raster_blank.is_some() { 1 } else { 0 };
+                let x = out.field.cell_centre(i, j)[0];
+                let (raster_blank, cons_blank);
+                if let Some((raster, conservative)) = row_blank {
+                    raster_blank = raster;
+                    cons_blank = conservative;
+                    out.field.material[cell] = u8::from(raster.is_some());
                 } else if out.field.material[cell] == 0 {
                     raster_blank = None;
                     cons_blank = out
@@ -2457,6 +2464,10 @@ impl StockModel {
     /// one reading of the block that puts the material at the wrong end, which is how the check
     /// and the plan came to disagree.
     pub fn field_on(&self, cell: f64) -> Field {
+        self.resample::<true>(cell)
+    }
+
+    fn resample<const FAST: bool>(&self, cell: f64) -> Field {
         let mut out = Field::at_cell([self.field.width, self.field.height, self.field.stock], cell);
         out.blank_section = self.field.blank_section;
         let [sw, sh] = self.field.cell_size();
@@ -2499,6 +2510,12 @@ impl StockModel {
             (si0.min(si1), si0.max(si1), sj0.min(sj1), sj0.max(sj1))
         };
 
+        // A single ordinary source has identical raster and conservative
+        // channels. An explicit override (even an empty one) always wins.
+        let ordinary = |src: usize| {
+            self.field.depth[src].is_finite() && !self.field.non_disc_intervals.contains_key(&src)
+                && (self.split_intervals.is_empty() || !self.split_intervals.contains_key(&src))
+        };
         let Some(floor) = &self.floor else {
             // R16-P1-03 & R23-P1-02: Conservatively aggregate ALL overlapping source cells when
             // resampling (coarsening NEVER erases surviving material in a half-cleared cell!).
@@ -2507,6 +2524,13 @@ impl StockModel {
                 for i in 0..out.nx {
                     let (si0, si1, sj0, sj1) = src_range(i, j);
                     let dst = j * out.nx + i;
+                    let src = sj0 * snx + si0;
+                    if FAST && si0 == si1 && sj0 == sj1 && ordinary(src) {
+                        let mat = self.field.material.get(src).copied().unwrap_or(0) != 0;
+                        out.material[dst] = u8::from(mat);
+                        out.depth[dst] = if mat { self.field.depth[src].clamp(0.0, out.stock) } else { out.stock };
+                        continue;
+                    }
                     let mut min_depth = out.stock;
                     let mut any_mat = false;
                     let mut any_src_nd = false;
@@ -2554,6 +2578,7 @@ impl StockModel {
         };
         // **A carried stock starts where its material really is.** Aggregate ALL overlapping
         // source cells conservatively so coarsening preserves surviving bands & conservative intervals!
+        let aligned = floor.nx == snx && floor.ny == sny && floor.width == self.field.width && floor.height == self.field.height;
         let [fw, fh] = floor.cell_size();
         let mut depth = Vec::with_capacity(out.nx * out.ny);
         let mut ends = Vec::with_capacity(out.nx * out.ny);
@@ -2566,6 +2591,16 @@ impl StockModel {
             for i in 0..out.nx {
                 let (si0, si1, sj0, sj1) = src_range(i, j);
                 let dst = j * out.nx + i;
+                let src = sj0 * snx + si0;
+                if FAST && aligned && si0 == si1 && sj0 == sj1 && ordinary(src) {
+                    let mat = self.field.material.get(src).copied().unwrap_or(0) != 0;
+                    let lo = self.field.depth[src].clamp(0.0, out.stock);
+                    let hi = floor.depth[src].clamp(lo, out.stock);
+                    material[dst] = u8::from(mat);
+                    depth.push(lo);
+                    ends.push(if mat && hi - lo > 1e-5 { hi } else { lo });
+                    continue;
+                }
                 raw_bands.clear();
                 raw_nd.clear();
                 let mut any_mat = false;
@@ -3795,6 +3830,36 @@ fn cells(w: f64, h: f64, cell: f64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave8_ordinary_resampling_matches_interval_merge() {
+        for carried in [false, true] {
+            let mut field = Field::at_cell([6.7, 0.5, 5.0], 0.1);
+            let mut ends = vec![5.0; field.depth.len()];
+            ends[..4].copy_from_slice(&[0.0, 1e-5, 1.00001e-5, 1.0]);
+            field.depth[3] = 2.0;
+            field.material[4] = 0;
+            field.material[63] = 0;
+            field.non_disc_intervals.insert(63, vec![(0.1, 1.0)]);
+            field.non_disc_intervals.insert(64, Vec::new());
+            field.split_bands.insert(65, vec![(0.0, 1.0), (2.0, 4.0)]);
+            if carried {
+                field = field.with_ends(ends);
+            }
+            let stock = StockModel::from_field(field);
+            for cell in [0.05, 0.1, 0.2] {
+                let fast = stock.field_on(cell);
+                let slow = stock.resample::<false>(cell);
+                assert_eq!(fast.depth, slow.depth);
+                assert_eq!(fast.end, slow.end);
+                assert_eq!(fast.material, slow.material);
+                assert_eq!(fast.split_bands, slow.split_bands);
+                for i in 0..fast.depth.len() {
+                    assert_eq!(fast.non_disc_intervals.get(&i), slow.non_disc_intervals.get(&i));
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_cut_lowers_the_surface_and_leaves_the_rest_of_the_blank() {

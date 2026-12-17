@@ -433,7 +433,7 @@ fn padded_arc_and_exact_rim_match_reference_including_conservative_only_changes(
     let p = [0.25, 0.25, -6.0];
     for (r, pad, err) in [(1.0, 0.0, 0.0), (1.0, 0.4, 0.2), (1.5, 0.0, 0.16)] {
         let dirty = fast.cut_with_snapshot_padded_arc(p, p, r, pad, Tip::Flat, err, Field::snapshot_cell);
-        assert_eq!(dirty, reference.cut_piece::<false, false>(p, p, r, pad, Tip::Flat, err, Field::snapshot_cell));
+        assert_eq!(dirty, reference.cut_piece::<false, false>(fearless_simd::Level::fallback(), p, p, r, pad, Tip::Flat, err, Field::snapshot_cell));
         assert_same_cut(&fast, &reference);
     }
     assert!(!fast.non_disc_intervals.is_empty());
@@ -443,7 +443,7 @@ fn padded_arc_and_exact_rim_match_reference_including_conservative_only_changes(
     }
     let dirty = fast.cut(p, p, 2.0, Tip::Flat);
     assert!(dirty.is_some());
-    assert_eq!(dirty, reference.cut_piece::<false, false>(p, p, 2.0, 0.0, Tip::Flat, 0.0, Field::snapshot_cell));
+    assert_eq!(dirty, reference.cut_piece::<false, false>(fearless_simd::Level::fallback(), p, p, 2.0, 0.0, Tip::Flat, 0.0, Field::snapshot_cell));
     assert_same_cut(&fast, &reference);
     assert!(fast.non_disc_intervals.is_empty());
 }
@@ -457,11 +457,144 @@ fn depth_only_matches_reference_bitwise_and_leaves_auxiliary_channels_alone() {
     fast.non_disc_intervals.insert(mid, vec![(0.0, 8.0)]);
     let mut reference = fast.clone();
     for (a, b, radius, tip) in sweep_cases() {
-        fast.sweep_verification_depth(a, b, radius, tip);
+        fast.sweep_at_level::<true>(fearless_simd::Level::new(), a, b, radius, tip, 0.0, 1.0);
         reference.sweep_reference(a, b, radius, tip);
         assert_eq!(float_bits(&fast.depth), float_bits(&reference.depth));
         assert!(fast.cover.iter().all(|v| v.to_bits() == 0));
         assert_eq!(fast.non_disc_intervals.keys().count(), 1);
         assert_eq!(fast.non_disc_intervals.get(&mid).unwrap(), &[(0.0, 8.0)]);
+    }
+}
+
+#[test]
+fn wave8_native_chunks_match_scalar_at_word_boundaries_and_tails() {
+    use fearless_simd::Level;
+    let mut seed = Field::filled(67, 7, 10.0, 1.4, 8.0);
+    for cell in [63, 64, 65] {
+        seed.non_disc_intervals.insert(cell, vec![(0.0, 8.0)]);
+    }
+    assert_eq!(seed.non_disc_intervals.interval_presence_mask(62, 4), 0b1110);
+    assert_eq!(seed.non_disc_intervals.interval_presence_mask(63, 2), 3);
+    seed.non_disc_intervals.remove(&64);
+    assert_eq!(seed.non_disc_intervals.interval_presence_mask(63, 4), 0b101);
+    let mut ends = vec![8.0; seed.depth.len()];
+    ends[64] = 1.0;
+    seed = seed.with_ends(ends);
+    seed.split_bands.insert(64, vec![(0.0, 1.0), (3.0, 8.0)]);
+    for (a, b, r, tip) in sweep_cases() {
+        for (pad, err) in [(0.0, 0.0), (0.28, 0.07)] {
+            let mut scalar = seed.clone();
+            let mut native = seed.clone();
+            let mut reference = seed.clone();
+            for _ in 0..2 {
+                let run = |f: &mut Field, level| f.cut_piece::<false, true>(level, a, b, r, pad, tip, err, Field::snapshot_cell);
+                let expected = reference.cut_piece::<false, false>(Level::fallback(), a, b, r, pad, tip, err, Field::snapshot_cell);
+                assert_eq!(run(&mut scalar, Level::fallback()), expected);
+                assert_eq!(run(&mut native, Level::new()), expected);
+                assert_same_cut(&native, &scalar);
+                assert_same_cut(&native, &reference);
+            }
+            scalar = seed.clone();
+            scalar.split_bands.clear();
+            native = scalar.clone();
+            for (f, level) in [(&mut scalar, Level::fallback()), (&mut native, Level::new())] {
+                f.cut_piece::<true, true>(level, a, b, r, pad, tip, err, Field::snapshot_cell);
+            }
+            assert_same_cut(&native, &scalar);
+        }
+    }
+}
+
+#[test]
+fn wave8b_mixed_flat_chunks_preserve_snapshot_order_and_bounds() {
+    use fearless_simd::Level;
+    let mut seed = field([8.25, 1.25, 6.0], 0.25);
+    // At y=0 the first pair is a rim cell followed by a fully covered
+    // cell. Subsequent pairs mix ordinary and conservative cells.
+    let row = 2 * seed.nx;
+    for i in [13, 16, 19] {
+        seed.non_disc_intervals.insert(row + i, vec![(0.0, 6.0)]);
+    }
+    let p = [0.0, 0.0, -2.0];
+    let run = |level| {
+        let mut f = seed.clone();
+        let mut snapshots = Vec::new();
+        let dirty = f.cut_piece::<false, true>(level, p, p, 1.31, 0.0, Tip::Flat, 0.0, |stock, cell| {
+            snapshots.push((cell, float_bits(&stock.depth), float_bits(&stock.cover)));
+            stock.snapshot_cell(cell)
+        });
+        (f, dirty, snapshots)
+    };
+    let (native, dirty, trace) = run(Level::new());
+    let (scalar, expected, scalar_trace) = run(Level::fallback());
+    assert!(trace.iter().any(|(cell, _, _)| *cell == row + 11));
+    assert_eq!(trace, scalar_trace);
+    assert_eq!(dirty, expected);
+    assert_same_cut(&native, &scalar);
+    assert_eq!(dirty, seed.sweep_reference(p, p, 1.31, Tip::Flat));
+    assert_same_cut(&native, &seed);
+    assert_eq!(native.non_disc_intervals.get(&(row + 16)).unwrap(), &[(2.0, 6.0)]);
+}
+
+fn wave8b_tips() -> [Tip; 4] {
+    use super::{Ball, Bull, Cone};
+    [
+        Tip::Flat,
+        Tip::Ball(Ball::new(1.25).unwrap()),
+        Tip::Bull(Bull::new(1.25, 0.375).unwrap()),
+        Tip::Cone(Cone::new(0.25, 0.6, 1.25).unwrap()),
+    ]
+}
+
+#[test]
+fn wave8b_finishing_preserves_hypot_bits_and_profile_transitions() {
+    use fearless_simd::Level;
+    for tip in wave8b_tips() {
+        for x in [0.0, 0.25_f64.next_down(), 0.25, 0.25_f64.next_up(), 0.875, 1.25] {
+            let mut seed = field([5.125, 3.125, 5.0], 0.125);
+            seed.non_disc_intervals.insert(12 * seed.nx + 20, vec![(0.0, 5.0)]);
+            let point = [x, 0.0, -2.25];
+            for (a, b) in [(point, point), (point, [-0.93, 0.71, -3.375])] {
+                let mut reference = seed.clone();
+                let expected = reference.sweep_reference(a, b, 1.25, tip);
+                for level in [Level::fallback(), Level::new()] {
+                    let mut full = seed.clone();
+                    assert_eq!(full.sweep_at_level::<false>(level, a, b, 1.25, tip, 0.0, 1.0), expected);
+                    assert_same_cut(&full, &reference);
+                    let mut depth = seed.clone();
+                    depth.sweep_at_level::<true>(level, a, b, 1.25, tip, 0.0, 1.0);
+                    assert_eq!(float_bits(&depth.depth), float_bits(&reference.depth));
+                    assert_eq!(depth.non_disc_intervals.entries, seed.non_disc_intervals.entries);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "timing only, run optimized with --ignored --nocapture"]
+fn wave8b_microbench_simd_vs_fallback() {
+    use fearless_simd::Level;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    fn time<const DEPTH_ONLY: bool>(level: Level, tip: Tip) -> f64 {
+        let mut f = field([22.0, 8.0, 6.0], 0.10);
+        let start = Instant::now();
+        for i in 0..40 {
+            let z = -1.0 - f64::from(i) * 0.1;
+            let y = f64::from(i % 7) * 0.5 - 1.5;
+            black_box(f.sweep_at_level::<DEPTH_ONLY>(level, [-9.0, y, z], [9.0, y + 0.75, z], 1.25, tip, 0.0, 1.0));
+            black_box(&f);
+        }
+        start.elapsed().as_secs_f64() * 1000.0
+    }
+
+    for tip in wave8b_tips() {
+        for (mode, run) in [("depth", time::<true> as fn(Level, Tip) -> f64), ("full", time::<false>)] {
+            let scalar = run(Level::fallback(), tip);
+            let native = run(Level::new(), tip);
+            eprintln!("{mode} {tip:?} scalar {scalar:.2} ms, native {native:.2} ms, {:.2}x", scalar / native);
+        }
     }
 }

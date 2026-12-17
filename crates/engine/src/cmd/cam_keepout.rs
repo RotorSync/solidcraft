@@ -224,13 +224,19 @@ impl Section {
     /// The signed distance from a point `offset` mm from the tool axis to this section's own
     /// footprint, mm: **negative inside** it, which is how a cell under the section reads.
     pub fn gap_at(&self, offset: [f64; 2]) -> f64 {
+        self.gap_with_radius(offset, &mut None)
+    }
+
+    /// All coaxial discs at a sample share the same exact radial distance.
+    #[inline]
+    pub(super) fn gap_with_radius(&self, offset: [f64; 2], radial: &mut Option<f64>) -> f64 {
         match self.shape {
             // The same convention as the rectangle below — outside positive, inside negative. The
             // two callers (`ToolAssembly::enter` and `ToolAssembly::clearances`) read one number
             // as "how far clear", so a disc that returned its own radius less the offset would
             // report a shank hitting every wall it clears by a millimetre, and a collar that
             // clears one as if it were inside it.
-            SectionShape::Disc { radius } => offset[0].hypot(offset[1]) - radius,
+            SectionShape::Disc { radius } => *radial.get_or_insert_with(|| offset[0].hypot(offset[1])) - radius,
             SectionShape::Rect { half, centre } => {
                 let (dx, dy) = ((offset[0] - centre[0]).abs(), (offset[1] - centre[1]).abs());
                 let (ox, oy) = (dx - half[0], dy - half[1]);

@@ -46,6 +46,7 @@ name = "sketch_target_bench"
 required-features = ["solver-profiling"]
 
 [dependencies]
+fearless_simd = "0.4"
 rustc-hash = "2.1"
 craft-plugin = { workspace = true }
 solidcraft-viewport = { workspace = true }
@@ -93,6 +94,8 @@ cam-core = { workspace = true }
 cam-post = { workspace = true }
 
 [dev-dependencies]
+# Expose Level::fallback() even on targets with baseline NEON.
+fearless_simd = { version = "0.4", features = ["force_support_fallback"] }
 # The engine's own tests may stop a plugin call's time-limit clock.
 craft-plugin = { workspace = true, features = ["test-support"] }
 solidcraft-profile = { workspace = true, features = ["enabled"] }

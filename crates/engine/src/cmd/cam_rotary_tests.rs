@@ -1556,3 +1556,46 @@ fn rotary_toolpath_set_rebuilds_cleanly_and_sheet_lists_all_index_resumes() {
         );
     }
 }
+
+#[test]
+fn wave8_cylinder_rows_match_per_cell_rays_after_aligned_carry() {
+    use crate::cmd::cam_field::BlankSectionConstraint;
+    use crate::cmd::cam_stock::StockModel;
+    let mut s = bar();
+    run(&mut s, "cam.job.create", json!({
+        "rotary": {"diameter": 40.0, "length": 60.0},
+        "placements": [{"a_deg": 0.0}, {"a_deg": 180.0}]
+    }));
+    let job = s.cam.as_ref().expect("rotary job");
+    let mut prior = StockModel::blank(job.stock_envelope()).into_field();
+    for j in 0..prior.ny {
+        for i in 0..prior.nx {
+            prior.depth[j * prior.nx + i] = if i % 2 == 0 { 0.0 } else { 3.0 };
+        }
+    }
+    let stock = StockModel::carried_from_rotary(job, &[(0.0, prior)], 0.0, 1);
+    let field = stock.field();
+    let floor = stock.floor_field().expect("carried floor");
+    let Some(BlankSectionConstraint::Cylinder { axis_depth, y_c, z_c, radius }) = field.blank_section else {
+        panic!("expected cylinder");
+    };
+    for j in 0..field.ny {
+        for i in 0..field.nx {
+            let cell = j * field.nx + i;
+            let dy = field.cell_centre(i, j)[1] - y_c;
+            let dz = (radius * radius - dy * dy).sqrt();
+            let lo = (axis_depth - (z_c + dz)).clamp(0.0, field.stock);
+            let hi = (axis_depth - (z_c - dz)).clamp(0.0, field.stock);
+            let cut = if i % 2 == 0 { 0.0 } else { 3.0 };
+            assert_eq!(field.depth[cell].to_bits(), lo.max(cut).to_bits());
+            assert_eq!(floor.depth[cell].to_bits(), hi.to_bits());
+            let near = (dy.abs() - field.cell_size()[1] * 0.5).max(0.0);
+            let extent = (radius * radius - near * near).sqrt();
+            let a = (axis_depth - (z_c + extent)).clamp(0.0, field.stock);
+            let b = (axis_depth - (z_c - extent)).clamp(0.0, field.stock);
+            if (a - lo).abs() > 1e-4 || (b - hi).abs() > 1e-4 {
+                assert_eq!(field.non_disc_intervals.get(&cell).unwrap(), &[(a.max(cut), b)]);
+            }
+        }
+    }
+}

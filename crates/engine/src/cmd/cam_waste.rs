@@ -154,6 +154,19 @@ impl Audit {
     }
 }
 
+fn ring_offsets(radius: f64) -> Vec<[f64; 2]> {
+    let mut offsets = Vec::with_capacity(16);
+    for ring in [radius * 0.5, radius] {
+        if ring.is_finite() && ring > 1e-9 {
+            for a in 0..8 {
+                let ang = std::f64::consts::TAU * f64::from(a) / 8.0;
+                offsets.push([ring * ang.cos(), ring * ang.sin()]);
+            }
+        }
+    }
+    offsets
+}
+
 /// Sample spacing along a cutting chord, mm: fine enough not to skip a pass one cutter wide, coarse
 /// enough that a 690 000-move program costs seconds rather than minutes.
 fn step_of(radius: f64) -> f64 {
@@ -192,6 +205,7 @@ fn audit_rows(start: &StockModel, rows: &[Row<'_>], inherit: &StockModel, trace:
         }
         let mut stat = RowWaste { id: row.id.to_string(), measured: true, ..RowWaste::default() };
         let step = step_of(row.radius);
+        let offsets = ring_offsets(row.radius);
         let feed = if row.feed.is_finite() && row.feed > 1e-6 { row.feed } else { 1000.0 };
         let mut prev: Option<[f64; 3]> = None;
         for segment in row.segments {
@@ -288,21 +302,7 @@ fn audit_rows(start: &StockModel, rows: &[Row<'_>], inherit: &StockModel, trace:
                     // Is the flank still in material? One ring at the cutter's own radius, and a
                     // half-radius ring: any cell standing above this cut is a wall or a ledge the
                     // pass is shaving — the roughing pass's allowance is exactly this.
-                    let mut engaged = false;
-                    'disc: for ring in [row.radius * 0.5, row.radius] {
-                        if !(ring.is_finite() && ring > 1e-9) {
-                            continue;
-                        }
-                        for a in 0..8 {
-                            let ang = std::f64::consts::TAU * (a as f64) / 8.0;
-                            let sx = x + ring * ang.cos();
-                            let sy = y + ring * ang.sin();
-                            if -stock.depth_at(sx, sy) > -depth + AIR_TOL_MM {
-                                engaged = true;
-                                break 'disc;
-                            }
-                        }
-                    }
+                    let engaged = offsets.iter().any(|&[dx, dy]| -stock.depth_at(x + dx, y + dy) > -depth + AIR_TOL_MM);
                     if engaged {
                         stat.allowance_mm += piece;
                         stat.allowance_seconds += piece_seconds;
@@ -379,6 +379,22 @@ pub fn cutting_length(moves: &[Move]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave8_ring_offsets_match_sample_order_and_bits() {
+        for radius in [0.0, 1e-9, 1.5e-9, 3.175, f64::NAN, f64::INFINITY] {
+            let mut expected = Vec::new();
+            for ring in [radius * 0.5, radius] {
+                if ring.is_finite() && ring > 1e-9 {
+                    for a in 0..8 {
+                        let angle = std::f64::consts::TAU * (a as f64) / 8.0;
+                        expected.push([(ring * angle.cos()).to_bits(), (ring * angle.sin()).to_bits()]);
+                    }
+                }
+            }
+            assert_eq!(ring_offsets(radius).iter().map(|p| p.map(f64::to_bits)).collect::<Vec<_>>(), expected);
+        }
+    }
 
     #[test]
     fn untraced_audit_matches_all_cuts_with_empty_and_repeated_rows() {
