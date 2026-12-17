@@ -39,6 +39,35 @@ fn near(a: f64, b: f64, tol: f64) -> bool {
     (a - b).abs() <= tol
 }
 
+#[test]
+fn head_nest_deburr_chords_stay_outside_the_boss_bevel() {
+    use cam_core::ops::deburr::{DeburrRequest, plan};
+
+    // Head nest, Ø4 boss at Z=-0.50. A 90° cone with a Ø0.20 flat at
+    // Z=-1.20 reaches 0.80 radially. Only 0.15 of the top may be broken.
+    let centre = P2::new(41.0, -12.0);
+    let rim = (0..267).map(|i| {
+        let a = f64::from(i) * std::f64::consts::TAU / 267.0;
+        centre + P2::new(a.cos(), a.sin()) * 2.0
+    }).collect::<Vec<_>>();
+    let rims = [rim];
+    let tool = cam_core::Tool::cone("T6", 3.175, 90.0, 0.2);
+    let mut req = DeburrRequest::new("boss", &tool, cam_core::Settings::default(), &rims, 0.3);
+    req.rim_surfaces = Some(&[-0.5]);
+    let op = plan(&req).unwrap().operation;
+    let mut moves = Vec::new();
+    super::push_moves(&op, 6, 1.5875, &mut None, super::PATH_CHORD, &mut moves, &mut Vec::new());
+    // Measure the chord interiors, not just the vertices on the fitted arc.
+    let nearest = moves.iter().filter_map(|m| {
+        let [x, y, z] = m.start?;
+        let [u, v, w] = m.end;
+        (near(z, -1.2, 1e-6) && near(w, -1.2, 1e-6)).then(|| {
+            cam_core::geom::point_segment_distance(centre, P2::new(x, y), P2::new(u, v))
+        })
+    }).fold(f64::INFINITY, f64::min);
+    assert!(near(nearest, 2.0 + 0.80 - 0.15, 0.01), "nearest axis radius {nearest}");
+}
+
 fn scratch(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("solidcraft-cam-{}-{name}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);

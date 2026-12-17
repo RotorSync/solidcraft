@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
 """Rotating real-world CAM regression harness for SolidCraft.
 
-Rotates across 5 distinct production geometries stored in `--models-dir`:
+Rotates across 11 distinct production geometries stored in `--models-dir`:
   1. pw10-plug         — 4th-axis rotary CPVC plug (verify OK, 0 failures, clean export no-force)
   2. cover-lid         — flat plate with 6 orbited countersinks, pockets, tabs, auto-deburr
   3. main-lid          — 987-face multi-level lid with auto-deburr across multiple levels
-  4. adapter-ring      — large Ø195 mm circular ring (tests max_inscribed_point & poly coverage)
-  5. facemill_dolfa_10 — 87,658-tri STL with collinear T-junction sliver (mesh.reduce -> convert -> CAM)
+  4. adapter-ring      — large Ø195 mm circular ring with pre-outline interior auto-deburr (verify OK)
+  5. facemill_dolfa_10 — 87,658-tri STL (mesh.reduce -> convert -> CAM, zero redundant air-cut pockets)
+  6. board-bracket     — 2 mm aluminum bracket (exact CAD residual attachment proof, verify OK, deburr)
+  7. bearing-cap       — aluminum bearing cap (partial CAD collapse proof, verify OK, deburr)
+  8. strip-nest        — multi-pocket CPVC fixture (fast attachment, verify OK, deburr)
+  9. head-nest         — 20-op stepped fixture (boss-chord deburr fix across 3 levels, verify OK)
+ 10. floating-housing  — CPVC housing (refuses unsafe 29.3 mm straight-shank cut on 12 mm flutes, verify OK)
+ 11. spindle           — aluminum spindle (aggregated plate-hole clamp advisories, verify OK, deburr)
 
 Usage:
   python3 scripts/cam_real_model_regression.py                  # rotate: run next 1 model
   python3 scripts/cam_real_model_regression.py --count 2        # rotate: run next 2 models
-  python3 scripts/cam_real_model_regression.py --all            # run all 5 models
+  python3 scripts/cam_real_model_regression.py --all            # run all 11 models
   python3 scripts/cam_real_model_regression.py --model cover-lid --model pw10-plug
 """
 from __future__ import annotations
@@ -31,6 +37,12 @@ MODELS_ORDER = [
     "main-lid",
     "adapter-ring",
     "facemill_dolfa_10",
+    "board-bracket",
+    "bearing-cap",
+    "strip-nest",
+    "head-nest",
+    "floating-housing",
+    "spindle",
 ]
 
 TOOLS = [
@@ -135,36 +147,38 @@ def find_cli(explicit: str | None) -> str:
 
 
 def run_cli(cli: str, steps: list[dict], timeout: int) -> tuple[list[dict], float, str]:
-    t0 = time.time()
-    cmd = [cli, "run", "--results", "-"]
-    if sys.platform == "darwin":
-        cmd = ["caffeinate", "-dimsu"] + cmd
+    t0 = time.monotonic()
     p = subprocess.run(
-        cmd,
+        ["caffeinate", "-dimsu", cli, "run", "--results", "-"],
         input=json.dumps(steps),
         text=True,
         capture_output=True,
         timeout=timeout,
     )
-    dt = time.time() - t0
+    dt = time.monotonic() - t0
     if p.returncode != 0:
         raise RuntimeError(f"solidcraft-cli rc={p.returncode} ({dt:.2f}s): {p.stderr.strip()[-600:]}")
-    data = json.loads(p.stdout)
-    res = data if isinstance(data, list) else data.get("results", [])
-    return res, dt, p.stderr
+    results = json.loads(p.stdout)
+    return results, dt, p.stderr
 
 
 def assert_no_safety_failures(name: str, verify: dict) -> dict:
-    chk = verify.get("checked", {})
-    gouges = int(chk.get("gouge_cells", -1))
-    clr = int(chk.get("clearance_cells", -1))
-    obs = int(chk.get("obstacle_moves", -1))
-    below = int(chk.get("below_table_moves", 0))
-    if gouges != 0 or clr != 0 or obs != 0 or below != 0:
+    gouges = verify.get("gouges", 0)
+    clr = verify.get("clearance_cells", 0)
+    obs = verify.get("obstacle_moves", 0)
+    below = verify.get("below_table_moves", 0)
+    if gouges or clr or obs or below:
         raise AssertionError(
-            f"{name}: safety violation in cam.verify: gouges={gouges} clr={clr} obs={obs} below_table={below}"
+            f"{name}: safety violation in cam.verify: gouges={gouges}, clearance_cells={clr}, obstacle_moves={obs}, below_table={below}"
         )
-    return {"verdict": verify.get("verdict"), "failures": verify.get("failures"), "warnings": verify.get("warnings"), "gouges": gouges, "clr": clr, "obs": obs}
+    return {
+        "verdict": verify.get("verdict"),
+        "failures": verify.get("failures"),
+        "warnings": verify.get("warnings"),
+        "gouges": gouges,
+        "clr": clr,
+        "obs": obs,
+    }
 
 
 def run_pw10_plug(cli: str, models_dir: pathlib.Path, timeout: int) -> dict:
@@ -202,6 +216,9 @@ def run_flat_case(
     timeout: int,
     expect_deburr_min: int = 0,
     check_countersink_depth_gt: float | None = None,
+    require_ok: bool = False,
+    max_ops: int | None = None,
+    max_clamp_warnings: int | None = None,
 ) -> dict:
     steps = (
         setup_steps
@@ -219,6 +236,8 @@ def run_flat_case(
     db_ops = [o for o in ops if o.get("kind") == "deburr"]
     if len(ops) == 0:
         raise AssertionError(f"{name}: cam.plan proposed 0 operations")
+    if max_ops is not None and len(ops) > max_ops:
+        raise AssertionError(f"{name}: expected <= {max_ops} ops, got {len(ops)}")
     if len(db_ops) < expect_deburr_min:
         raise AssertionError(f"{name}: expected >= {expect_deburr_min} auto-deburr ops, got {len(db_ops)}")
     if check_countersink_depth_gt is not None:
@@ -232,7 +251,28 @@ def run_flat_case(
                     f"{name}: countersink {o.get('id')} depth={d:.3f} <= {check_countersink_depth_gt:.3f} (face-Z regression!)"
                 )
     info = assert_no_safety_failures(name, ver)
+    if require_ok and (ver.get("verdict") != "OK" or ver.get("failures", 1) != 0):
+        raise AssertionError(f"{name}: expected verdict=OK with 0 failures, got {info}")
+    if max_clamp_warnings is not None:
+        clamps = sum(1 for f in ver.get("findings", []) if f.get("kind") == "clamp")
+        if clamps > max_clamp_warnings:
+            raise AssertionError(f"{name}: expected <= {max_clamp_warnings} clamp warnings, got {clamps}")
     return {"wall_s": round(dt, 2), "ops": len(ops), "deburr": len(db_ops), **info}
+
+
+def step_body_name(cli: str, step_path: pathlib.Path, timeout: int) -> str:
+    res, _, _ = run_cli(
+        cli,
+        [
+            {"command": "file.new", "params": {}},
+            {"command": "file.insert_step", "params": {"path": str(step_path)}},
+        ],
+        timeout=min(timeout, 60),
+    )
+    bodies = res[-1].get("bodies") or []
+    if not bodies:
+        raise RuntimeError(f"No bodies imported from {step_path}")
+    return bodies[0]
 
 
 def run_model(name: str, cli: str, models_dir: pathlib.Path, timeout: int) -> dict:
@@ -254,6 +294,7 @@ def run_model(name: str, cli: str, models_dir: pathlib.Path, timeout: int) -> di
                 "tools": TOOLS,
             },
             timeout=timeout,
+            expect_deburr_min=1,
             check_countersink_depth_gt=5.0,
         )
     if name == "main-lid":
@@ -280,6 +321,8 @@ def run_model(name: str, cli: str, models_dir: pathlib.Path, timeout: int) -> di
             ],
             {"machine": "carvera_c1", "material": "cpvc", "stock": [215.0, 215.0, 16.0], "tools": TOOLS},
             timeout=timeout,
+            expect_deburr_min=1,
+            require_ok=True,
         )
     if name == "facemill_dolfa_10":
         return run_flat_case(
@@ -294,6 +337,31 @@ def run_model(name: str, cli: str, models_dir: pathlib.Path, timeout: int) -> di
             ],
             {"machine": "carvera_c1", "material": "aluminum_6061", "stock": [190.0, 110.0, 38.0], "tools": TOOLS},
             timeout=timeout,
+            max_ops=5,
+        )
+    extra_specs = {
+        "board-bracket": ("board-bracket.step", "aluminum_6061", dict(expect_deburr_min=1, require_ok=True)),
+        "bearing-cap": ("bearing-cap.step", "aluminum_6061", dict(expect_deburr_min=1, require_ok=True)),
+        "strip-nest": ("strip-nest.step", "cpvc", dict(expect_deburr_min=1, require_ok=True)),
+        "head-nest": ("head-nest.step", "cpvc", dict(expect_deburr_min=1, require_ok=True)),
+        "floating-housing": ("floating-housing.step", "cpvc", dict(expect_deburr_min=1, require_ok=True, max_ops=3)),
+        "spindle": ("spindle.step", "aluminum_6061", dict(expect_deburr_min=1, require_ok=True, max_clamp_warnings=2)),
+    }
+    if name in extra_specs:
+        fname, mat, kwargs = extra_specs[name]
+        step_path = models_dir / fname
+        body = step_body_name(cli, step_path, timeout)
+        return run_flat_case(
+            name,
+            cli,
+            [
+                {"command": "file.new", "params": {}},
+                {"command": "file.insert_step", "params": {"path": str(step_path)}},
+                {"command": "select.set", "params": {"items": [{"type": "body", "name": body}]}},
+            ],
+            {"machine": "carvera_c1", "material": mat, "tools": TOOLS},
+            timeout=timeout,
+            **kwargs,
         )
     raise ValueError(f"Unknown model {name!r}; expected one of {MODELS_ORDER}")
 
@@ -314,7 +382,7 @@ def select_rotated(state_file: pathlib.Path, count: int) -> list[str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Rotating real-world CAM regression harness")
-    ap.add_argument("--all", action="store_true", help="Run all 5 models sequentially")
+    ap.add_argument("--all", action="store_true", help=f"Run all {len(MODELS_ORDER)} models sequentially")
     ap.add_argument("--model", action="append", choices=MODELS_ORDER, help="Run specific model(s)")
     ap.add_argument("--count", type=int, default=1, help="Number of models to run in rotation mode (default: 1)")
     ap.add_argument("--models-dir", default="/Users/user/cam-real-models", help="Directory containing real models")

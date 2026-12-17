@@ -548,7 +548,7 @@ pub fn plan_with_spans(req: &DeburrRequest<'_>, trimmed: &[(usize, OpenSpans)]) 
         }
     };
     let mut total_length = 0.0;
-    let mut b = PathBuilder::new(settings, floor).with_arc_fitting(req.arcs && trimmed.is_empty());
+    let mut b = PathBuilder::new(settings, floor);
     b.retract()?;
     let mut cut = 0usize;
     let mut emitted_loops = vec![0usize; req.rims.len()];
@@ -581,6 +581,18 @@ pub fn plan_with_spans(req: &DeburrRequest<'_>, trimmed: &[(usize, OpenSpans)]) 
         let rim_floor = *rim_surface - *rim_depth;
         let start_z = *rim_surface - *air_drop;
         let open = trimmed.iter().find(|(i, _)| i == src_idx);
+        // Prepared rims have material on the left. On a left turn, refitting
+        // an arc lets downstream chords shortcut into the bevel (up to 0.05 mm
+        // in simulation). Keep the 0.005 mm simplified path on those rims.
+        // Clockwise holes can still use arcs: their chords fall into air.
+        let n = ring.len();
+        let fit = req.arcs && trimmed.is_empty() && (0..n).all(|i| {
+            let a = ring[i];
+            let b = ring[(i + 1) % n];
+            let c = ring[(i + 2) % n];
+            (b - a).perp().dot(c - b) <= 0.0
+        });
+        b = b.with_arc_fitting(fit);
         let mut pts = ring.clone();
         let split = if let Some((_, spans)) = open {
             Some(spans.paths.clone())
