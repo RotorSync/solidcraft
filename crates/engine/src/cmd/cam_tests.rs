@@ -13403,3 +13403,18 @@ fn polygon_roughing_provenance_requires_the_same_region() {
     let job = s.cam.as_ref().unwrap();
     assert!(operation(job, "other").settings.feed < operation(job, "finish").settings.feed);
 }
+
+#[test]
+fn wave5_wall_reach_is_measured_at_the_perimeter() {
+    let job = traceable().cam.expect("job");
+    let mut t = job.tool_for(None).unwrap().clone();
+    t.tool.diameter = 3.175;
+    t.shank = 3.175;
+    t.tool.flute_length = 12.;
+    let check = |tool: &super::JobTool, op: &str, top| super::plan::flute_depth_refusal("housing", op, tool, 29.8, top);
+    assert!(check(&t, "pocket", -0.5).unwrap().contains("29.30"));
+    assert!(check(&t, "pocket", -18.).is_none());
+    assert!(check(&t, "drill", -0.5).is_none());
+    t.shank = 2.175;
+    assert!(check(&t, "pocket", -0.5).is_none());
+}

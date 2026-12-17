@@ -675,7 +675,7 @@ pub fn thin_chip(material: &str, diameter: f64, rpm: f64, rate: f64, flutes: u32
     })
 }
 
-/// A **feed** thinner than the material's own chip: the cut rubs, the wall warms, the swarf strings.
+/// Warn below 80% of the preset. The separate rubbing threshold is 30%.
 #[must_use]
 pub fn thin_feed(material: &str, diameter: f64, rpm: f64, feed: f64, flutes: u32) -> Option<ThinChip> {
     thin_chip(material, diameter, rpm, feed, flutes, 1.0)
@@ -2757,6 +2757,14 @@ struct Worst {
     other: f64,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Descent {
+    rate: f64,
+    mover: usize,
+    line: u32,
+    at: [f64; 3],
+}
+
 /// What one operation's cutting moves found of the spindle, as the moves are walked.
 ///
 /// One per operation, and each field the **first** move that showed the problem: a program that
@@ -2767,6 +2775,11 @@ struct SpindleWalk {
     // Extrema over lateral moves actually removing material.
     rates: Option<(f64, f64)>,
     has_move_rates: bool,
+    // One warning per entry geometry. A new lobe may plunge after a healthy ramp.
+    first_ramp: Option<Descent>,
+    slowest_plunge: Option<Descent>,
+    // Greatest flute overrun beside a standing wall, with its actual file location.
+    wall: Option<(f64, usize, u32, [f64; 3])>,
     /// The first cutting move the spindle was stopped at, where it was, and the last word applied
     /// before it (`None` for a program that writes no spindle word at all).
     stopped: Option<(usize, [f64; 3], Option<usize>)>,
@@ -4890,6 +4903,16 @@ fn verify_with_sweep(
     let mut below_table_moves = 0usize;
     let mut obstacle_moves = 0usize;
     let mut fixture_moves = 0usize;
+    // Operation indices are unique within this verification program (including setups).
+    #[derive(Default)]
+    struct ClampHits {
+        count: usize,
+        first: usize,
+        last: usize,
+        gap: f64,
+        worst: Option<Finding>,
+    }
+    let mut clamps = std::collections::BTreeMap::new();
     // **The tool's assembly**, one per ATC slot: the tip's own profile, the flutes, the shank above
     // them and the collet and holder above that, as one stack of sections. Built once, because
     // every move of an operation carries the same tool — and built as an *assembly* rather than a
@@ -5045,7 +5068,18 @@ fn verify_with_sweep(
                 if z >= -TABLE_TOL_MM {
                     continue;
                 }
-                findings.push(Finding {
+                let hits = clamps.entry((m.op, &hole.id)).or_insert_with(ClampHits::default);
+                let clearance = gap - hole.d / 2.0 - reach_r;
+                if hits.count == 0 {
+                    hits.first = m.index;
+                }
+                hits.count += 1;
+                hits.last = m.index;
+                if hits.worst.as_ref().is_some_and(|w| hits.gap < clearance || (hits.gap == clearance && w.into >= -z)) {
+                    continue;
+                }
+                hits.gap = clearance;
+                hits.worst = Some(Finding {
                     op_name: None,
                     // An **advisory**, not a failure. The check knows where the plate's tapped
                     // holes are; it cannot know which of them the operator bolted a clamp into,
@@ -5179,6 +5213,15 @@ fn verify_with_sweep(
         // nothing needs no spindle, and an air cut is exactly that program.
         let mut cuts = false;
         let mut engaged = false;
+        let mut entering = false;
+        // A lateral cut beside a surviving column carries the unfluted
+        // section past its crest even when every individual step is shallow.
+        let wall_flute = flute.filter(|&l| {
+            !m.rapid && !vertical && dz <= 1e-6 && from[2].min(to[2]) < -l
+                && tool.is_some_and(|t| r - t.shank_radius + 1e-9 < cam_core::ops::SHANK_CLEARANCE_MM)
+                && program.ops.get(m.op).is_some_and(|o| matches!(o.kind.as_str(), "pocket" | "adaptive" | "contour" | "rest" | "bore"))
+        });
+        let reach = if wall_flute.is_some() { reach.max(r + cell_mm) } else { reach };
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
         let (i0, i1) = (
             (((from[0].min(to[0]) - reach + width / 2.0) / cw).floor().max(0.0) as usize).min(nx),
@@ -5224,12 +5267,25 @@ fn verify_with_sweep(
                     }
                     continue;
                 }
+                // Include the first unswept row even when the tool rim
+                // lies just outside a row of cell centres.
+                if let Some(l) = wall_flute
+                    && off2 > r * r && off2 <= (r + cell_mm).powi(2)
+                    && field.depth[at] < field.end_at(at)
+                    && let Some(row) = walk.get_mut(m.op)
+                {
+                    let over = -field.depth[at] - z - l;
+                    if over > 1e-6 && row.wall.is_none_or(|w| over > w.0) {
+                        row.wall = Some((over, m.index, m.line, [px, py, z]));
+                    }
+                }
                 // Engagement includes cells straddling the rim. The eroded
                 // gouge footprint below intentionally excludes those cells.
                 if off2 <= (r + half).powi(2) && field.depth[at] < field.end_at(at) {
                     let rim_z = tip.z_at((off2.sqrt() - half).max(0.0), z);
-                    if !vertical && -field.depth[at] > rim_z + 1e-6 {
-                        engaged = true;
+                    if -field.depth[at] > rim_z + 1e-6 {
+                        engaged |= !vertical;
+                        entering |= dz < -1e-6 && (!vertical || off2 <= r * r);
                     }
                     if spindle_words.is_some() && -field.depth[at] > rim_z + GOUGE_TOL_MM {
                         // The tip is below the material standing here, so this move takes some:
@@ -5367,6 +5423,15 @@ fn verify_with_sweep(
                 spindle_rpm = if spindle_on { w.word.rpm } else { 0.0 };
                 spindle_word = Some(spindle_cursor);
                 spindle_cursor += 1;
+            }
+        }
+        if entering && let Some(row) = walk.get_mut(m.op) {
+            let rate = m.feed.unwrap_or_else(|| program.ops.get(m.op).map_or(0.0, |o| o.plunge));
+            let descent = Descent { rate, mover: m.index, line: m.line, at: to };
+            if !vertical {
+                row.first_ramp.get_or_insert(descent);
+            } else if rate.is_finite() && rate > 0.0 && row.slowest_plunge.is_none_or(|prev| rate < prev.rate) {
+                row.slowest_plunge = Some(descent);
             }
         }
         if engaged
@@ -5612,6 +5677,15 @@ fn verify_with_sweep(
         Some(target) if uncut => missed_reading(target, &field, stock[2], program, declined, limit),
         _ => (Vec::new(), 0, 0, None),
     };
+    for hits in clamps.into_values() {
+        if let Some(mut warning) = hits.worst {
+            warning.why.push_str(&format!(
+                ". {} affected moves, first {}, last {}. Minimum radial clearance to the hole edge: {:.3} mm",
+                hits.count, hits.first, hits.last, hits.gap
+            ));
+            findings.push(warning);
+        }
+    }
     findings.extend(missed);
 
     // The cut each operation was given, against the material's own numbers for its cutter.
@@ -5685,6 +5759,15 @@ fn verify_with_sweep(
                     op.stepdown - l
                 ),
                 fix: format!("set the stepdown to {:.2} mm or less, or hold a cutter with longer flutes", l),
+            });
+        } else if let Some((over, mover, line, at)) = walk.get(k).and_then(|w| w.wall)
+            && let Some(l) = tool.flute_length
+        {
+            findings.push(Finding {
+                op_name: None, kind: "exceeds_flute", severity: "failure", op: k,
+                mover, line, at, into: over, obstacle: None, fixture: None, part: None,
+                why: format!("{} cuts {:.2} mm below a standing wall crest with {l:.2} mm of flute. The shank lacks radial relief over the last {over:.2} mm", op.id, l + over),
+                fix: format!("use at least {:.2} mm of flute, a cutter with 0.5 mm radial relief, or another setup", l + over),
             });
         }
         // **The spindle.** Three questions the geometry cannot answer, each its own kind so the
@@ -6114,7 +6197,14 @@ fn verify_with_sweep(
         if let Some(flutes) = tool.flutes {
             let diameter = tool.radius * 2.0;
             if let Some(thin) = thin_feed(&bench.material, diameter, op.rpm, min_feed, flutes) {
-                let round_up = thin.expected * op.rpm * f64::from(flutes);
+                let teeth_per_min = op.rpm * f64::from(flutes);
+                let round_up = thin.expected * teeth_per_min;
+                let nominal_chip = op.feed / teeth_per_min;
+                let risk = if thin.per_tooth < thin.hazard {
+                    "In the rubbing/melting hazard band."
+                } else {
+                    "At or above the hazard threshold."
+                };
                 findings.push(Finding {
                     op_name: None,
                     kind: "chipload_under",
@@ -6124,30 +6214,12 @@ fn verify_with_sweep(
                     at,
                     into: thin.expected - thin.per_tooth,
                     why: format!(
-                        "`{}` runs {:.4} mm per tooth in {} where this material's own presets cut at {:.4} \
-                         ({:.4} mm of chip per mm of a Ø{:.3} mm cutter, at {:.0} rpm on {} flute(s)): under about \
-                         {:.4} a thermoplastic rubs, heats and strings rather than shearing — the edge slides on \
-                         the wall instead of lifting a chip and the swarf goes pasty in the kerf. Raise the feed \
-                         to roughly F{round_up:.0} at {:.0} rpm",
-                        op.id,
-                        thin.per_tooth,
-                        material_word(&bench.material),
-                        thin.expected,
-                        thin.ratio,
-                        diameter,
-                        op.rpm,
-                        flutes,
-                        thin.hazard,
-                        op.rpm
+                        "`{}` in {} at {:.0} rpm. Minimum engaged chip {:.4} mm/tooth (F{min_feed:.0}), nominal {nominal_chip:.4} mm/tooth (F{:.0}). \
+                         Below preferred preset (80% threshold, preset {:.4} mm/tooth). {risk} Below {:.4} mm/tooth (30% of preset), \
+                         rubbing can melt the plastic and leave strings of swarf. Preset feed F{round_up:.0}.",
+                        op.id, material_word(&bench.material), op.rpm, thin.per_tooth, op.feed, thin.expected, thin.hazard
                     ),
-                    fix: format!(
-                        "raise the feed of `{}` to about F{round_up:.0} mm/min at {:.0} rpm ({:.4} mm per tooth), \
-                         or take the same number of chips at fewer rpm — a thin chip on a thermoplastic is heat in \
-                         the wall, not a lighter cut",
-                        op.id,
-                        op.rpm,
-                        thin.expected,
-                    ),
+                    fix: format!("check engagement and machine limits before increasing feed toward F{round_up:.0} or reducing rpm"),
                     obstacle: None,
                     fixture: None,
                     part: None,
@@ -6160,9 +6232,10 @@ fn verify_with_sweep(
             // section seam is polishing rather than entering, and the repair is a heavier plunge
             // **or an entry that is not a plunge at all** — so the finding says which of the two
             // this operation does today.
-            if let Some(entry) = entry_of(program, k)
-                && let Some(thin) = thin_plunge(&bench.material, diameter, op.rpm, op.plunge, flutes)
-            {
+            let Some(row) = walk.get(k) else { continue };
+            for (entry, sample) in [(Entry::Ramp, row.first_ramp), (Entry::Straight, row.slowest_plunge)] {
+                let Some(Descent { rate, mover, line, at }) = sample else { continue };
+                let Some(thin) = thin_plunge(&bench.material, diameter, op.rpm, rate, flutes) else { continue };
                 let enough = thin.expected * op.rpm * f64::from(flutes);
                 let verb = match entry {
                     Entry::Straight => "plunges straight down",
@@ -6175,9 +6248,9 @@ fn verify_with_sweep(
                         op.rpm, thin.expected
                     ),
                     Entry::Ramp => format!(
-                        "the entry ramps, but the ramp's Z rate is still {:.0} mm/min: ramp steeper than {:.4} mm per \
+                        "the entry ramps, but the ramp feed is still {:.0} mm/min: check for {:.4} mm per \
                          tooth, or drop the descent at about F{enough:.0} mm/min",
-                        op.plunge, thin.expected
+                        rate, thin.expected
                     ),
                 };
                 findings.push(Finding {
@@ -6191,11 +6264,11 @@ fn verify_with_sweep(
                     why: format!(
                         "`{}` {verb} at {:.0} mm/min on {:.0} rpm and {} flute(s): {:.4} mm per tooth, where a plunge \
                          is held to a third of the material's own chip for the cutter — {:.4} mm per tooth in {} (a \
-                         third of the {:.4} a Ø{:.3} mm cutter takes side-on) — and below the {:.4} a thermoplastic \
-                         needs before it heats. The centre of a plunging cutter has no surface speed, so this \
-                         polishes the floor and re-welds the swarf behind the tip",
+                         third of the {:.4} a Ø{:.3} mm cutter takes side-on) — the hazard threshold is {:.4} mm per tooth. A thermoplastic \
+                         can heat below that threshold. At the centre of a plunging cutter, rubbing \
+                         can polish the floor and re-weld the swarf behind the tip",
                         op.id,
-                        op.plunge,
+                        rate,
                         op.rpm,
                         flutes,
                         thin.per_tooth,
@@ -6209,7 +6282,7 @@ fn verify_with_sweep(
                     obstacle: None,
                     fixture: None,
                     part: None,
-                    line: first_line,
+                    line,
                 });
             }
         }
@@ -6353,31 +6426,6 @@ enum Entry {
     /// A descent that travels while it drops (a ramp, or a helix round a bore): the flank is doing
     /// the cutting the whole way down, so the same Z rate takes a real chip.
     Ramp,
-}
-
-/// The entry of the operation at `op`, from its first **descending cutting** move.
-///
-/// `None` when the operation never descends in a cut — a face skim at the blank's top, a pass that
-/// starts on the part's own surface, an engrave that cuts at constant Z — because a plunge rate
-/// nothing descends at is not a number to judge.
-fn entry_of(program: &Program, op: usize) -> Option<Entry> {
-    /// Below this a move is the same height on both ends of the segment, in mm: the planner's own
-    /// chord tolerance is looser, and a float error must not read as a descent.
-    const LEVEL: f64 = 1e-6;
-    /// Below this the move does not travel horizontally, in mm.
-    const IN_PLACE: f64 = 1e-6;
-    program
-        .moves
-        .iter()
-        .filter(|m| m.op == op && !m.rapid)
-        .find_map(|m| {
-            let dz = m.to[2] - m.from[2];
-            if dz >= -LEVEL {
-                return None;
-            }
-            let (dx, dy) = (m.to[0] - m.from[0], m.to[1] - m.from[1]);
-            Some(if (dx * dx + dy * dy).sqrt() <= IN_PLACE { Entry::Straight } else { Entry::Ramp })
-        })
 }
 
 /// Read the holding tabs a finished operation left: the cells it cut to its floor less the tab's

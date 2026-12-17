@@ -105,7 +105,9 @@ impl Schedule {
         if changes.len() == 1 && changes[0].1 == base {
             return Self::default();
         }
-        Self { total, changes }
+        // Treat a nominal gap shorter than one tool radius as part of the
+        // same corner. Work cyclically so moving the seam cannot split it.
+        Self { total, changes: bridge_short_runs(&changes, total, r, base) }
     }
 
     pub fn active(&self) -> bool {
@@ -139,9 +141,77 @@ impl Schedule {
     }
 }
 
+fn bridge_short_runs(changes: &[(f64, f64)], total: f64, radius: f64, base: f64) -> Vec<(f64, f64)> {
+    let mut zones: Vec<(f64, f64, f64)> = Vec::new();
+    for (i, &(lo, rate)) in changes.iter().enumerate() {
+        if rate >= base {
+            continue;
+        }
+        let hi = changes.get(i + 1).map_or(total, |c| c.0);
+        if let Some(last) = zones.last_mut().filter(|last| lo - last.1 < radius) {
+            last.1 = hi;
+            last.2 = last.2.min(rate);
+        } else {
+            zones.push((lo, hi, rate));
+        }
+    }
+    if let Some((first, last)) = zones.first().zip(zones.last()).filter(|(first, last)| total - last.1 + first.0 < radius) {
+        let slow = first.2.min(last.2);
+        if let Some(head) = zones.first_mut() {
+            *head = (0.0, head.1, slow);
+        }
+        if let Some(tail) = zones.last_mut() {
+            *tail = (tail.0, total, slow);
+        }
+    }
+    // Leave at least half a radius between changes. Every remaining
+    // nominal gap is at least one radius, so extending a short zone cannot
+    // erase the next slow span. Count a split seam as one physical span.
+    let seam = zones.first().zip(zones.last()).filter(|(a, b)| a.0 == 0.0 && b.1 == total).map_or(0.0, |(_, b)| total - b.0);
+    let mut wrap = None;
+    for (lo, hi, rate) in &mut zones {
+        if *hi == total && seam > 0.0 {
+            continue;
+        }
+        let start = if *lo == 0.0 { -seam } else { *lo };
+        *hi = hi.max(start + 0.5 * radius);
+        if *hi > total {
+            wrap = Some((*hi - total, *rate));
+            *hi = total;
+        }
+    }
+    let mut out = vec![(0.0, base)];
+    if let Some((end, rate)) = wrap {
+        out[0].1 = rate;
+        out.push((end, base));
+    }
+    for (lo, hi, rate) in zones {
+        if lo == 0.0 {
+            out[0].1 = rate;
+        } else {
+            out.push((lo, rate));
+        }
+        if hi < total {
+            out.push((hi, base));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wave5_short_speed_recoveries_merge_across_the_seam() {
+        let short = [(0., 800.), (9.8, 516.), (9.9, 800.)];
+        let runs = bridge_short_runs(&short, 10., 2., 800.);
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs[0], (0., 516.));
+        assert!((runs[1].0 - 0.8).abs() < 1e-8);
+        let raw = [(0., 800.), (0.15, 516.), (0.3, 800.), (0.45, 490.), (1., 800.), (8., 516.), (9.9, 800.)];
+        assert_eq!(bridge_short_runs(&raw, 10., 1.5, 800.), vec![(0., 490.), (1., 800.), (8., 490.)]);
+    }
+
     #[test]
     fn adjacent_convex_turn_ends_the_slowdown() {
         let profile = [(0., 0.), (8., 0.), (8., 5.), (8.5, 5.), (8.5, 10.), (0., 10.)].map(|(x, y)| P2::new(x, y));
@@ -152,19 +222,14 @@ mod tests {
     #[test]
     fn round_od_and_density_independent_long_walls() {
         for n in [64, 256, 1024] {
-            let circle: Vec<_> = (0..n)
-                .map(|k| P2::polar(5.0, std::f64::consts::TAU * f64::from(k) / f64::from(n)))
-                .collect();
+            let circle: Vec<_> = (0..n).map(|k| P2::polar(5.0, std::f64::consts::TAU * f64::from(k) / f64::from(n))).collect();
             assert!(!Schedule::new(&circle, true, 2.0, 100.0, Some(0.0)).active());
             let inner = Schedule::new(&circle, false, 2.0, 100.0, Some(0.0));
             assert_eq!(inner.changes, vec![(0.0, 70.0)]);
             let mut line: Vec<_> = (0..=n).map(|k| P2::new(100.0 * f64::from(k) / f64::from(n), 0.0)).collect();
             line.extend([P2::new(100.0, 100.0), P2::new(0.0, 100.0)]);
             let s = Schedule::new(&line, false, 2.0, 100.0, Some(40.0));
-            assert_eq!(
-                s.spans(10.0, 110.0, 100.0),
-                vec![(10.0, 98.0, 100.0), (98.0, 101.0, 40.0), (101.0, 110.0, 100.0)]
-            );
+            assert_eq!(s.spans(10.0, 110.0, 100.0), vec![(10.0, 98.0, 100.0), (98.0, 101.0, 40.0), (101.0, 110.0, 100.0)]);
         }
     }
 }

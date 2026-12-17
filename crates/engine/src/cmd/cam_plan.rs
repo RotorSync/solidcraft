@@ -6410,32 +6410,17 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
             // flutes and `cam.plan.accept`, which measures every row it takes, refused a plan the
             // panel had just offered ("depth … is deeper than tool … flute length"). A proposal
             // its own acceptance path will not take is not a proposal.
-            //
-            // **The acceptance path's own rule, on the acceptance path's own ruler.**
-            // `cam.plan.accept` holds a side cut to the depth **below the top of the blank**
-            // through `flute_depth_refusal`, and forgives only a proven *column* — a void with
-            // air all round the cutter body. This site once excused the same cut whenever the
-            // loop's own radial room was wide, on a cut read from the local surface: two
-            // readings accept does not make, and the plan was thrown back on the carried side of
-            // the E13g lid (t_801a1904). The refusal is made here with the identical arithmetic;
-            // the loop then falls through to the long-flute cutter below rather than losing the
-            // feature.
-            //
-            // **Both halves of the chooser stand behind it.** The check used to run only on the
-            // priced arm, so a row *inside* the planning budget was measured and offered at any
-            // depth `measure` accepted — and `measure` builds the motion, it never asks how far
-            // down the cutter's flutes are. On the E13g lid's carried side the mouth pocket was
-            // exactly that: a full pocket to the part's own underside on the Ø12.7 shop mill,
-            // refused by `cam.plan.accept` and leaving that whole side with no plan at all
-            // (t_ab3b255a). One rule, made once, before either arm.
-            let cut = floor.depth.max(0.0);
+            let wall_top = region_of_loops(&job.loops, &[ordinal]).map_or(0.0, |region| {
+                let halo = region.inflate(tool.shank.max(tool.tool.diameter) / 2.0 + cam_core::ops::SHANK_CLEARANCE_MM);
+                stock.highest_surface_in(&halo)
+            });
+            let cut = (floor.depth + wall_top.min(0.0)).max(0.0);
             let flute = tool.tool.flute_length;
-            let pillared = probe.region.as_ref().is_some_and(|r| r.column);
-            if !pillared && flute.is_finite() && flute > 0.0 && cut > flute + 1e-9 {
+            if crate::cmd::cam::plan::wall_relief(tool) + 1e-9 < cam_core::ops::SHANK_CLEARANCE_MM && cut > flute + 1e-9 {
                 refusals.push((
                     tool.tool.diameter,
                     format!(
-                        "T{}: this cut reaches {cut:.2} mm below the top of the blank, deeper than its {flute:.2} mm flute, and the loop is not a proven column — the cutter body above the flutes would be in the wall at the floor",
+                        "T{}: this cut reaches {cut:.2} mm below the surrounding wall, deeper than its {flute:.2} mm flute — the cutter body above the flutes would be in the wall at the floor",
                         tool.number
                     ),
                 ));
@@ -6872,14 +6857,11 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                 // row's own depth is added to) made a Ø3.4 hole with 0.70 mm of column left read as
                 // a 0.70 mm cut when it is 25.30 mm below the blank's top, so the row was offered and
                 // `cam.plan.accept` refused it on T1's 17 mm flute — 12 fixtures red (t_b4be9a31).
-                // The wall for this cut is the *gorge* the column stands in: a Ø12.7 in a Ø42.20
-                // opening has 14.75 mm of it and nothing for a shank to bear on, a Ø3.175 in a Ø3.4
-                // bore none.
                 let shank_r = tool.shank.max(tool.tool.diameter) / 2.0;
                 let halo = region.inflate(shank_r + cam_core::ops::SHANK_CLEARANCE_MM);
                 let wall_top = if halo.is_empty() { 0.0 } else { stock.highest_surface_in(&halo) };
                 let cut = (depth + wall_top.min(0.0)).max(0.0);
-                let room = (inner - shank_r).max(0.0);
+                let room = crate::cmd::cam::plan::wall_relief(tool);
                 let flute = tool.tool.flute_length;
                 if flute.is_finite() && flute > 0.0 && cut > flute + 1e-9 && room + 1e-9 < cam_core::ops::SHANK_CLEARANCE_MM {
                     refusals.push(format!(
@@ -8137,12 +8119,13 @@ fn reconcile_open_columns(
                 refusals.push(format!("T{} is wider than the place's {inscribed:.3} mm half-width", tool.number));
                 continue;
             }
-            let cut = depth.max(0.0);
-            let room = (inscribed - tool.tool.diameter / 2.0).max(0.0);
+            let halo = region.inflate(tool.shank.max(tool.tool.diameter) / 2.0 + cam_core::ops::SHANK_CLEARANCE_MM);
+            let cut = (depth + stock.highest_surface_in(&halo).min(0.0)).max(0.0);
+            let room = crate::cmd::cam::plan::wall_relief(tool);
             let flute = tool.tool.flute_length;
             if flute.is_finite() && flute > 0.0 && cut > flute + 1e-9 && room + 1e-9 < cam_core::ops::SHANK_CLEARANCE_MM {
                 refusals.push(format!(
-                    "T{}: the row cuts to {cut:.2} mm below the top of the blank, deeper than its {flute:.2} mm flute, and the wall stands only {room:.2} mm from its shank",
+                    "T{}: the row cuts to {cut:.2} mm below the surrounding wall, deeper than its {flute:.2} mm flute, and the wall stands only {room:.2} mm from its shank",
                     tool.number
                 ));
                 continue;
@@ -9627,6 +9610,17 @@ fn floor_groups(
     groups
 }
 
+// Match the facing coverage tolerance only where the live stock confirms
+// the faced plane. Preserve fine steps elsewhere and all manual requests.
+fn remaining_level_travel(surface: f64, floor: f64, faced: Option<f64>) -> f64 {
+    let tol = if faced.is_some_and(|z| (surface - z).abs() <= crate::cmd::cam::plan::FLOOR_EPS) {
+        FACE_RESIDUAL_TOL_MM
+    } else {
+        crate::cmd::cam::plan::FLOOR_EPS
+    };
+    if surface <= floor + tol { 0.0 } else { surface - floor }
+}
+
 /// The blank the machined face does not reach, cleared level by level.
 ///
 /// A plan is written against **one face**, and on a stepped part that face is one level of many.
@@ -10046,6 +10040,8 @@ fn blank_levels(
     floors.sort_by(|a, b| b.z.total_cmp(&a.z).then(a.index.cmp(&b.index)));
     let links = crate::cmd::cam::plan::StepLinks::new(body, &job.frame);
     let groups = floor_groups(&floors, body, &job.frame, surface, &links);
+    let faced = ops.iter().rev().find(|o| o.spec.op == "face" && o.spec.setup == site)
+        .and_then(|o| o.spec.skim.map(|skim| o.surface - skim));
     for group in &groups {
         let face = &floors[group.anchor];
         let (index, z) = (face.index, face.z);
@@ -10122,13 +10118,18 @@ fn blank_levels(
         // already taken to this level's own floor. If that leaves nothing of a face that really has
         // ground, every pass a row would make is travel through air: the level is reported, naming
         // the row that opened it, rather than planned at full depth.
-        if (level_cleared.area().abs() < 1.0 && area_mm2 >= 1.0 || stepped && stock.highest_surface_in(ground) <= z)
+        let surface_z = stock.highest_surface_in(ground);
+        let travel = remaining_level_travel(surface_z, z, faced);
+        if (level_cleared.area().abs() < 1.0 && area_mm2 >= 1.0 || travel == 0.0)
             && state_of(job, &probe) != "present"
         {
             let at = face.region.max_inscribed_point().map(|(a, _)| a).unwrap_or(P2::ORIGIN);
             let opener = ops.iter().rev().find(|o| target_reaches(job, setup_body, &o.target, at)).map(|o| format!("`{}`", o.spec.id));
             let stood = stock.depth_at(at.x, at.y);
             let why = match opener {
+                _ if travel == 0.0 && surface_z > z => format!(
+                    "the remaining {:.4} mm over this level is within the automatic coverage tolerance", surface_z - z
+                ),
                 Some(id) => format!(
                     "the ground it stands over is already open: the rows ahead of this one have taken it to {stood:.2} mm below the top of the blank, \
                      which is at or below the {depth:.2} mm this level cuts to — {id} reaches this ground on its way past, so a pass of its own would \
@@ -10165,7 +10166,6 @@ fn blank_levels(
         let mut chosen: Option<(&JobTool, Measured)> = None;
         let mut priced: Option<(&JobTool, Work)> = None;
         let mut refusals = Vec::new();
-        let travel = if stepped { (depth + stock.highest_surface_in(&level_cleared)).max(0.0) } else { depth };
         let mut stand_cache: Option<StandingAbove> = None;
         let mut rooms: Vec<(f64, Option<LevelRoom>)> = Vec::new();
         let mut room_of = |radius: f64, rooms: &mut Vec<(f64, Option<LevelRoom>)>| -> Option<(f64, f64)> {
@@ -10263,7 +10263,7 @@ fn blank_levels(
             let wall_top = if halo.is_empty() { 0.0 } else { stock.highest_surface_in(&halo) };
             let cut = (depth + wall_top.min(0.0)).max(0.0);
             let flute = tool.tool.flute_length;
-            if flute.is_finite() && flute > 0.0 && cut > flute + 1e-9 {
+            if cut > flute + 1e-9 && crate::cmd::cam::plan::wall_relief(tool) + 1e-9 < cam_core::ops::SHANK_CLEARANCE_MM {
                 refusals.push(format!(
                     "T{}: this level is {cut:.2} mm below the top of the blank, deeper than its {flute:.2} mm flute: give this level a cutter with at least {cut:.2} mm of flute, or take it in a second setup",
                     tool.number
@@ -15722,6 +15722,16 @@ mod level_leftover_tests {
 #[cfg(test)]
 mod cutter_disc_tests {
     use super::*;
+
+    #[test]
+    fn wave5_faced_level_needs_no_new_pocket() {
+        assert_eq!(super::remaining_level_travel(-3.2, -3.2, None), 0.0);
+        assert_eq!(super::remaining_level_travel(-3.2, -3.21, Some(-3.2)), 0.0);
+        assert!(super::remaining_level_travel(-3.2, -3.21, None) > 0.0);
+        assert!(super::remaining_level_travel(-3.2, -3.27, Some(-3.2)) > 0.0);
+        assert_eq!(super::remaining_level_travel(-3.2, -3.2009, None), 0.0);
+        assert!((super::remaining_level_travel(-3.2, -4.0, None) - 0.8).abs() < 1e-9);
+    }
 
     #[test]
     fn indexed_tops_match_source_order_at_bin_edges_and_barycentric_seams() {

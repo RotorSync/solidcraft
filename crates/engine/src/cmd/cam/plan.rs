@@ -4724,34 +4724,26 @@ fn level_standing_note(floor_z: f64, tool: &str, stand: &StandingAbove) -> Strin
     )
 }
 
-/// **A cut deeper than the flutes is a cut the shank makes.** Worked out per operation, not per
-/// pass: nine 4 mm passes under a 19.05 mm flute are each inside the flute and the ninth reaches
-/// 31.35 mm — 12.30 mm of cutter body above its flutes is in the wall, and the flutes have nowhere
-/// left to clear the chip. `cam.verify` already names such a pass (`exceeds_flute`), but it judges
-/// one pass against the flute, so a release cut planned to a depth that only the accumulation
-/// reaches goes unnoticed until the post refuses it. The row that asks for the depth is the row
-/// that has to change, so the check belongs here, at accept time.
-///
-/// Only a **stated** flute length is judged: a job that does not say how long its cutters are is
-/// planned as it always was, and the check's own `limits` already tells the operator the shank was
-/// measured against the planner's default.
-///
-/// **A cut with no wall beside it is not a wall cut.** `gorge` is the radius of the void the row
-/// cuts inside, mm — the mouth of a hole right through the part, which a column row clears — and a
-/// cutter whose body has [`cam_core::ops::SHANK_CLEARANCE_MM`] of air all round it cannot rub on
-/// anything, however far below its flutes the floor is. Without this the E13g lid's Ø42.20 opening
-/// could not be cut from side A at all: 31.55 mm deep inside a Ø42.20 mouth on a Ø12.7 with
-/// 19.05 mm of flute, and the cutter body sits in the design's own void (t_b4be9a31). A pocket in
-/// a wall gets `gorge` 0 and is refused exactly as before; the forgiveness is the planner's own
-/// priced rule, applied where the acceptance path can see the same geometry.
-fn flute_depth_refusal(id: &str, op: &str, tool: &JobTool, floor: f64, gorge: f64, wall_top: f64) -> Option<String> {
+/// At the perimeter the cutter centre is only one cutting radius from the
+/// wall. A wide opening gives no extra clearance at that point.
+pub(crate) fn wall_relief(tool: &JobTool) -> f64 {
+    if tool.shank.is_finite() && tool.shank > 0.0 {
+        ((tool.tool.diameter - tool.shank) * 0.5).max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Compare accumulated depth below live surrounding stock with the resolved
+/// flute length. A short stepdown does not shorten the wall.
+pub(super) fn flute_depth_refusal(id: &str, op: &str, tool: &JobTool, floor: f64, wall_top: f64) -> Option<String> {
     // Drills are the exception the trade already knows: a peck cycle clears the chips, and a
     // drill's shank is turned down below its flutes exactly so the hole may be deeper than they
     // are (see `material_floor`). Only a side cut needs its flutes over the whole depth.
     if !matches!(op, "pocket" | "adaptive" | "contour" | "trace" | "face" | "engrave" | "vcarve" | "deburr" | "rest") {
         return None;
     }
-    let flute = tool.flute_length.filter(|f| f.is_finite() && *f > 0.0)?;
+    let flute = tool.tool.flute_length;
     // `wall_top` (<= 0.0) is the highest standing stock surface within shank clearance of this
     // cut: if earlier operations already cleared the entire surrounding surface down to e.g.
     // z = -16.50 mm, cutting a 1.36 mm deep groove to -17.86 mm only engages 1.36 mm of flute,
@@ -4761,9 +4753,7 @@ fn flute_depth_refusal(id: &str, op: &str, tool: &JobTool, floor: f64, gorge: f6
     if engaged <= flute + 1e-6 {
         return None;
     }
-    let shank_r = tool.shank.max(tool.tool.diameter) / 2.0;
-    let room = gorge - shank_r;
-    if room + 1e-9 >= cam_core::ops::SHANK_CLEARANCE_MM {
+    if wall_relief(tool) + 1e-9 >= cam_core::ops::SHANK_CLEARANCE_MM {
         return None;
     }
     Some(format!(
@@ -4946,15 +4936,6 @@ fn highest_surface_under(stock: Option<&StockModel>, centres: impl Iterator<Item
     }
 }
 
-/// The radial room between a cutter's shank and the wall of a hole it bores down, mm:
-/// `(hole − shank)/2`, the worst hole of the set. The shank is the tool's stated one, or the
-/// cutting diameter when the job states none — a cutter and its shank are the same width unless
-/// the setup says otherwise.
-fn shank_room(holes: &[Hole], tool: &Tool) -> f64 {
-    let shank = tool.shank.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(tool.diameter);
-    holes.iter().map(|h| ((h.diameter - shank) / 2.0).max(0.0)).fold(f64::INFINITY, f64::min)
-}
-
 /// **The underside of the material a hole cuts through**, mm in the stock frame.
 ///
 /// A through hole is commanded past the part's own underside — it has to break out — and on the
@@ -4993,12 +4974,6 @@ fn material_floor(part: Option<&cam_verify::Target>, holes: &[Hole], stock: f64)
         }
     }
     bottom
-}
-
-/// The radial room between a cutter and the wall of a pocket it clears, mm: how much wider the
-/// pocket is than the cutter at its narrowest, which is the gorge its shank goes down.
-fn pocket_room(region: &Region, diameter: f64) -> f64 {
-    region.max_inscribed_point().map_or(0.0, |(_, r)| (r - diameter / 2.0).max(0.0))
 }
 
 /// The depth a **cone** operation really cuts, mm below the surface, worked out before it is
@@ -6217,17 +6192,6 @@ pub(crate) fn plan_or_empty_rest(
         rest_note_at = Some(notes.len());
         notes.push(r.words.clone());
     }
-    // **The gorge its cutter stands in**, but only for a row that has already shown the planner it
-    // cuts a void: `CamRegion::column` is written only where `cam_plan` has proved the mouth holds no
-    // part material at any height. Widening this to every wide region was tried and reverted inside
-    // one afternoon: it also excused the E13g mouth's *loop* pocket, whose traced boundary bleeds
-    // about 1.5 mm into the part's own wall, and the deeper row then ground that wall — 200 gouge
-    // findings (t_b4be9a31). A wall cut is refused on its flutes, as before.
-    let gorge = if spec.region.as_ref().is_some_and(|r| r.column) {
-        picked.as_ref().and_then(|s| s.area.max_inscribed_point()).map_or(0.0, |(_, radius)| radius)
-    } else {
-        0.0
-    };
     let wall_top = if let Some(stock_model) = stock {
         let shank_r = job_tool.shank.max(job_tool.tool.diameter) / 2.0;
         let halo_pad = shank_r + cam_core::ops::SHANK_CLEARANCE_MM;
@@ -6260,7 +6224,7 @@ pub(crate) fn plan_or_empty_rest(
     } else {
         0.0
     };
-    if let Some(why) = flute_depth_refusal(&id, op.as_str(), job_tool, floor, gorge, wall_top) {
+    if let Some(why) = flute_depth_refusal(&id, op.as_str(), job_tool, floor, wall_top) {
         return Err(bad(cmd, why));
     }
     // The rims a `deburr` breaks, when this operation is one: the placement keeps them beside the
@@ -6776,7 +6740,7 @@ pub(crate) fn plan_or_empty_rest(
                 req.corner_min_feed = corner_min_feed;
                 req.cap_ring_feed = power_limited;
                 req.reach =
-                    Reach { surface: surf, clearance: pocket_room(region, job_tool.tool.diameter), ..Reach::default() };
+                    Reach { surface: surf, clearance: wall_relief(job_tool), ..Reach::default() };
                 req.material = job.material.clone();
                 req.arcs = true;
                 req.radial_stock = stock_to_leave;
@@ -6968,7 +6932,7 @@ pub(crate) fn plan_or_empty_rest(
                 // pocket's work, not its walls — and the keep-outs are already out of it.
                 let mut req = AdaptiveRequest::new(&id, &job_tool.tool, settings, region, -floor);
                 req.reach =
-                    Reach { surface: highest_surface(stock, region), clearance: pocket_room(region, job_tool.tool.diameter), ..Reach::default() };
+                    Reach { surface: highest_surface(stock, region), clearance: wall_relief(job_tool), ..Reach::default() };
                 req.material = job.material.clone();
                 req.arcs = true;
                 req.radial_stock = stock_to_leave;
@@ -7545,9 +7509,8 @@ pub(crate) fn plan_or_empty_rest(
                 };
                 req.entry_limit = entry_limit;
                 req.ramp_angle_deg = ramp_angle;
-                // The wall is the hole's own; the shank is the cutter's. In a wide opening there
-                // is room to spare and the flute length is not a reach; in a hole a hair over the
-                // cutter the shank is against the wall the moment it passes the flutes.
+                // The orbit finishes against the wall. Only actual shank relief
+                // provides clearance there, independent of the bore diameter.
                 let bore_surface = match stock {
                     Some(st) => holes
                         .iter()
@@ -7557,7 +7520,7 @@ pub(crate) fn plan_or_empty_rest(
                 };
                 req.reach = Reach {
                     surface: if bore_surface.is_finite() { bore_surface } else { 0.0 },
-                    clearance: shank_room(&holes, &job_tool.tool),
+                    clearance: wall_relief(job_tool),
                     bottom: material_floor(part, &holes, job.stock_envelope()[2]),
                 };
                 req.material = job.material.clone();

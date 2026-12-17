@@ -514,7 +514,7 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
     let mut cut_to = start_z;
     let mut report = DirectionReport::new(&req.policy);
 
-    let allow_plunge = matches!(req.entry, EntryMode::Plunge) || allows_plunge(&req.material);
+    let hop = HopEntry::new(req.entry, &req.material);
     let feed_slot = super::engagement_feed_for(&settings, 1.0, &req.material);
     let feed_step = super::engagement_feed_for(
         &settings,
@@ -527,6 +527,17 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
     // of dragging the cutter across the floor.
     let max_cleanup_stay_down = (3.0 * tool.diameter).max(3.0 * stepover);
 
+    // Only a repeated, identical set of rings proves the previous floor.
+    // Erode the actual swept bands, not just the nominal pocket outline.
+    // A radiused cutter can leave scallops above the 0.5 mm link height.
+    // A bull nose with no specified radius also reports zero corner radius.
+    let flat_floor = tool.is_flat() && tool.corner_radius.unwrap_or(0.0) == 0.0;
+    let skim = if flat_floor && levels.len() > 1 && req.level_regions.is_empty() && open_air_entry.is_none() {
+        // Include fitting and posting roundoff. Offset failure means retract.
+        first.as_ref().and_then(|swept| swept.try_inflate(-tool_r - 0.005).ok())
+    } else {
+        None
+    };
     for z in &levels {
         // Optional per-Z-level stock-aware region override: skip completely cleared Z levels or
         // clear only the remaining uncut sub-region so deeper pockets do not cut air over
@@ -565,7 +576,7 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
                         stepdown: settings.stepdown.min((cut_to - *z).max(1e-3)),
                         ramp_angle_deg: req.ramp_angle_deg,
                         mode: req.entry,
-                        allow_plunge,
+                        allow_plunge: hop.allow_plunge,
                         towards: l_first_start,
                     }) {
                         let links_first = l_first_ring.is_some_and(|ring| {
@@ -595,7 +606,7 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
                                 ring,
                                 cut_to,
                                 *z,
-                                allow_plunge,
+                                hop,
                                 req.ramp_angle_deg,
                                 &req.policy,
                                 req.corner_min_feed,
@@ -615,7 +626,7 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
                         &l_cleanup,
                         cut_to,
                         *z,
-                        allow_plunge,
+                        hop,
                         req.ramp_angle_deg,
                         &req.policy,
                         req.corner_min_feed,
@@ -658,7 +669,7 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
                     stepdown: settings.stepdown.min(start_z - req.depth),
                     ramp_angle_deg: req.ramp_angle_deg,
                     mode: req.entry,
-                    allow_plunge: allows_plunge(&req.material),
+                    allow_plunge: hop.allow_plunge,
                     towards: first_ring_start,
                 }) {
                     Ok(ep) => plan = Some(ep),
@@ -687,7 +698,19 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
                     });
                 if !skip_dummy_entry {
                     // Return to the column the previous level cleared, then enter.
-                    b.reenter(entry_plan.arrival(), cut_to)?;
+                    let arrival = entry_plan.arrival();
+                    if let Some(p) = b.position().filter(|p| {
+                        (p.z - cut_to).abs() <= 1e-6
+                        && p.xy().dist(arrival) > 1e-6
+                        && skim.as_ref().is_some_and(|cleared| skim_inside(&allowed, cleared, p.xy(), arrival))
+                    }) {
+                        let height = (cut_to + 0.5).min(settings.safe_z);
+                        b.feed(P3::at(p.xy(), height))?;
+                        b.feed(P3::at(arrival, height))?;
+                        b.air_reenter_to(P3::at(arrival, cut_to))?;
+                    } else {
+                        b.reenter(arrival, cut_to)?;
+                    }
                     match entry_plan.mode {
                         EntryMode::Helix => entry::helix(&mut b, &entry_plan, cut_to, *z)?,
                         EntryMode::Ramp => entry::ramp(&mut b, &entry_plan, cut_to, *z)?,
@@ -710,7 +733,7 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
                     ring,
                     cut_to,
                     *z,
-                    allow_plunge,
+                    hop,
                     req.ramp_angle_deg,
                     &req.policy,
                     req.corner_min_feed,
@@ -730,7 +753,7 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
             &cleanup,
             cut_to,
             *z,
-            allow_plunge,
+            hop,
             req.ramp_angle_deg,
             &req.policy,
             req.corner_min_feed,
@@ -773,7 +796,7 @@ fn cut_cleanup_rings(
     cleanup: &[Region],
     cut_to: f64,
     z: f64,
-    allow_plunge: bool,
+    hop: HopEntry,
     ramp_angle_deg: f64,
     policy: &DirectionPolicy,
     minimum: Option<f64>,
@@ -820,7 +843,7 @@ fn cut_cleanup_rings(
             ring,
             cut_to,
             z,
-            allow_plunge,
+            hop,
             ramp_angle_deg,
             policy,
             minimum,
@@ -843,7 +866,7 @@ fn cut_loops(
     ring: &Region,
     cut_to: f64,
     z: f64,
-    allow_plunge: bool,
+    hop: HopEntry,
     ramp_angle_deg: f64,
     policy: &DirectionPolicy,
     minimum: Option<f64>,
@@ -896,7 +919,7 @@ fn cut_loops(
             &loop_pts,
             cut_to,
             z,
-            allow_plunge,
+            hop,
             ramp_angle_deg,
             max_stay_down,
             minimum
@@ -906,6 +929,28 @@ fn cut_loops(
         b.set_feed(None);
     }
     Ok(())
+}
+
+fn skim_inside(allowed: &Region, cleared: &Region, a: P2, b: P2) -> bool {
+    allowed.segment_inside(a, b, 0.1) && cleared.segment_inside(a, b, 0.1)
+}
+
+#[derive(Clone, Copy)]
+struct HopEntry {
+    pinned_plunge: bool,
+    allow_plunge: bool,
+}
+
+impl HopEntry {
+    fn new(entry: EntryMode, material: &str) -> Self {
+        Self { pinned_plunge: entry == EntryMode::Plunge, allow_plunge: allows_plunge(material) }
+    }
+}
+
+fn fits_loop_ramp(points: &[P2], drop: f64, angle: f64) -> bool {
+    let perimeter: f64 = points.iter().zip(points.iter().skip(1)).map(|(a, b)| a.dist(*b)).sum();
+    // ramp_with_schedule caps the descent at twenty laps.
+    drop > 1e-6 && perimeter * 20.0 * angle.clamp(0.5, 45.0).to_radians().tan() >= drop
 }
 
 /// True when the interior of the link segment `a → b` stays inside `allowed`.
@@ -1075,7 +1120,7 @@ fn cut_loop(
     pts: &[P2],
     cut_to: f64,
     z: f64,
-    allow_plunge: bool,
+    hop: HopEntry,
     ramp_angle_deg: f64,
     max_stay_down: f64,
     corner: Option<(bool, f64, f64)>,
@@ -1131,11 +1176,18 @@ fn cut_loop(
         .map(|(left, r, min)| super::corner::Schedule::new(&closed, left, r, base, Some(min)))
         .filter(super::corner::Schedule::active);
     if hopped {
-        if !allow_plunge && cut_to > z + 1e-6 {
-            b.reenter(start, cut_to)?;
-            return ramp_with_schedule(b, &closed, cut_to, z, ramp_angle_deg, schedule.as_ref());
-        }
         b.reenter(start, cut_to)?;
+        if !hop.pinned_plunge && cut_to > z + 1e-6 {
+            if fits_loop_ramp(&closed, cut_to - z, ramp_angle_deg) {
+                return ramp_with_schedule(b, &closed, cut_to, z, ramp_angle_deg, schedule.as_ref());
+            }
+            if !hop.allow_plunge {
+                return Err(Error::geometry(format!(
+                    "pocket hop at ({:.3}, {:.3}) cannot ramp {:.3} mm in 20 laps and the material forbids automatic plunging. Reduce the stepdown",
+                    start.x, start.y, cut_to - z
+                )));
+            }
+        }
         b.plunge_to(z)?;
     }
     if let Some(schedule) = schedule {
@@ -1619,6 +1671,80 @@ mod tests {
             "reaches pocket floor -4.0: {}",
             clipped_op.min_z()
         );
+    }
+
+    #[test]
+    fn wave5_skim_requires_a_clear_swept_corridor() {
+        let outer = square(30.);
+        let hole = square(4.);
+        let island = outer.difference(&hole).unwrap();
+        let (a, b) = (P2::new(-8., 0.), P2::new(8., 0.));
+        assert!(skim_inside(&outer, &outer, a, b));
+        assert!(!skim_inside(&island, &outer, a, b));
+        assert!(!skim_inside(&outer, &island, a, b));
+        let tool = Tool::new("T", ToolType::Flat, 2.);
+        let mut req = PocketRequest::new("skim", &tool, Settings::default(), &outer, -3.);
+        // End on an interior ring, away from the boundary of the swept bands.
+        req.order = RingOrder::OutsideIn;
+        req.entry_at = Some(P2::new(-7., 0.));
+        req.settings.stepover = 0.5;
+        req.settings.stepdown = 1.;
+        let op = plan(&req).unwrap();
+        assert!(op.segments.windows(2).any(|w| {
+            let (p, q) = (w[0].to(), w[1].to());
+            (p[2] + 0.5).abs() < 1e-6 && p[2] == q[2] && (p[0] - q[0]).hypot(p[1] - q[1]) > 1.
+        }));
+    }
+
+    #[test]
+    fn wave5_ball_nose_retracts_between_pocket_levels() {
+        let outer = square(30.);
+        for kind in [ToolType::Ball, ToolType::Bull] {
+            let tool = Tool::new("T", kind, 2.);
+            let mut req = PocketRequest::new("radiused", &tool, Settings::default(), &outer, -2.);
+            // Same certified XY corridor as the flat-tool skim test.
+            req.order = RingOrder::OutsideIn;
+            req.entry_at = Some(P2::new(-7., 0.));
+            req.settings.stepover = 0.5;
+            req.settings.stepdown = 1.;
+            let op = plan(&req).unwrap();
+            let moves = op.segments.iter().skip_while(|s| s.to()[2] > -1. + 1e-6).take_while(|s| s.to()[2] >= -1. - 1e-6);
+            assert!(moves.clone().any(|s| matches!(s, Segment::Rapid { .. }) && s.to()[2] >= req.settings.safe_z));
+            assert!(!moves.into_iter().any(|s| (s.to()[2] + 0.5).abs() < 1e-6));
+        }
+    }
+
+    #[test]
+    fn wave5_tiny_aluminum_hop_refuses_automatic_plunge() {
+        let pts = [P2::ORIGIN, P2::new(0.1, 0.), P2::new(0.1, 0.1), P2::new(0., 0.1)];
+        for material in ["aluminum_6061", "steel", "cpvc"] {
+            let mut b = PathBuilder::new(Settings::default(), -2.);
+            b.retract().unwrap();
+            let hop = HopEntry::new(EntryMode::Auto, material);
+            let result = cut_loop(&mut b, &square(30.), &pts, -1., -2., hop, 3., 100., None);
+            if material == "cpvc" {
+                result.unwrap();
+                assert_eq!(b.position().unwrap().z, -2.);
+            } else {
+                assert!(result.unwrap_err().to_string().contains("cannot ramp"));
+                assert!(b.into_segments().iter().all(|s| s.to()[2] >= -1.));
+            }
+        }
+    }
+
+    #[test]
+    fn wave5_hop_ramps_when_it_fits() {
+        let pts = [P2::new(0., 0.), P2::new(8., 0.), P2::new(8., 8.), P2::new(0., 8.)];
+        assert!(!fits_loop_ramp(&[P2::ORIGIN, P2::new(0.01, 0.)], 1., 2.));
+        for pinned in [false, true] {
+            let mut b = PathBuilder::new(Settings::default(), -2.);
+            b.retract().unwrap();
+            let mode = if pinned { EntryMode::Plunge } else { EntryMode::Auto };
+            cut_loop(&mut b, &square(30.), &pts, -1., -2., HopEntry::new(mode, "cpvc"), 3., 100., None).unwrap();
+            let path = b.into_segments();
+            let first = path.iter().find(|s| s.to()[2] < -1.00001).unwrap().to();
+            assert_eq!(first[2] == -2., pinned);
+        }
     }
 
     #[test]

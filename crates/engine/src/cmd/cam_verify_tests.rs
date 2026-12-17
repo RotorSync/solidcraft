@@ -3558,3 +3558,118 @@ fn cam_wave3_acute_cone_endpoint_stops_at_actual_reach() {
     assert!((cone.removed(reach - 0.05, depth) - 0.05 * cot).abs() < 1e-12);
     assert_eq!(cone.removed(reach + 0.01, depth), 0.0);
 }
+
+#[test]
+fn wave5_straight_shank_bears_on_the_accumulated_wall() {
+    let stock = [40., 40., 29.8];
+    let mut field = Field::at_cell(stock, 0.2);
+    field.depth.fill(0.5);
+    let radius = 3.175 / 2.;
+    let mut p = Program {
+        moves: (1..=30)
+            .map(|i| {
+                let z = -(0.5 + f64::from(i)).min(29.8);
+                move_of(i as usize, [-8., 0., z], [8., 0., z], false, radius)
+            })
+            .collect(),
+        ops: one_op(1., 1.),
+        tools: vec![ToolDims { radius, shank_radius: radius, ..tool(Some(12.)) }],
+        spindle: None,
+    };
+    let mut b = bench();
+    b.table_z = Some(-stock[2]);
+    let over = |program: &Program| {
+        verify_on_from(program, stock, 0.2, None, 64, &b, false, Some(&field)).findings.into_iter().find(|f| f.kind == "exceeds_flute")
+    };
+    assert!((over(&p).unwrap().into - 17.3).abs() < 1e-6);
+    p.tools[0].shank_radius -= 0.5;
+    assert!(over(&p).is_none());
+    p.tools[0].shank_radius += 0.5;
+    p.ops[0].kind = "drill".into();
+    assert!(over(&p).is_none());
+}
+
+#[test]
+fn wave5_clamp_advisories_collect_moves_per_operation() {
+    let mut p = Program {
+        moves: (0..4).map(|i| move_of(i, [20., 0., -2.], [30., 0., -2.], false, 3.175)).collect(),
+        ops: one_op(1., 1.),
+        tools: vec![tool(Some(17.))],
+        spindle: None,
+    };
+    p.ops.push(p.ops[0].clone());
+    p.moves[3].op = 1;
+    let report = verify_on(&p, STOCK, 0.2, None, 64, &bench());
+    let hits: Vec<_> = report.findings.iter().filter(|f| f.kind == "clamp").collect();
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().any(|f| f.why.contains("3 affected moves, first 0, last 2")));
+}
+
+#[test]
+fn wave5_air_approach_does_not_hide_the_engaged_ramp_feed() {
+    let mut b = bench();
+    b.material = "cpvc".into();
+    let mut p = Program {
+        moves: vec![move_of(0, [0., 0., 5.], [0., 0., 0.], false, 3.175), move_of(1, [0., 0., 0.], [8., 0., -1.], false, 3.175)],
+        ops: one_op(1., 1.),
+        tools: vec![tool(Some(17.))],
+        spindle: None,
+    };
+    p.moves[0].feed = Some(250.);
+    p.moves[1].feed = Some(2000.);
+    let check = |program: &Program| verify_on(program, STOCK, 0.2, None, 64, &b).findings.into_iter().find(|f| f.kind == "plunge_under");
+    assert!(check(&p).is_none());
+    p.moves[1].feed = Some(175.);
+    let hit = check(&p).unwrap();
+    assert!(hit.why.contains("ramps in at 175"));
+    assert_eq!(hit.mover, 1);
+}
+
+#[test]
+fn wave5_later_lobe_plunge_is_checked_after_a_healthy_ramp() {
+    let mut b = bench();
+    b.material = "cpvc".into();
+    let mut p = Program {
+        moves: vec![
+            move_of(0, [-15., 0., 0.], [-8., 0., -1.], false, 3.175),
+            move_of(1, [-8., 0., -1.], [-8., 0., 5.], true, 3.175),
+            move_of(2, [-8., 0., 5.], [10., 0., 5.], true, 3.175),
+            move_of(3, [10., 0., 5.], [10., 0., 0.], false, 3.175),
+            move_of(4, [10., 0., 0.], [10., 0., -1.], false, 3.175),
+            move_of(5, [10., 0., -1.], [10., 0., -2.], false, 3.175),
+        ],
+        ops: one_op(1., 1.),
+        tools: vec![tool(Some(17.))],
+        spindle: None,
+    };
+    p.moves[0].feed = Some(2000.);
+    p.moves[3].feed = Some(50.); // Air to the stock top.
+    p.moves[4].feed = Some(2000.);
+    p.moves[5].feed = Some(175.);
+    p.moves[5].line = 42;
+    let report = verify_on(&p, STOCK, 0.2, None, 64, &b);
+    let hits: Vec<_> = report.findings.iter().filter(|f| f.kind == "plunge_under").collect();
+    assert_eq!(hits.len(), 1);
+    assert_eq!((hits[0].mover, hits[0].line, hits[0].at), (5, 42, [10., 0., -2.]));
+    assert!(hits[0].why.contains("plunges straight down at 175"));
+}
+
+#[test]
+fn wave5_preferred_chip_is_distinct_from_the_rubbing_threshold() {
+    let mut b = bench();
+    b.material = "cpvc".into();
+    let mut p = Program {
+        moves: vec![move_of(0, [-8., 0., -1.], [8., 0., -1.], false, 3.175)],
+        ops: one_op(1., 1.),
+        tools: vec![tool(Some(17.))],
+        spindle: None,
+    };
+    let (chip, _) = material_chipload("cpvc", 6.35).unwrap();
+    for share in [0.6, 0.2] {
+        p.moves[0].feed = Some(chip * p.ops[0].rpm * 2. * share);
+        let report = verify_on(&p, STOCK, 0.2, None, 64, &b);
+        let why = &report.findings.iter().find(|f| f.kind == "chipload_under").unwrap().why;
+        assert!(why.contains("80%") && why.contains("30%"));
+        assert_eq!(why.contains("In the rubbing/melting hazard band"), share < 0.3);
+    }
+}
