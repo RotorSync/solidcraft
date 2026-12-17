@@ -198,6 +198,51 @@ fn bridge_short_runs(changes: &[(f64, f64)], total: f64, radius: f64, base: f64)
     out
 }
 
+/// Length of restricted wall travel per lap, local width in cutter diameters
+/// and the slowest unconstrained feed factor. Probe both sides of the offset
+/// path so a wide basin cannot hide a connecting slot. Length is a screening
+/// estimate, never a clearance certificate.
+pub fn pocket_exposure(region: &crate::region::Region, diameter: f64) -> Option<(f64, f64, f64)> {
+    if !diameter.is_finite() || diameter <= 0.0 {
+        return None;
+    }
+    let r = diameter / 2.0;
+    let centres = region.try_inflate(-r).ok()?;
+    let mut length = 0.0;
+    let mut width = 2.0_f64;
+    let mut factor = 1.0_f64;
+    // Bound work on very complex imported boundaries.
+    let mut remaining = 8192usize;
+    for (i, ring) in centres.loops().iter().enumerate() {
+        let ccw = crate::geom::polygon_signed_area(ring) > 0.0;
+        let schedule = Schedule::new(ring, centres.is_hole(i) == ccw, r, 1.0, Some(0.0));
+        for (_, f) in schedule.changes {
+            factor = factor.min(f);
+        }
+        for (&a, &b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            let len = a.dist(b);
+            if len <= 1e-8 {
+                continue;
+            }
+            let count = (len / diameter).ceil() as usize;
+            remaining = remaining.checked_sub(count)?;
+            let normal = (b - a).unit().perp();
+            for k in 0..count {
+                let p = a.lerp(b, (k as f64 + 0.5) / count as f64);
+                for w in [1.25, 1.5, 2.0] {
+                    let across = normal * ((w - 0.5) * diameter + 1e-6);
+                    if !region.contains(p + across) && !region.contains(p - across) {
+                        length += len / count as f64;
+                        width = width.min(w);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    (length > 0.0).then_some((length, width, factor))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,4 +277,13 @@ mod tests {
             assert_eq!(s.spans(10.0, 110.0, 100.0), vec![(10.0, 98.0, 100.0), (98.0, 101.0, 40.0), (101.0, 110.0, 100.0)]);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn wave9_local_neck_exposure_survives_a_wide_basin() {
+    let outline = [(0.,0.), (20.,0.), (20.,8.), (40.,8.), (40.,12.), (20.,12.), (20.,20.), (0.,20.)];
+    let region = crate::region::Region::new(vec![outline.iter().map(|&(x,y)| P2::new(x,y)).collect()]);
+    let (length, width, factor) = pocket_exposure(&region, 3.).unwrap();
+    assert!(length > 25. && width <= 1.5 && (0.35..1.).contains(&factor));
 }

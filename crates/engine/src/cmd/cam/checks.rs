@@ -249,6 +249,7 @@ pub(super) fn rotary_report(
             // The profile publishes no Z clamp (the C1 does not), so the `Option` is passed through
             // as it is: wrapping it in `Some` would claim a clamp the machine never stated.
             max_feed_z: job.machine.feeds.max_feed_z,
+            min_rpm: Some(job.machine.spindle.min_rpm),
             max_rpm: Some(job.machine.spindle.max_rpm),
             // The spindle's own rating, read out of the same profile as the clamps above: a cut is
             // priced against the machine the job was planned for, not against a constant here.
@@ -389,6 +390,7 @@ pub(super) fn judgement(
         machine: job.machine.id.clone(),
         max_feed_xy: Some(job.machine.feeds.max_feed_xy),
         max_feed_z: job.machine.feeds.max_feed_z,
+        min_rpm: Some(job.machine.spindle.min_rpm),
         max_rpm: Some(job.machine.spindle.max_rpm),
         // The spindle's rating, from the profile the job carries: the power check prices a cut
         // against the machine it was planned for, and a profile that states none is not guessed at.

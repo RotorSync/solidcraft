@@ -999,3 +999,77 @@ fn full_circle_helix_direction_and_intermediate_z_are_verified() {
         assert!(bad.faults.iter().any(|f| f.contains("helix")), "{:?}", bad.faults);
     }
 }
+
+#[test]
+fn wave9_spindle_timeline_checks_direction_position_and_dwell() {
+    let mut doc = document(false);
+    doc.machine.spindle = Some("m4".into());
+    let text = posted_text(&doc, false);
+    let check = |s: &str| cam_readback::round_trip(&posted(&doc, false), &cam_readback::read(s)).faults;
+    let p = text.replace("G4 S3", "G4 P3");
+    assert!(check(&text).is_empty());
+    assert!(!check(&p).is_empty());
+    assert!(check(&text.replace("G4 S3", "G4 P3000")).is_empty());
+    assert!(cam_readback::read(&p).spindle.iter().any(|w| w.word.on && !w.word.clockwise && w.word.dwell_s == 0.003));
+    let grbl = cam_readback::read_for_post(&p, "grbl");
+    assert!(cam_readback::round_trip(&posted(&doc, false), &grbl).faults.is_empty());
+    assert!(!check(&text.replace("M4 S", "M3 S")).is_empty());
+    assert!(!check(&p.replacen("G4 P3", "G4 P0.3", 1)).is_empty());
+    assert!(!check(&text.replacen("G4 S3", "G4 S3.5", 1)).is_empty());
+    assert_eq!(cam_readback::read("M4 S5000\nG1 X1 F100\nG4 P3").spindle[0].word.dwell_s, 0.);
+    let raw = cam_readback::read("M4 S5000\nS4500\nG1 X1 F100 M5");
+    assert_eq!(raw.spindle[1].word.line(), "M4 S4500");
+    assert!(!raw.spindle[2].word.on);
+    assert!(!check(&text.replace("G4 S3", "G4 S3\nS4500")).is_empty());
+}
+
+#[test]
+fn wave9_tool_change_must_precede_spindle_restart() {
+    for direction in ["M3", "M4"] {
+        let mut doc = document(false);
+        doc.machine.spindle = Some(direction.to_lowercase());
+        let text = posted_text(&doc, false);
+        let check = |s: &str| cam_readback::round_trip(&posted(&doc, false), &cam_readback::read(s)).faults;
+        assert!(check(&text).is_empty());
+        let selected = text.replace("M6 T1", "T1");
+        assert!(cam_readback::read(&selected).tool_changes.is_empty());
+        assert!(!check(&selected).is_empty());
+        let start = format!("{direction} S9000\nG4 S3");
+        let moved = text.replace("M6 T1", "").replace(&start, &format!("{start}\nM6 T1"));
+        assert!(check(&moved).iter().any(|e| e.contains("tool change timeline")));
+    }
+}
+
+#[test]
+fn wave9_carvera_in_file_probe_drop_precedes_cutting_tools() {
+    let mut doc = document(false);
+    // The Carvera post permits in-file M495 A/B words only in rotary programs.
+    doc.rotary = Some(Default::default());
+    doc.operations[0].a = Some(0.0);
+    let text = cam_post::CarveraPost::default()
+        .with_probe(cam_post::ProbeStyle::InFile, cam_post::ProbeConfig::default())
+        .render(&doc)
+        .unwrap();
+    assert!(text.lines().any(|l| l == "M6 T-1"));
+    let rb = cam_readback::read(&text);
+    assert!(rb.faults().is_empty(), "{:?}", rb.faults());
+    assert_eq!(rb.slots, vec![1]);
+    assert_eq!(rb.indexes.len(), 1);
+    let post = posted(&doc, false);
+    let trip = cam_readback::round_trip(&post, &rb);
+    assert!(trip.ok(), "{:?}", trip.faults);
+    let extra = text.replacen("M6 T1", "M6 T1\nM6 T-1", 1);
+    assert!(!cam_readback::round_trip(&post, &cam_readback::read(&extra)).ok());
+}
+
+#[test]
+fn wave9_tool_change_dwell_cannot_satisfy_spindle_stop() {
+    let doc = document(false);
+    let text = posted_text(&doc, false)
+        .replacen("G4 S3\n", "", 1)
+        .replacen("M6 T1", "M6 T1 G4 S3", 1);
+    let rb = cam_readback::read(&text);
+    assert_eq!(rb.spindle[0].word.dwell_s, 0.0);
+    let trip = cam_readback::round_trip(&posted(&doc, false), &rb);
+    assert!(trip.faults.iter().any(|f| f.contains("spindle timeline expected M5")), "{:?}", trip.faults);
+}

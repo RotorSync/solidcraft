@@ -123,6 +123,9 @@ fn reprice_rack_material(setup: &mut solidcraft_doc::cam::CamSetup, old: &str, n
             }
         }
     }
+    for op in &mut setup.operations {
+        op.thermal_cut = None;
+    }
     let old_family = family(old);
     let reprice = |t: &mut solidcraft_doc::cam::CamTool| {
         let own = t.material.trim();
@@ -625,6 +628,7 @@ pub(crate) fn job_create(s: &mut Session, p: &Value) -> Result<Value> {
                     && let Some(prev) = old.setup.tools().into_iter().find(|t| t.number == p.number)
                 {
                     row.step_pins = prev.step_pins;
+                    row.auto_rates = prev.auto_rates;
                 }
                 resolved.push(row);
             }
@@ -646,6 +650,7 @@ pub(crate) fn job_create(s: &mut Session, p: &Value) -> Result<Value> {
                 tip_diameter: q.tip_diameter.filter(|d| d.is_finite() && *d > 0.0),
                 kind: q.kind.as_deref().map(normalize_kind).unwrap_or_default(),
                 rpm: tool_rpm,
+                auto_rates: q.rpm.is_none() && q.feed.is_none() && q.plunge.is_none(),
                 hand_loaded: q.hand_loaded,
                 ..solidcraft_doc::cam::CamTool::default()
             },
@@ -1380,6 +1385,7 @@ pub(super) fn tool_from_param(
         cut: Some(solidcraft_doc::cam::CamCut { feed, plunge, stepdown, stepover }),
         // Stated by the caller, never derived: a cutter is hand-loaded because somebody chucks it,
         // and no library entry, preset or machine profile can decide that.
+        auto_rates: p.rpm.is_none() && p.feed.is_none() && p.plunge.is_none() && p.feed_per_rev.is_none(),
         step_pins: Some(
             [("stepover", p.stepover), ("stepdown", p.stepdown)]
                 .into_iter()
@@ -16050,6 +16056,7 @@ pub(super) fn resolve_tool(
         number: t.number,
         shank,
         settings,
+        auto_rates: t.auto_rates && !setup.cut_typed.iter().any(|name| matches!(name.as_str(), "rpm" | "feed" | "plunge")),
         collet: profile.collet_index_for(shank),
         collet_dia: collet.map(|c| c.dia),
         name: if t.name.trim().is_empty() { format!("T{}", t.number) } else { t.name.clone() },

@@ -800,6 +800,7 @@ pub(super) fn prepare_add(
         smart_seam: q.smart_seam.unwrap_or_default(),
         finish_leads: q.finish_leads.unwrap_or_default(),
         power_feed: None,
+        thermal_cut: None,
         ramp_angle: q.ramp_angle,
         blocks,
         tabs: q.tabs.as_ref().map(|t| solidcraft_doc::cam::CamTabs {
@@ -1217,6 +1218,9 @@ pub(super) fn tools_set(s: &mut Session, p: &Value) -> Result<Value> {
     let mut setup = job.setup.clone();
     setup.tool = resolved.first().cloned().ok_or_else(|| bad(CMD, "tools is an empty list"))?;
     setup.tools = resolved;
+    for op in &mut setup.operations {
+        op.thermal_cut = None;
+    }
     // A different rack is a different program, on every setup it cuts: skips, per-place
     // acceptances, and residual readings from the previous rack are all spent.
     super::job::invalidate_setup_doc(&mut setup, 0);
@@ -1508,6 +1512,9 @@ pub(super) fn toolpath_set(s: &mut Session, p: &Value) -> Result<Value> {
     // operation at it is written as "no slot": the program's tool change is the first tool's
     // either way, and a setup stays readable by a reader that only knows the single-tool form.
     let first = setup.tool.number;
+    if q.tool.is_some() || q.face.is_some() || q.region.is_some() || q.clear_region || q.entry.is_some() || q.corner_feed.is_some() {
+        setup.operations[position].thermal_cut = None;
+    }
     if let Some(tool) = q.tool {
         setup.operations[position].tool = if tool == first { None } else { Some(tool) };
     }
@@ -1638,6 +1645,7 @@ pub(super) fn toolpath_set(s: &mut Session, p: &Value) -> Result<Value> {
     // object does not mention keeps the operation's own.
     if let Some(c) = &q.cut {
         let op_ref = &mut setup.operations[position];
+        op_ref.thermal_cut = None;
         for (name, value) in [
             ("feed", c.feed),
             ("plunge", c.plunge),
@@ -1752,6 +1760,7 @@ fn cut_refresh(setup: &mut solidcraft_doc::cam::CamSetup, tools: &[JobTool], pos
     }
     let before = op_settings(tool, op, cmd)?;
     let before_rpm = before.rpm.unwrap_or(tool.tool.rpm);
+    setup.operations[position].thermal_cut = None;
     let mut released: Vec<String> = Vec::new();
     {
         let cut = &mut setup.operations[position].cut;

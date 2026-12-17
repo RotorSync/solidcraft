@@ -1335,6 +1335,10 @@ pub struct CamTool {
     /// Step fields explicitly set on this rack row. Absent on legacy racks with unknown provenance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_pins: Option<Vec<String>>,
+    /// Positive provenance: no rack RPM, feed, chip or plunge was specified.
+    /// Absent on older tools, whose numbers must be treated as fixed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_rates: bool,
     /// This cutter is **fitted by hand**, not fetched from the ATC: the operator chucks it and
     /// zeroes Z before the run, and the program must not stop for it.
     ///
@@ -1384,6 +1388,7 @@ impl Default for CamTool {
             material: String::new(),
             cut: None,
             step_pins: None,
+            auto_rates: false,
             hand_loaded: false,
         }
     }
@@ -1762,6 +1767,9 @@ pub struct CamOperation {
     /// Power-limited feed assigned by the planner. Never overrides an operator pin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power_feed: Option<f64>,
+    /// Derived operation RPM, lateral feed and plunge. Kept out of operator overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_cut: Option<[f64; 3]>,
     /// The angle a ramp entry descends at, degrees. Absent is the engine's own (2°).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ramp_angle: Option<f64>,
@@ -2526,6 +2534,7 @@ mod tests {
                 material: "Aluminum".to_string(),
                 cut: Some(CamCut { feed: 500.0, plunge: 200.0, stepdown: 0.2, stepover: 1.5 }),
                 step_pins: None,
+                auto_rates: false,
                 hand_loaded: false,
             },
             CamTool {

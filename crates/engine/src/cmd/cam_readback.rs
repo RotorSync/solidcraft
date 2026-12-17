@@ -145,6 +145,8 @@ pub struct Readback {
     pub slots: Vec<i64>,
     /// The lines that changed tool, with the slot each loaded.
     pub tool_changes: Vec<Said>,
+    // (motion boundary, number of prior spindle words, slot) for each completed M6.
+    changes: Vec<(usize, usize, i64)>,
     /// Every 4th-axis word.
     pub indexes: Vec<IndexWord>,
     /// The spindle words, at the move index each takes effect before.
@@ -248,7 +250,14 @@ impl Trip {
 /// Read the file: every motion block, the words that decide what the machine does, and every line
 /// this build could not read.
 #[must_use]
+#[cfg(test)]
 pub fn read(text: &str) -> Readback {
+    read_for_post(text, "carvera")
+}
+
+/// The export can override the machine's default post. Use the actual renderer.
+pub fn read_for_post(text: &str, post: &str) -> Readback {
+    let grbl = post.eq_ignore_ascii_case("grbl");
     let mut rb = Readback::default();
     let mut pos = Pos::default();
     let mut rate: Option<f64> = None;
@@ -262,6 +271,7 @@ pub fn read(text: &str) -> Readback {
         if code.trim().is_empty() {
             continue;
         }
+        let preceding = last_word.take();
         // A controller parameter, a dollar verb or an expression: the lines a zeroing routine and
         // the in-file probe block are made of. They are the machine's own words, not this
         // dialect's, and this reader does not follow the machine through them — a register holds a
@@ -291,6 +301,9 @@ pub fn read(text: &str) -> Readback {
         let mut machine_coords = false;
         let mut relative = false;
         let mut dwell = false;
+        let mut p_word = None;
+        let mut clockwise = true;
+        let mut change = false;
         let mut tool = None;
         let mut spindle_on = false;
         let mut spindle_off = false;
@@ -331,9 +344,10 @@ pub fn read(text: &str) -> Readback {
                 }
                 'M' => {
                     if near(w.num, 6.0) {
-                        // A tool change: the `T` word on the same block names the slot.
+                        change = true;
                     } else if near(w.num, 3.0) || near(w.num, 4.0) {
                         spindle_on = true;
+                        clockwise = near(w.num, 3.0);
                     } else if near(w.num, 5.0) {
                         spindle_off = true;
                     } else if near(w.num, 2.0) || near(w.num, 30.0) {
@@ -351,24 +365,63 @@ pub fn read(text: &str) -> Readback {
                 'J' => j_word = Some(w.num),
                 'F' => f_word = Some(w.num),
                 'S' => s_word = Some(w.num),
-                // `K`, `P`, `L`, `R` and the rest are operands of blocks this check does not act
+                'P' => p_word = Some(w.num),
+                // `K`, `L`, `R` and the rest are operands of blocks this check does not act
                 // on (a dwell, a work-offset write). Ignored on purpose.
                 _ => {}
             }
         }
-        if let Some(t) = tool {
+        // Both posts require M6 and T together. A bare T only selects.
+        if change && (tool.is_none() || spindle_on || spindle_off) {
+            rb.unreadable.push(Said { line, what: "expected a separate M6 T block".into() });
+        }
+        // Carvera drops the wireless probe before loading the first cutter.
+        let preamble = !grbl && rb.spindle.is_empty() && rb.moves.is_empty();
+        if change && let Some(t) = tool && !(preamble && t == -1.0) {
             let n = slot_number(t);
             if !rb.slots.contains(&n) {
                 rb.slots.push(n);
             }
             slot = n;
+            rb.changes.push((rb.moves.len(), rb.spindle.len(), slot));
             rb.tool_changes.push(Said { line, what: format!("`M6 T{}` loads the slot", trim_num(t)) });
+        }
+        // Record the event before handling motion, including a stop on the same
+        // line as a move. A bare speed word changes a running spindle in place.
+        // G4 and M-code parameters (probe settings, etc.) are not speeds.
+        // A dwell on the tool-change block cannot settle a preceding spindle stop.
+        if dwell && !change && let Some(prev) = preceding.and_then(|k| rb.spindle.get_mut(k)) {
+            prev.word.dwell_s = match (s_word, p_word) {
+                (Some(s), None) if !grbl && s.fract() == 0.0 => s,
+                (None, Some(p)) if grbl => p,
+                (None, Some(p)) => p / 1000.0,
+                _ => 0.0,
+            };
+        }
+        if !dwell && s_word.is_some() && !words.iter().any(|w| w.letter == 'M')
+            && let Some(prev) = rb.spindle.last().filter(|p| p.word.on)
+        {
+            spindle_on = true;
+            clockwise = prev.word.clockwise;
+        }
+        if spindle_on || spindle_off {
+            let word = SpindleWord {
+                op: None,
+                on: spindle_on && !spindle_off,
+                clockwise,
+                rpm: s_word.unwrap_or(0.0),
+                dwell_s: 0.0,
+            };
+            rb.spindle.push(SpindleAt { at_move: rb.moves.len(), word });
+            last_word = Some(rb.spindle.len() - 1);
         }
         if end {
             // `M2`/`M30`: the program ends here.
             continue;
         }
-        if let Some((letter, value)) = index_word {
+        // On standalone M495 probe blocks A/B/C describe the probing rectangle.
+        let probe_box = preamble && motions.is_empty() && words.first().is_some_and(|w| w.letter == 'M' && near(w.num, 495.0));
+        if let Some((letter, value)) = index_word && !probe_box {
             rb.indexes.push(IndexWord { line, letter, value, after_park: parked });
         }
         if machine_coords || relative {
@@ -389,24 +442,7 @@ pub fn read(text: &str) -> Readback {
                 rate = Some(f);
             }
         }
-        let Some(motion) = motion else {
-            // A block with no motion code: a spindle word, a dwell, a header comment's line.
-            if dwell && let Some(prev) = last_word.and_then(|k| rb.spindle.get_mut(k)) {
-                prev.word.dwell_s = s_word.unwrap_or(0.0);
-            }
-            if spindle_on {
-                rb.spindle.push(SpindleAt {
-                    at_move: rb.moves.len(),
-                    word: SpindleWord { op: None, on: true, clockwise: true, rpm: s_word.unwrap_or(0.0), dwell_s: 0.0 },
-                });
-                last_word = Some(rb.spindle.len() - 1);
-            } else if spindle_off {
-                rb.spindle
-                    .push(SpindleAt { at_move: rb.moves.len(), word: SpindleWord { op: None, on: false, clockwise: true, rpm: 0.0, dwell_s: 0.0 } });
-                last_word = Some(rb.spindle.len() - 1);
-            }
-            continue;
-        };
+        let Some(motion) = motion else { continue };
         if axe.iter().all(Option::is_none) {
             // A motion code with **no axis word**. `G1 F800` is the dialect's own way of writing a
             // speed change with the tool standing still, and it moves nothing: reading it as a move
@@ -422,14 +458,6 @@ pub fn read(text: &str) -> Readback {
             if !whole_turn {
                 continue;
             }
-        }
-        if spindle_on {
-            // `M3 S…` on the same block as a motion code: the spindle word takes effect before it.
-            rb.spindle.push(SpindleAt {
-                at_move: rb.moves.len(),
-                word: SpindleWord { op: None, on: true, clockwise: true, rpm: s_word.unwrap_or(0.0), dwell_s: 0.0 },
-            });
-            last_word = Some(rb.spindle.len() - 1);
         }
         let before = pos.all();
         let after = pos.applied(axe);
@@ -603,6 +631,7 @@ fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
 #[must_use]
 pub fn round_trip(post: &Posted, rb: &Readback) -> Trip {
     let mut trip = Trip::default();
+    let mut starts = Vec::new();
     for m in &rb.moves {
         if !matches!(m.kind, Kind::Rapid) && m.feed.is_none() {
             trip.faults.push(format!("line {} has no modal feed", m.line));
@@ -638,6 +667,7 @@ pub fn round_trip(post: &Posted, rb: &Readback) -> Trip {
             course = parked_at(post, rb, at);
             loaded = Some(op.tool.as_str());
         }
+        starts.push(at);
         // A turn of the 4th axis: the program parks the machine clear of the chuck, writes the
         // `A` word, and then the next operation's approach is in a frame whose position the
         // emitter could not know. The check holds the turn to what it must be — the park and a
@@ -786,15 +816,7 @@ pub fn round_trip(post: &Posted, rb: &Readback) -> Trip {
                     {
                         let a = post.frame.point(start);
                         let b = post.frame.point(target);
-                        let dz = b[2] - a[2];
-                        if dz < -1e-6 {
-                            let dx = b[0] - a[0];
-                            let dy = b[1] - a[1];
-                            let limit = if dx.abs() <= 1e-6 && dy.abs() <= 1e-6 {
-                                p
-                            } else {
-                                p * dx.hypot(dy).hypot(dz) / (-dz)
-                            };
+                        if let Some(limit) = descent_limit(a, b, p) {
                             want = Some(want.map_or(limit, |n| n.min(limit)));
                         }
                     }
@@ -943,6 +965,39 @@ pub fn round_trip(post: &Posted, rb: &Readback) -> Trip {
         // Every operation retreats before the next one is loaded.
         boundary(post, rb, &mut at, &mut op_of, oi, retract, "retract", &mut trip);
         course = parked_at(post, rb, at);
+    }
+    // Compare the generated timeline independently of the material sweep (also on
+    // rotary jobs). A dwell or speed change moved into the cut is a different program.
+    let expected = cam_post::spindle::planned_words(
+        post.doc.operations.iter().map(|o| (o.tool.as_str(), o.settings.rpm,
+            o.after.iter().any(|line| cam_post::spindle::invalidates_speed(line)))),
+        post.doc.tools.iter().map(|t| (t.id.as_str(), t.rpm())),
+        cam_post::carvera::DWELL_S,
+        post.doc.machine.spindle_word() == "M3",
+    );
+    if expected.len() != rb.spindle.len() {
+        trip.faults.push(format!("spindle timeline has {} words, expected {}", rb.spindle.len(), expected.len()));
+    }
+    // A tool change sits between the stop and restart, often with no
+    // intervening motion. Compare spindle order as well as move number.
+    let mut changes = Vec::new();
+    for (i, (want, got)) in expected.iter().zip(&rb.spindle).enumerate() {
+        let boundary = want.op.and_then(|i| starts.get(i)).copied().unwrap_or(at);
+        if !want.on && let Some(op) = want.op.and_then(|k| post.doc.operations.get(k))
+            && let Some(tool) = post.doc.tools.iter().find(|t| t.id == op.tool)
+            && !tool.hand_loaded && let Some(slot) = slot_of(&op.tool)
+        {
+            changes.push((boundary, i + 1, slot));
+        }
+        if want.line() != got.word.line() || want.dwell_s != got.word.dwell_s || got.at_move != boundary {
+            trip.faults.push(format!(
+                "spindle timeline expected {} with {} s dwell before move {}, found {} with {} s before move {}",
+                want.line(), want.dwell_s, boundary, got.word.line(), got.word.dwell_s, got.at_move
+            ));
+        }
+    }
+    if changes != rb.changes {
+        trip.faults.push("tool change timeline differs: expected M6 T after the stop dwell and before spindle restart".into());
     }
     // Stop, clear, end: the program parks at the clearance height before `M2`.
     boundary(post, rb, &mut at, &mut op_of, 0, post.z_change, "end-of-program park", &mut trip);
@@ -1128,6 +1183,23 @@ fn split_ok(before: [f64; 3], here: [f64; 3], target: [f64; 3], safe: f64) -> bo
     let lifted = near2([before[0], before[1]], [here[0], here[1]], POS_TOL_MM) && here[2] > before[2] && here[2] >= safe - POS_TOL_MM;
     let across = near(here[2], before[2]) && before[2] >= safe - POS_TOL_MM && near2([here[0], here[1]], [target[0], target[1]], POS_TOL_MM);
     lifted || across
+}
+
+/// The post limits the Z component of a G1, including the slope off a
+/// holding tab. The plan verifier and the independent text check both need
+/// the resulting path feed. Arcs and certified air re-entry are exempt.
+pub(super) fn descent_limit(a: [f64; 3], b: [f64; 3], plunge: f64) -> Option<f64> {
+    let dz = b[2] - a[2];
+    if dz >= -1e-6 || !plunge.is_finite() || plunge <= 0.0 {
+        return None;
+    }
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    Some(if dx.abs() <= 1e-6 && dy.abs() <= 1e-6 {
+        plunge
+    } else {
+        plunge * dx.hypot(dy).hypot(dz) / (-dz)
+    })
 }
 
 /// The nominal feed rate a feed or arc segment runs at: its own, else the operation's.

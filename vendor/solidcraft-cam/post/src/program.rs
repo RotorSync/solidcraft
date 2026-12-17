@@ -165,7 +165,7 @@ pub(crate) fn program(
         // A speed of its own: compare against `last_rpm` (what the spindle is actually turning at),
         // not `tool.rpm()`, so `nominal -> override -> nominal` on the same tool restores nominal RPM.
         let rpm = op.spindle_rpm(tool);
-        if last_rpm.is_none_or(|prev| (rpm - prev).abs() > 1e-9) {
+        if crate::spindle::needs_speed(last_rpm, rpm) {
             em.comment(&format!("{} spindle {} rpm", op.id, trim_num(rpm)));
             em.spindle_on(rpm, style.dwell_word, style.dwell_s);
             last_rpm = Some(rpm);
@@ -346,7 +346,7 @@ fn parse_gcode_words(raw: &str) -> Vec<(u8, String, Option<f64>)> {
 }
 
 /// Returns `(stops_spindle, changes_spindle_state)` for one raw G-code line.
-fn classify_spindle_words(raw: &str) -> (bool, bool) {
+pub(crate) fn classify_spindle_words(raw: &str) -> (bool, bool) {
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case("M118")
         || trimmed.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("M118 "))

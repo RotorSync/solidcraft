@@ -278,3 +278,30 @@ fn post_refuses_before_spindle_overrides_decimals_spaces_and_compact_pauses() {
         );
     }
 }
+
+#[test]
+fn wave9_spindle_restores_once_and_dwells_in_the_dialect() {
+    let mut job = load(r#"{
+        "schema":"solidcraft-cam/toolpath/1","units":"mm","stock":{"size":[40,40,5],"origin":"top_center","material":"cpvc"},
+        "tools":[{"id":"T1","type":"flat","diameter":3,"rpm":12000}],
+        "operations":[{"id":"a","type":"contour","tool":"T1","settings":{"feed":500,"plunge":200},
+        "segments":[{"kind":"rapid","to":[0,0,5]},{"kind":"feed","to":[10,0,-1]}]}]
+    }"#).unwrap();
+    let template = job.operations[0].clone();
+    for (id, rpm) in [("b", Some(8000.)), ("c", Some(8000.)), ("d", None)] {
+        let mut op = template.clone();
+        op.id = id.into();
+        op.settings.rpm = rpm;
+        job.operations.push(op);
+    }
+    let expected: Vec<_> = plan_of(&job).iter().map(SpindleWord::line).collect();
+    assert_eq!(expected, ["M5", "M3 S12000", "M3 S8000", "M3 S12000", "M5"]);
+    for (g, dwell) in [
+        (CarveraPost::new().render(&job).unwrap(), "G4 S3"),
+        (GrblPost::new().render(&job).unwrap(), "G4 P3"),
+    ] {
+        let words = words_in(&g);
+        assert_eq!(words.iter().map(|w| &w.0).collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());
+        assert!(words.iter().all(|w| w.1.as_deref() == Some(dwell)));
+    }
+}

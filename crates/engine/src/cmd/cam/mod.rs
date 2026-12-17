@@ -632,6 +632,8 @@ pub struct JobTool {
     pub shank: f64,
     /// The numbers this tool runs at (the preset's, the caller's overrides applied).
     pub settings: Settings,
+    /// Positive provenance from the rack, excluding overrides on the setup.
+    pub auto_rates: bool,
     /// The collet the firmware changes to for this shank, when it will act on that index.
     pub collet: Option<u32>,
     /// The collet's bore, mm.
@@ -684,6 +686,13 @@ pub struct JobTool {
 }
 
 impl JobTool {
+    /// Derived rates are a single prescription. Any override retires the entire tuple.
+    pub(crate) fn allows_thermal_rates(&self, op: &solidcraft_doc::cam::CamOperation) -> bool {
+        self.auto_rates && !self.settings.pin_feed && self.settings.rpm.is_none()
+            && op.cut.feed.is_none() && op.cut.plunge.is_none() && op.cut.rpm.is_none()
+            && !op.cut_typed.iter().any(|name| matches!(name.as_str(), "feed" | "plunge" | "rpm"))
+    }
+
     /// The `S` word of a collet change, or `None` when this machine does not change collets for
     /// this shank.
     pub fn collet_word(&self) -> Option<String> {

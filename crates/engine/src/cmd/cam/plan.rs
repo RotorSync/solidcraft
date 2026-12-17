@@ -3566,6 +3566,19 @@ pub(super) fn op_settings(tool: &JobTool, spec: &solidcraft_doc::cam::CamOperati
         settings.stepover = v;
     }
     settings.rpm = c.rpm.or(tool.settings.rpm);
+    // Derived rates always yield to a typed cut, even in an externally edited file.
+    if let Some([rpm, feed, plunge]) = spec.thermal_cut
+        && tool.allows_thermal_rates(spec)
+    {
+        if spec.op != "pocket" || !spec.corner_feed || rpm > tool.tool.rpm || feed > settings.feed || plunge > settings.plunge
+            || ![rpm, feed, plunge].iter().all(|v| v.is_finite() && *v > 0.)
+        {
+            return Err(bad(cmd, "invalid thermal pocket settings. Refresh the cut after changing the tool"));
+        }
+        settings.rpm = Some(rpm);
+        settings.feed = feed;
+        settings.plunge = plunge;
+    }
     // **The cutter's own published chip load is a planning number, not a postmortem.** The rack
     // row states the feed the job was created with, and `cam.verify` holds every operation to the
     // heaviest chip per tooth the cutter's own library presets ever take (`feed_ceiling`), judged
@@ -3577,7 +3590,7 @@ pub(super) fn op_settings(tool: &JobTool, spec: &solidcraft_doc::cam::CamOperati
     // known; `cutter_feed_hold` also hands the row the sentence that says what it was given and
     // what it cuts at.
     if let Some((held, _)) = cutter_feed_hold(tool, spec, settings.rpm.or(Some(tool.tool.rpm))) {
-        settings.feed = held;
+        settings.feed = settings.feed.min(held);
     }
     // **A stepover the plan filled in is chosen against this cutter, not inherited.** `Settings`'
     // own default is 2.0 mm, which is the right step for a Ø6 cutter and a full-width slot for a
@@ -3602,6 +3615,38 @@ pub(super) fn op_settings(tool: &JobTool, spec: &solidcraft_doc::cam::CamOperati
     }
     settings.validate().map_err(|e| bad(cmd, e.to_string()))?;
     Ok(settings)
+}
+
+#[cfg(test)]
+#[test]
+fn wave9_persisted_thermal_rates_yield_to_rack_and_operation_pins() {
+    let mut s = crate::Session::default();
+    s.execute("solid.box", &serde_json::json!({"length":40,"width":20,"height":8,"body_name":"Block"})).unwrap();
+    s.selection = vec![crate::Sel::Body { name: "Block".into() }];
+    s.execute("cam.job.create", &serde_json::json!({"material":"CPVC","stock":[50.,30.,8.5],"face_allowance":0.5,
+        "tools":[{"number":1,"library":"o-flute-bits/spiral-o-3-175-17mm"}]})).unwrap();
+    let mut tool = s.cam.as_ref().unwrap().tools[0].clone();
+    let mut op = solidcraft_doc::cam::CamOperation {
+        op: "pocket".into(), corner_feed: true, thermal_cut: Some([9500., 815.4, 245.1]), ..Default::default()
+    };
+    let resolve = |t: &JobTool, o: &solidcraft_doc::cam::CamOperation| op_settings(t, o, "cam.plan").unwrap();
+    assert_eq!(resolve(&tool, &op).rpm, Some(9500.));
+    tool.auto_rates = false;
+    assert_eq!(resolve(&tool, &op).rpm, None);
+    tool.auto_rates = true;
+    tool.settings.pin_feed = true;
+    assert_eq!(resolve(&tool, &op).feed, tool.settings.feed);
+    tool.settings.pin_feed = false;
+    op.cut.feed = Some(600.);
+    assert_eq!(resolve(&tool, &op).feed, 600.);
+    assert_eq!(resolve(&tool, &op).rpm, None);
+    op.cut.feed = None;
+    op.cut.rpm = Some(11000.);
+    assert_eq!(resolve(&tool, &op).rpm, Some(11000.));
+    op.cut.rpm = None;
+    op.cut.plunge = Some(180.);
+    assert_eq!(resolve(&tool, &op).plunge, 180.);
+    assert_eq!(resolve(&tool, &op).rpm, None);
 }
 
 /// **A feed held to the cutter's own published chip load**, mm/min, and the sentence the row
@@ -5738,6 +5783,7 @@ pub(crate) fn plan_or_empty_rest(
         return Err(bad(cmd, "smart_seam and finish_leads need a contour"));
     }
     let settings = op_settings(job_tool, spec, cmd)?;
+    let thermal_active = spec.thermal_cut.is_some() && job_tool.allows_thermal_rates(spec);
     let corner_min_feed = if spec.corner_feed {
         let diameter = job_tool.tool.diameter;
         let rpm = settings.rpm.unwrap_or(job_tool.tool.rpm);
@@ -5746,7 +5792,10 @@ pub(crate) fn plan_or_empty_rest(
         let rub = cam_verify::material_chipload(&job.material, diameter)
             .filter(|_| cam_verify::rubs_when_thin(&job.material))
             .map_or(0.0, |(chip, _)| chip * cam_verify::CHIP_RUB_SHARE);
-        (rpm > 0.0 && teeth > 0.0).then_some((band.max(rub) * rpm * teeth).ceil())
+        (rpm > 0.0 && teeth > 0.0).then_some({
+            let floor = band.max(rub) * rpm * teeth;
+            if thermal_active { floor.floor() + 1. } else { floor.ceil() }
+        })
     } else {
         None
     };
@@ -6738,7 +6787,7 @@ pub(crate) fn plan_or_empty_rest(
                 let surf = highest_surface(stock, region);
                 let mut req = PocketRequest::new(&id, &job_tool.tool, wall_settings, region, -floor);
                 req.corner_min_feed = corner_min_feed;
-                req.cap_ring_feed = power_limited;
+                req.cap_ring_feed = power_limited || thermal_active;
                 req.reach =
                     Reach { surface: surf, clearance: wall_relief(job_tool), ..Reach::default() };
                 req.material = job.material.clone();
@@ -6836,7 +6885,7 @@ pub(crate) fn plan_or_empty_rest(
                 let rings = rings_site.map(|site| {
                     let mut req = PocketRequest::new(&id, &job_tool.tool, wall_settings, &site, -floor);
                     req.corner_min_feed = corner_min_feed;
-                    req.cap_ring_feed = power_limited;
+                    req.cap_ring_feed = power_limited || thermal_active;
                     // The cut starts on the material that is really standing there — the swept
                     // stock's own surface, not the plan's idealised floor — so the first level it
                     // takes is the corner, and not a pass through air down to it.

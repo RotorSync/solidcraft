@@ -92,6 +92,7 @@ fn bench() -> Bench {
         machine: "carvera_c1".to_string(),
         max_feed_xy: Some(3000.0),
         max_feed_z: None,
+        min_rpm: Some(1000.0),
         max_rpm: Some(15_000.0),
         power_w: Some(200.0),
         keepouts: Vec::new(),
@@ -3851,4 +3852,87 @@ fn wave8b_shaped_reports_preserve_gouges_through_counts_and_assembly_hits() {
             assert_eq!(native, run(Level::fallback(), VerificationSweep::Reference));
         }
     }
+}
+
+#[test]
+fn wave9_below_machine_minimum_is_a_failure() {
+    let p = program_with(three_passes(-2., 0), op_at(900., 100., 30.), vec![spindle_on(0, 900.)]);
+    let report = verify_on(&p, STOCK, 0.2, None, 24, &bench());
+    assert!(findings_of(&report, "spindle_speed").iter().any(|f| f.severity == "failure" && f.why.contains("spindle.min_rpm")));
+}
+
+#[test]
+fn wave9_thermal_rubbing_uses_active_speed_and_aggregates() {
+    let mut b = bench();
+    b.material = "cpvc".into();
+    let mut moves = vec![
+        move_of(0, [-10., 0., -7.], [0., 0., -7.], false, 3.175),
+        move_of(1, [0., 0., -7.], [10., 0., -7.], false, 3.175),
+    ];
+    for m in &mut moves { m.feed = Some(400.); }
+    let mut p = program_with(moves, op_at(3000., 400., 100.), vec![spindle_on(0, 12000.)]);
+    let report = verify_on(&p, STOCK, 0.2, None, 64, &b);
+    let hits = findings_of(&report, "thermal_rubbing");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].severity, "warning");
+    assert!(hits[0].why.contains("0.01667 mm/tooth"));
+    p.spindle = Some(vec![spindle_on(0, 3000.)]);
+    assert!(findings_of(&verify_on(&p, STOCK, 0.2, None, 64, &b), "thermal_rubbing").is_empty());
+}
+
+#[test]
+fn wave9_single_flute_without_library_still_warns_on_thermal_rubbing() {
+    let mut b = bench();
+    b.material = "cpvc".into();
+    let mut m = move_of(0, [-5., 0., -7.], [5., 0., -7.], false, 3.175);
+    m.feed = Some(120.);
+    let mut p = program_with(vec![m], op_at(12000., 120., 100.), vec![spindle_on(0, 12000.)]);
+    p.tools[0].flutes = None; // Legacy encoding of a non-library single flute.
+    let report = verify_on(&p, STOCK, 0.2, None, 64, &b);
+    let hits = findings_of(&report, "thermal_rubbing");
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].why.contains("0.01000 mm/tooth"));
+    for kind in ["chipload", "chipload_under", "plunge_under"] {
+        assert!(findings_of(&report, kind).is_empty());
+    }
+}
+
+#[test]
+fn wave9_thermal_duration_matches_posted_feed_at_one_second() {
+    let mut b = bench();
+    b.material = "cpvc".into();
+    let check = |feed| {
+        let mut m = move_of(0, [-1., 0., -7.], [1., 0., -7.], false, 3.175);
+        m.feed = Some(feed);
+        let p = program_with(vec![m], op_at(12000., feed, 100.), vec![spindle_on(0, 12000.)]);
+        let report = verify_on(&p, STOCK, 0.2, None, 64, &b);
+        findings_of(&report, "thermal_rubbing").len()
+    };
+    let text = format!("G0 X-1 Y0 Z-7\nG1 X1 F{}", cam_post::emit::feed(120.0004));
+    let rb = crate::cmd::cam_readback::read(&text);
+    let posted = rb.moves.last().unwrap().feed.unwrap();
+    assert_eq!(posted, 120.);
+    assert_eq!(check(posted), 1);
+    assert_eq!(check(120.0004), check(posted));
+    assert_eq!(check(120.0006), 0);
+}
+
+#[test]
+fn wave9_one_second_thermal_threshold_is_independent_of_segmentation() {
+    let mut b = bench();
+    b.material = "cpvc".into();
+    let warnings = |count: u32, step: f64| {
+        let moves = (0..count).enumerate().map(|(i, k)| {
+            let x = f64::from(k) * step;
+            let mut m = move_of(i, [x, 0., -7.], [x + step, 0., -7.], false, 3.175);
+            m.feed = Some(360.);
+            m
+        }).collect();
+        let p = program_with(moves, op_at(12000., 360., 100.), vec![spindle_on(0, 12000.)]);
+        let report = verify_on(&p, STOCK, 0.2, None, 64, &b);
+        findings_of(&report, "thermal_rubbing").len()
+    };
+    assert_eq!(warnings(6, 1.), 1);
+    assert_eq!(warnings(3, 2.), 1);
+    assert_eq!(warnings(5, 1.), 0);
 }

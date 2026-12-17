@@ -16,6 +16,7 @@ pub mod adaptive;
 pub mod bore;
 pub mod contour;
 mod corner;
+pub use corner::pocket_exposure;
 pub mod deburr;
 pub mod drill;
 pub mod engrave;

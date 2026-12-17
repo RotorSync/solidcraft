@@ -16,7 +16,7 @@
 //! 1. **A tool change** — `M5` and its dwell, then `M6 T<n>`, then `M3 S<tool rpm>` and its dwell.
 //!    The `M5` is written before the *first* tool change too: the program starts with the spindle
 //!    known-off rather than assumed-off, which is what the reference post does (`proof-28611.nc:9`).
-//! 2. **An operation whose own speed differs from its tool's** — `M3 S<op rpm>` and its dwell,
+//! 2. **A change from the last known speed**, including a return to the tool speed — `M3 S<op rpm>` and its dwell,
 //!    after the tool change and before the operation's first move.
 //! 3. **The end of the program** — `M5` and its dwell, before the final retract and `M2`.
 //!
@@ -35,9 +35,7 @@ pub struct SpindleWord {
     pub op: Option<usize>,
     /// `M3`/`M4` when true, `M5` when false.
     pub on: bool,
-    /// Whether it turns the cutter clockwise (`M3`) rather than counter-clockwise (`M4`). Always
-    /// true for a word either post in this crate writes; kept because the plan is what a checker
-    /// reads, and an `M4` from another post means the same thing with the other hand.
+    /// True for clockwise (M3), false for counterclockwise (M4). Ignored on M5.
     pub clockwise: bool,
     /// The `S` word, rpm. `0.0` on an `M5`, which carries none.
     pub rpm: f64,
@@ -85,24 +83,47 @@ where
     I: IntoIterator<Item = (&'a str, Option<f64>)>,
     T: IntoIterator<Item = (&'a str, f64)>,
 {
+    planned_words(operations.into_iter().map(|(id, rpm)| (id, rpm, false)), tools, dwell_s, true)
+}
+
+/// True when a literal post-operation block invalidates the known spindle state.
+pub fn invalidates_speed(line: &str) -> bool {
+    crate::program::classify_spindle_words(line).1
+}
+
+pub(crate) fn needs_speed(last: Option<f64>, rpm: f64) -> bool {
+    last.is_none_or(|prev| (rpm - prev).abs() > 1e-9)
+}
+
+/// Generated commands only. Each operation declares whether its trailing raw blocks
+/// invalidate the speed cache. Raw commands remain subject to independent readback.
+pub fn planned_words<'a>(
+    operations: impl IntoIterator<Item = (&'a str, Option<f64>, bool)>,
+    tools: impl IntoIterator<Item = (&'a str, f64)>,
+    dwell_s: f64,
+    clockwise: bool,
+) -> Vec<SpindleWord> {
+    let mut last_rpm = None;
     let tools: Vec<(&str, f64)> = tools.into_iter().collect();
     let mut words: Vec<SpindleWord> = Vec::new();
     let mut loaded: Option<&str> = None;
-    for (k, (tool_id, op_rpm)) in operations.into_iter().enumerate() {
+    for (k, (tool_id, op_rpm, invalidate)) in operations.into_iter().enumerate() {
         let Some(&(id, tool_rpm)) = tools.iter().find(|(id, _)| *id == tool_id) else { continue };
         if loaded != Some(id) {
             // `tool_change`: lift, stop, dwell, change, start, dwell — the `M5` is written even
             // before the first tool, so the file never assumes a spindle state it did not set.
             words.push(SpindleWord { op: Some(k), on: false, clockwise: true, rpm: 0.0, dwell_s });
-            words.push(SpindleWord { op: Some(k), on: true, clockwise: true, rpm: tool_rpm, dwell_s });
+            words.push(SpindleWord { op: Some(k), on: true, clockwise, rpm: tool_rpm, dwell_s });
             loaded = Some(id);
+            last_rpm = Some(tool_rpm);
         }
-        // A speed of its own: an operation that runs the cutter faster or slower than the tool is
-        // described as running needs an `M3` of its own. Absent, or not a speed, is the tool's.
-        if let Some(rpm) = op_rpm.filter(|r| r.is_finite() && *r > 0.0) {
-            if (rpm - tool_rpm).abs() > 1e-9 {
-                words.push(SpindleWord { op: Some(k), on: true, clockwise: true, rpm, dwell_s });
-            }
+        let rpm = op_rpm.filter(|r| r.is_finite() && *r > 0.0).unwrap_or(tool_rpm);
+        if needs_speed(last_rpm, rpm) {
+            words.push(SpindleWord { op: Some(k), on: true, clockwise, rpm, dwell_s });
+            last_rpm = Some(rpm);
+        }
+        if invalidate {
+            last_rpm = None;
         }
     }
     // Stop, dwell — the end of every program, before the final retract.

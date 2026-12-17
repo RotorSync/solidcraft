@@ -90,6 +90,41 @@ The full list is in [docs/capabilities.md](docs/capabilities.md) and [docs/featu
 status and plans are in [ROADMAP.md](ROADMAP.md). See also [what people built](docs/showcase.md),
 [3D mouse support](docs/3d-mouse.md) and the [architecture](docs/architecture.md).
 
+## Integrated CAM (RotorSync fork)
+
+This fork adds an end-to-end 2.5D and 4th-axis indexed rotary CAM engine on top of SolidCraft's CAD kernel, targeting desktop CNC mills (first-class Makera Carvera C1 and GRBL profiles). All CAM changes are continuously verified against an 11-model real-world regression suite (`scripts/cam_real_model_regression.py` — 11/11 passing with 0 gouges, 0 fixture/clearance violations, and 0 obstacle collisions).
+
+### Added and verified
+
+- **Automated 2.5D & 4th-axis indexed rotary planning:** multi-setup planning with automatic feature discovery, facing, pocketing, stepped-pocket unioning, contouring, drilling, boring, countersink orbits, rest roughing, and finish passes.
+- **Rotary stiffness-first sequencing & live stock carry:** 3-phase stiffness ordering (light features -> heavy roughing -> final neck/release cuts), conservative cross-index rotary stock projection, exact unquantized CAD residual detachment proofs (`Attached` / `Detached` / `Indeterminate`), and plan-time cantilever flex checks.
+- **CAD-backed auto-deburring:** automatic top/side edge deburring with supported sub-span trimming, conservative air-side clearance, acute-cone flank reach, silhouette flank-gouge checks, and boss-chord gouge protection.
+- **Safe SIMD stock simulation & verification:** `#![forbid(unsafe_code)]` vectorization via `fearless_simd` (ARM64 NEON `f64x2`, x86_64 AVX2 `f64x4`, scalar fallback) for stock sweeping (`Flat`, `Ball`, `Bull`, `Cone`), bitmap-gated non-disc intervals, pre-indexed assembly clearances, and fused uncut-material scans (up to 1.90× faster NEON depth sweeps, `-28.7%` verification time on `adapter-ring` with bit-identical report parity).
+- **Adaptive engagement & thermal spindle/feed coordination:** deterministic confinement assessment for deep/narrow pockets, joint 500-RPM grid + feed-rate feasibility solver preserving chip load above the material rubbing floor within spindle power and machine RPM ceilings, dialect-aware G-code spindle/dwell readback (`G4 S` seconds on Carvera, `G4 P` seconds on GRBL, `M6 T-1` in-file probe preamble), below-minimum RPM enforcement, and per-move `thermal_rubbing` advisories.
+- **Contour & surface-quality guards:** concave-corner feed throttling (with oscillation damping), smart outer seam placement, per-level lead-out, arc-bulge fixture checks, ramped isolated pocket entries, and plastic-safe facing/roughing defaults.
+- **Post-processing & readback verification:** Makera Carvera C1 & GRBL G-code post-processors with end-of-job part presentation, independent G-code motion/spindle/dwell readback verification, and unforced export gating.
+
+### In progress
+
+- **Continuous dynamic cantilever flex validation guards (Wave 10):** move-by-move dynamic stepped tool deflection (`flute` + `shank`) and live incremental rotary workpiece beam deflection during verification, with structured per-operation µm flex telemetry and proactive planner finishing mitigation.
+- **Full adaptive clearing toolpaths & Carvera move-efficiency pass (Wave 11):** wiring adaptive clearing into automatic planning, fixing adaptive `stepover`/`stepdown` propagation, constant-engagement control + trochoidal channels, wall-only pocket finishing (eliminating full-pocket air-cutting), verified same-tool stay-down/micro-lift links, rotary rest-stock carry, and eliminating redundant retracts, rest-pencil hops, drill air-column feeds, and double-dwell tool-change spindle transitions.
+
+### Still needs work / known limitations
+
+- **Measured tool stickout & holder compliance:** actual collet-to-tip projection is not yet persisted per tool in `.sc` files; deflection screening currently uses conservative stickout estimates until measured overrides are supplied.
+- **Calibrated machine cutting-force & low-RPM torque curves:** cutting-force constants (`K_c`) and spindle power ceilings (`160 W` cutting / `128 W` warn on Carvera C1) are conservative screening estimates rather than dynamometer-calibrated curves.
+- **Automatic spring-pass insertion on exposed outer profiles:** currently manual/explicit to avoid disturbing release contours and tabs.
+- **Indexed 4th-axis only:** continuous simultaneous 4-axis milling is not yet supported (`post` explicitly rejects simultaneous rotary moves).
+- **Planner wall time on dense multi-part nests:** `Clipper2` inflation and `zopfli` archive compression remain the dominant cost on very dense multi-part jobs like `adapter-ring` and `strip-nest`.
+- **Desktop CAM UI polish:** core CAM planning, verification, and posting run through CLI, MCP, and engine commands; interactive desktop CAM tooling/visualization is still maturing.
+
+### Planned
+
+- **3D touch-probe calibration workflow:** automated rotary-axis offset and stock-origin calibration using a 3D touch probe.
+- **Full 3D rest-machining & step-up adaptive shelves:** unified remaining-material tracking across 2.5D, 3D roughing, and rotary setups.
+- **Additional machine & controller profiles:** expanded post-processor profiles, calibrated ATC/rapid cost models, and native certified IJ arc output where controllers handle it cleanly.
+- **Automated fixture & clamp placement helpers:** stock-aware keep-out and tab placement guidance.
+
 ## Build from source
 
 ```sh

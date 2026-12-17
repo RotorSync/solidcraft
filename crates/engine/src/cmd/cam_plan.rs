@@ -1015,8 +1015,10 @@ fn hold_power(job: &CamJob, ops: &mut [PlanOp], warnings: &mut Vec<String>) {
         return;
     }
     for op in ops.iter_mut() {
+        let opening = adapt_pocket(job, op);
         let kind = op.spec.op.as_str();
-        let Some(cut) = cam_verify::power_of(&job.material, kind, op.tool_diameter, op.stepdown, op.stepover, op.feed, Some(nameplate)) else {
+        let width = opening.unwrap_or(op.stepover);
+        let Some(cut) = cam_verify::power_of(&job.material, kind, op.tool_diameter, op.stepdown, width, op.feed, Some(nameplate)) else {
             continue;
         };
         if !cut.fails() {
@@ -1027,9 +1029,23 @@ fn hold_power(job: &CamJob, ops: &mut [PlanOp], warnings: &mut Vec<String>) {
         let before = op.stepdown;
         let before_feed = op.feed;
         let held = power_hold(&cut, before_feed);
-        let (pass, feed) = (held.pass, held.feed);
+        let (mut pass, mut feed) = (held.pass, held.feed);
+        // Equality fails verification too. Move one dial tick inside the ceiling.
+        if opening.is_some() && cam_verify::cut_power(pass, width, feed, cut.constant.kc) >= cut.ceiling {
+            if pass > PASS_FLOOR_MM {
+                pass -= 0.01;
+            } else {
+                feed -= 0.1;
+            }
+        }
         if pass >= before - 1e-9 && (feed - before_feed).abs() < 1e-9 {
             // Nothing to take: the row is already the lightest this model allows.
+            continue;
+        }
+        if feed < before_feed && (op.spec.cut_typed.iter().any(|name| name == "feed")
+            || op.spec.cut.feed.is_some() && op.spec.cut.feed != op.spec.power_feed)
+        {
+            warnings.push(format!("{} exceeds spindle power at the pinned feed. Reduce engagement or change the tool.", op.spec.id));
             continue;
         }
         op.spec.cut.stepdown = Some(pass);
@@ -1126,6 +1142,119 @@ fn hold_power(job: &CamJob, ops: &mut [PlanOp], warnings: &mut Vec<String>) {
             warnings.push(said);
         }
     }
+}
+
+/// Classify the opening before solving. An infeasible speed pair does
+/// not change the full-slot engagement of a confined first ring.
+fn confined_pocket(tool: &JobTool, spec: &CamOperation, region: &Region, height: f64) -> Option<(bool, f64)> {
+    if spec.op != "pocket" || !spec.corner_feed || !tool.tool.is_flat() || !tool.allows_thermal_rates(spec) {
+        return None;
+    }
+    let d = tool.tool.diameter;
+    let base = tool.settings.feed;
+    let ae = spec.cut.stepover.unwrap_or(tool.settings.stepover).min(d);
+    if ![height, d, base, ae].iter().all(|v| v.is_finite() && *v > 0.) || height < 2. * d {
+        return None;
+    }
+    let (length, width, corner) = cam_core::ops::pocket_exposure(region, d)?;
+    if length * 60. / base < 1.0 {
+        return None;
+    }
+    let severe = height / d >= 3. || width <= 1.5 || ae / d >= 0.9 || corner <= 0.5;
+    Some((severe, corner))
+}
+
+/// One spindle command per pocket. Price the opening lap as a full slot.
+/// No motor torque curve is assumed.
+fn thermal_rates(job: &CamJob, tool: &JobTool, spec: &CamOperation, (severe, corner): (bool, f64)) -> Option<[f64; 3]> {
+    let material = &job.material;
+    let band = cam_verify::band_for(material)?;
+    let d = tool.tool.diameter;
+    let teeth = f64::from(tool.tool.flutes);
+    let rpm = tool.tool.rpm;
+    let base = tool.settings.feed;
+    let entry = tool.settings.plunge;
+    let ap = spec.cut.stepdown.unwrap_or(tool.settings.stepdown);
+    let ae = spec.cut.stepover.unwrap_or(tool.settings.stepover).min(d);
+    if ![teeth, rpm, entry, ap].iter().all(|v| v.is_finite() && *v > 0.) {
+        return None;
+    }
+    let machine = &job.machine;
+    let ceiling = rpm.min(machine.spindle.max_rpm) * if severe { 0.8 } else { 0.9 };
+    let preset = if cam_verify::rubs_when_thin(material) {
+        cam_verify::material_chipload(material, d)?.0
+    } else {
+        band.lo
+    };
+    let low = band.lo.max(preset * cam_verify::CHIP_RUB_SHARE);
+    let mut high = band.hi;
+    if let Some(id) = tool.library.as_deref() {
+        high = high.min(crate::tool_library::library().ok()?.tool(id)?.max_chipload()?);
+    }
+    let power = cam_verify::power_of(material, "pocket", d, ap, d, base, Some(machine.spindle.power_w))?;
+    // The verifier refuses equality at the cutting ceiling. Leave one feed tick.
+    let feed_limit = (power.fastest_feed() - 0.1).min(machine.feeds.max_feed_xy);
+    let z_limit = machine.feeds.max_feed_z.unwrap_or(machine.feeds.max_feed_xy);
+    let top = (ceiling / 500.).floor() * 500.;
+    for i in 0..32 {
+        let n = top - f64::from(i) * 500.;
+        if n < machine.spindle.min_rpm || n <= 0. { break; }
+        let t = n * teeth;
+        // Keep strictly inside both boundaries after quantisation. A power hold
+        // must never increase the tooth load, even when lowering the speed.
+        let cap = (high * t - 0.1).min(feed_limit);
+        let feed = ((base * n / rpm).min(cap) * 10.).floor() / 10.;
+        // The helix uses the plunge feed for a flat cleanup turn too. Protect
+        // that lateral chip without exceeding either the preset entry speed
+        // or the material's entry prescription when lifting a thin chip.
+        let mut plunge = entry * n / rpm;
+        if cam_verify::rubs_when_thin(material) {
+            let cleanup = ((low * t * 10.).floor() + 1.) / 10.;
+            plunge = plunge.max(cleanup.min(preset * cam_verify::PLUNGE_SHARE * t));
+        }
+        let plunge = (plunge.min(entry).min(cap).min(z_limit).min(feed) * 10.).floor() / 10.;
+        let slot = cam_core::ops::engagement_feed(feed, 1., material);
+        let ring = cam_core::ops::engagement_feed(feed, ae / d, material).min(feed);
+        let slow = slot.min(ring);
+        let corner_floor = (low * t).floor() + 1.;
+        let actual_min = (slow * corner).max(corner_floor).min(slow);
+        if feed > 0. && actual_min > low * t && slot <= cap && ring <= cap
+            && plunge > low * t
+            && cam_verify::cut_power(ap, d, feed.max(slot), power.constant.kc) < power.ceiling
+        {
+            return Some([n, feed, plunge]);
+        }
+    }
+    None
+}
+
+fn adapt_pocket(job: &CamJob, op: &mut PlanOp) -> Option<f64> {
+    if op.state != "proposed" || op.spec.op != "pocket" || op.stage == "finish" {
+        return None;
+    }
+    let tool = job.tool_for(op.spec.tool)?;
+    let owned;
+    let (region, depth) = match &op.target {
+        Target::Level { planned, depth, .. } => (planned, *depth),
+        Target::Through { ring, floor, .. } => {
+            owned = Region::new(vec![ring.clone()]);
+            (&owned, *floor)
+        }
+        Target::Pocket { loops, depth, .. } => {
+            owned = region_of_loops(&job.loops, loops)?;
+            (&owned, *depth)
+        }
+        _ => return None,
+    };
+    let exposure = confined_pocket(tool, &op.spec, region, depth + op.surface.min(0.))?;
+    if let Some([rpm, feed, plunge]) = thermal_rates(job, tool, &op.spec, exposure) {
+        op.spec.thermal_cut = Some([rpm, feed, plunge]);
+        op.rpm = rpm;
+        op.est_seconds *= op.feed / feed;
+        op.feed = feed;
+        op.plunge = plunge;
+    }
+    Some(tool.tool.diameter)
 }
 
 /// Defaults belong only to newly proposed operations.
@@ -1936,6 +2065,9 @@ fn plan_set(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let mut spec = current_spec.clone();
+    if q.tool.is_some() {
+        spec.thermal_cut = None;
+    }
     let mut tool_source = tool_source0;
     let recheck_power = q.tool.is_some()
         && current_stage != "finish"
@@ -2169,7 +2301,7 @@ fn plan_set(s: &mut Session, p: &Value) -> Result<Value> {
                 true
             });
             hold_power(job, std::slice::from_mut(op), &mut staged_plan.warnings);
-            if op.stepdown != numbers.stepdown || op.feed != numbers.feed {
+            if op.stepdown != numbers.stepdown || op.feed != numbers.feed || op.spec.thermal_cut.is_some() {
                 // The finish, hold and waste passes must see the limited motion.
                 m = remeasure(&op.spec)?;
                 op.est_seconds = m.seconds;
@@ -11992,7 +12124,15 @@ impl Plan {
                         // beside the row they are about — a height in millimetres and the cutter that
                         // cannot get into the corner, not a bare area.
                         let said = op.coverage.as_ref().map(|a| a.words(&op.spec.id, op.tool_diameter)).filter(|w| !w.is_empty());
-                        match (op.advisory.clone(), said) {
+                        let mut advisory = op.advisory.clone();
+                        if let Some([rpm, feed, plunge]) = op.spec.thermal_cut {
+                            let note = format!("Confined pocket: one spindle setting of {rpm:.0} rpm, feed F{feed:.1}, plunge F{plunge:.1}. Check evacuation and low-speed torque before cutting.");
+                            advisory = Some(match advisory {
+                                Some(text) => format!("{text} {note}"),
+                                None => note,
+                            });
+                        }
+                        match (advisory, said) {
                             (Some(a), Some(w)) => Some(format!("{a}; {w}")),
                             (Some(a), None) => Some(a),
                             (None, Some(w)) => Some(w),
@@ -16578,6 +16718,100 @@ mod cam_wave3 {
         s.execute("cam.plan.set", &json!({"id":id,"tool":2})).unwrap();
         let changed = s.cam_plan.as_ref().unwrap().ops.iter().find(|o| o.spec.id == id).unwrap();
         assert_eq!((changed.stepover, changed.stepdown), (0.8, 0.6));
+    }
+
+    #[test]
+    fn wave9_confined_pocket_solves_feed_rpm_power_and_pins() {
+        let slot = Region::new(vec![vec![P2::new(0.,0.), P2::new(30.,0.), P2::new(30.,4.), P2::new(0.,4.)]]);
+        let solve = |job: &CamJob, tool: &JobTool, spec: &CamOperation, h| {
+            thermal_rates(job, tool, spec, confined_pocket(tool, spec, &slot, h)?)
+        };
+        for material in ["CPVC", "PVC"] {
+            let mut s = block();
+            s.execute("cam.job.create", &json!({"material":material,"stock":[50.,30.,8.5],"face_allowance":0.5,
+                "tools":[{"number":1,"library":"o-flute-bits/spiral-o-3-175-17mm"}]})).unwrap();
+            let job = s.cam.as_mut().unwrap();
+            let mut tool = job.tools[0].clone();
+            let mut spec = planned_op("pocket");
+            let [rpm, feed, plunge] = solve(job, &tool, &spec, 7.).unwrap();
+            assert_eq!(rpm % 500., 0.);
+            assert!(rpm >= 1000. && rpm < tool.tool.rpm && feed < tool.settings.feed && plunge < tool.settings.plunge);
+            let floor = cam_verify::material_chipload(material, 3.175).unwrap().0 * cam_verify::CHIP_RUB_SHARE;
+            assert!(feed * 0.35 / rpm > floor && plunge / rpm > floor);
+            let p = cam_verify::power_of(material, "pocket", 3.175, tool.settings.stepdown, 3.175, feed, Some(200.)).unwrap();
+            assert!(p.watts <= 160.);
+            assert!(solve(job, &tool, &spec, 1.).is_none());
+            tool.settings.pin_feed = true;
+            assert!(solve(job, &tool, &spec, 7.).is_none());
+            tool.settings.pin_feed = false;
+            spec.cut.rpm = Some(12000.);
+            assert!(solve(job, &tool, &spec, 7.).is_none());
+            spec.cut.rpm = None;
+            job.machine.spindle.power_w = 0.01;
+            assert!(solve(job, &tool, &spec, 7.).is_none());
+            job.machine.spindle.power_w = 200.;
+            tool.auto_rates = false;
+            assert!(solve(job, &tool, &spec, 7.).is_none());
+        }
+    }
+
+    fn confined_proposal() -> Session {
+        let mut s = block();
+        s.execute("solid.box", &json!({"length":26,"width":4.5,"height":9,"corner":[7,7,1],"body_name":"Pocket"})).unwrap();
+        s.execute("solid.combine", &json!({"target":"Block","tools":["Pocket"],"operation":"cut"})).unwrap();
+        s.selection = vec![crate::Sel::Body { name: "Block".into() }];
+        s.execute("cam.job.create", &json!({"material":"CPVC","stock":[50.,30.,8.5],"face_allowance":0.5,
+            "tools":[{"number":1,"library":"o-flute-bits/spiral-o-3-175-17mm"}]})).unwrap();
+        s.execute("cam.plan", &json!({"auto_load":false})).unwrap();
+        s
+    }
+
+    #[test]
+    fn wave9_infeasible_speed_still_holds_full_slot_power() {
+        let mut s = confined_proposal();
+        let mut row = s.cam_plan.as_ref().unwrap().ops.iter().find(|o| o.spec.thermal_cut.is_some()).unwrap().clone();
+        let job = s.cam.as_mut().unwrap();
+        let tool = &job.tools[0];
+        row.spec.thermal_cut = None;
+        row.feed = tool.settings.feed;
+        row.plunge = tool.settings.plunge;
+        row.rpm = tool.tool.rpm;
+        let d = row.tool_diameter;
+        let before = row.stepdown;
+        let price = |width, ap, feed| cam_verify::power_of("CPVC", "pocket", d, ap, width, feed, Some(200.)).unwrap().watts;
+        let watts = price(d, before, row.feed);
+        job.machine.spindle.min_rpm = row.rpm; // No reduced grid point is feasible.
+        job.machine.spindle.power_w = watts * 0.5;
+        let limit = job.machine.spindle.power_w * 0.8;
+        assert!(price(row.stepover, before, row.feed) < limit);
+        let mut warnings = Vec::new();
+        hold_power(job, std::slice::from_mut(&mut row), &mut warnings);
+        assert!(row.spec.thermal_cut.is_none());
+        assert!(row.stepdown < before && price(d, row.stepdown, row.feed) < limit);
+        assert_eq!(row.spec.cut.stepdown, Some(row.stepdown));
+        assert!(!warnings.is_empty());
+    }
+
+    #[test]
+    fn wave9_pocket_preview_and_accepted_rates_match() {
+        let mut s = confined_proposal();
+        let ops = &s.cam_plan.as_ref().unwrap().ops;
+        let row = ops.iter().find(|o| o.spec.thermal_cut.is_some()).expect("adaptive pocket");
+        let id = row.spec.id.clone();
+        let rates = [row.rpm, row.feed, row.plunge];
+        s.execute("cam.plan.accept", &json!({})).unwrap();
+        let job = s.cam.as_ref().unwrap();
+        let op = job.operations.iter().find(|o| o.id == id).unwrap();
+        assert_eq!([op.settings.rpm.unwrap(), op.settings.feed, op.settings.plunge], rates);
+        let floor = cam_verify::material_chipload("CPVC", 3.175).unwrap().0 * cam_verify::CHIP_RUB_SHARE;
+        assert!(op.segments.iter().all(|seg| match seg {
+            cam_core::model::Segment::Feed { feed, .. } => *feed / rates[0] > floor,
+            cam_core::model::Segment::Arc { feed, .. } => feed.unwrap_or(rates[1]) / rates[0] > floor,
+            _ => true,
+        }));
+        // Check the posted spindle restoration and chip findings through readback, without force.
+        let path = std::env::temp_dir().join("wave9-pocket.nc");
+        s.execute("cam.gcode.export", &json!({"path":path,"preview":true})).unwrap();
     }
 
     #[test]

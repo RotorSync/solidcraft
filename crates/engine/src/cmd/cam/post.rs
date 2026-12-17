@@ -387,7 +387,7 @@ pub(super) fn gcode_export(s: &mut Session, p: &Value) -> Result<Value> {
     //
     // What this cannot see is said in `readback.notes` rather than passed over: a rotary program's
     // per-index field, and the blocks of the file that move the machine in its own coordinates.
-    let readback = crate::cmd::cam_readback::read(&text);
+    let readback = crate::cmd::cam_readback::read_for_post(&text, &post);
     let frame = cam_post::emit::Frame::for_stock(&document.stock)
         .map_err(|e| EngineError::Other(format!("the posted program's work zero cannot be mapped: {e}")))?;
     let arcs = if post == "grbl" || job.machine.dialect.arc_mode.eq_ignore_ascii_case("ij_arcs") {
@@ -1277,7 +1277,7 @@ pub(crate) fn move_lines(job: &CamJob, setup: Option<u8>, air: Option<f64>, prov
     let document = document_of(job, setup).ok()?;
     let post = job.machine.post.trim().to_ascii_lowercase();
     let text = render_document(job, &document, &post, air, &[], provenance).ok()?;
-    let readback = crate::cmd::cam_readback::read(&text);
+    let readback = crate::cmd::cam_readback::read_for_post(&text, &post);
     let frame = cam_post::emit::Frame::for_stock(&document.stock).ok()?;
     let arcs = if post == "grbl" || job.machine.dialect.arc_mode.eq_ignore_ascii_case("ij_arcs") {
         cam_post::ArcMode::G2G3

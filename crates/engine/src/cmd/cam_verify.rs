@@ -774,6 +774,14 @@ pub struct ToolDims {
 }
 
 impl ToolDims {
+    /// Non-library one-flute tools share the legacy "unknown" representation.
+    /// One tooth gives the largest possible chip even if the count was omitted.
+    /// A chip below the floor at that bound rubs for any positive flute count.
+    /// Keep the historical opt-out for the other chip-load checks.
+    fn thermal_flutes(&self) -> u32 {
+        self.flutes.unwrap_or(1)
+    }
+
     /// This tool as the assembly the check sweeps: the tip's own profile, the flutes, the shank,
     /// the collet and holder, each beginning at the height the job's numbers put it.
     ///
@@ -923,6 +931,8 @@ pub struct Bench {
     /// The spindle's own top speed, rpm (`spindle.max_rpm`). Above it the firmware clamps the speed
     /// silently, for the same reason the feed clamp matters: the cut is not the one planned.
     pub max_rpm: Option<f64>,
+    /// The low clamp also changes chip load.
+    pub min_rpm: Option<f64>,
     /// The spindle's rating, W (`spindle.power_w`) — its **motor input**, as the machine profile's
     /// own field doc says, and a continuous rating, because no torque curve is published for this
     /// spindle at all (`machine.unknowns.spindle.torque_curve`).
@@ -2411,6 +2421,15 @@ fn program_for(job: &super::cam::CamJob, only: Option<u8>, lines: Option<&Lines>
         // has gone in front of both. `view_segs` is parallel to `views` and keys the line map.
         let mut mine_segs: Vec<u32> = Vec::new();
         super::cam::push_moves(op, slot, radius, &mut cur, super::cam::PATH_CHORD, &mut mine, &mut mine_segs);
+        // Judge actual posted G1 feeds in the setup frame, before rotary transforms.
+        for (v, &seg) in mine.iter_mut().zip(&mine_segs) {
+            if let Some(cam_core::model::Segment::Feed { air_reentry: false, .. }) = op.segments.get(seg as usize)
+                && let Some(from) = v.start
+                && let Some(limit) = super::cam_readback::descent_limit(from, v.end, op.settings.plunge)
+            {
+                v.feed = v.feed.min(limit);
+            }
+        }
         // **The post lifts before it travels.** Every operation ends with a bare Z move to
         // `retract_z` (`post/src/program.rs:457`), so the first rapid of the next operation begins
         // at the retract plane, not where the last cut stopped. Joining the two ends directly puts
@@ -2504,14 +2523,21 @@ fn spindle_of(job: &super::cam::CamJob, only: Option<u8>, ops: &[OpMeta], moves:
     if ops.is_empty() {
         return None;
     }
-    let plan = cam_post::spindle::spindle_plan(
+    let plan = cam_post::spindle::planned_words(
         job
             .operations
             .iter()
             .filter(|o| only.is_none_or(|s| job.setup_of(&o.id) == s))
-            .map(|o| (o.tool.as_str(), o.settings.rpm)),
+            .map(|o| {
+                let invalidate = job.setup.operations.iter().find(|s| s.id == o.id).is_some_and(|s| {
+                    s.blocks.iter().filter(|b| b.when == "end").flat_map(|b| &b.lines)
+                        .any(|line| cam_post::spindle::invalidates_speed(line))
+                });
+                (o.tool.as_str(), o.settings.rpm, invalidate)
+            }),
         job.tools.iter().map(|t| (t.tool.id.as_str(), t.tool.rpm)),
         cam_post::carvera::DWELL_S,
+        job.rotation == cam_core::direction::SpindleRotation::Clockwise,
     );
     // Where each operation's first move is: a word belongs to the operation it names, and lands
     // in front of the move that operation starts at.
@@ -2649,7 +2675,7 @@ impl Finding {
             "undercut" => 10,
             // A cut too light to shear is the same class of advice: the program runs and the part
             // is not broken, but the number wants changing before the next one.
-            "chipload_under" | "plunge_under" => 10,
+            "thermal_rubbing" | "chipload_under" | "plunge_under" => 10,
             _ => 11,
         }
     }
@@ -2771,7 +2797,8 @@ struct Worst {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Descent {
+struct RateSample {
+    rpm: f64,
     rate: f64,
     mover: usize,
     line: u32,
@@ -2787,10 +2814,13 @@ struct Descent {
 struct SpindleWalk {
     // Extrema over lateral moves actually removing material.
     rates: Option<(f64, f64)>,
+    chips: Option<(RateSample, RateSample)>,
+    hot_seconds: f64,
+    hottest: Option<(f64, RateSample, f64)>,
     has_move_rates: bool,
     // One warning per entry geometry. A new lobe may plunge after a healthy ramp.
-    first_ramp: Option<Descent>,
-    slowest_plunge: Option<Descent>,
+    slowest_ramp: Option<RateSample>,
+    slowest_plunge: Option<RateSample>,
     // Greatest flute overrun beside a standing wall, with its actual file location.
     wall: Option<(f64, usize, u32, [f64; 3])>,
     /// The first cutting move the spindle was stopped at, where it was, and the last word applied
@@ -2800,12 +2830,46 @@ struct SpindleWalk {
     slow: Option<(usize, [f64; 3], f64)>,
     /// The first cutting move above the machine's own top speed: where, and rpm.
     over: Option<(usize, [f64; 3], f64)>,
+    under: Option<(usize, [f64; 3], f64)>,
     /// The spindle words that land inside one of this operation's cuts, by index into the program's
     /// spindle words.
     interrupts: Vec<usize>,
     /// The rpm this operation's first cutting move ran at, when the spindle was turning: the speed
     /// the tool's own chip-load ceiling is computed at.
     cut_rpm: Option<f64>,
+}
+
+/// Screen the live pre-cut stock for opposing walls at least one diameter
+/// high, within two diameters across. Charge only time in confined samples.
+fn confined_seconds(field: &Field, m: &VerifyMove, rate: f64) -> f64 {
+    let [x, y, z] = m.from;
+    let (dx, dy, dz) = (m.to[0] - x, m.to[1] - y, m.to[2] - z);
+    let xy = dx.hypot(dy);
+    let length = xy.hypot(dz);
+    let d = 2.0 * m.radius;
+    if d <= 0. || length <= 0. || z.min(m.to[2]) > -d {
+        return 0.;
+    }
+    let [cw, ch] = field.cell_size();
+    let normal = if xy > 1e-6 { (-dy / xy, dx / xy) } else { (1., 0.) };
+    let steps = (length / d * 2.).ceil().clamp(1., 256.) as usize;
+    let mut seconds = 0.;
+    for i in 0..steps {
+        let t = (i as f64 + 0.5) / steps as f64;
+        let wall = |a: f64, b: f64| {
+            let u = (x + t * dx + a * d + field.width * 0.5) / cw;
+            let v = (y + t * dy + b * d + field.height * 0.5) / ch;
+            if !(0.0..field.nx as f64).contains(&u) || !(0.0..field.ny as f64).contains(&v) {
+                return false;
+            }
+            let at = v as usize * field.nx + u as usize;
+            field.depth.get(at).is_some_and(|&h| h < field.end_at(at) && -h >= z + t * dz + d)
+        };
+        if (wall(normal.0, normal.1) && wall(-normal.0, -normal.1)) || (xy <= 1e-6 && wall(0., 1.) && wall(0., -1.)) {
+            seconds += length * 60. / (steps as f64 * rate);
+        }
+    }
+    seconds
 }
 
 fn keep(worst: &mut Option<Worst>, into: f64, at: [f64; 3], other: f64) {
@@ -5144,6 +5208,11 @@ fn verify_with_sweep(
     // dwell after a word is carried with it ([`SpindleWord::dwell_s`]) because it is the time the
     // file gives the spindle to reach speed before the next move.
     let spindle_words = program.spindle.as_deref();
+    let floors: Vec<_> = program.tools.iter().map(|tool| {
+        if !rubs_when_thin(&bench.material) { return None; }
+        let (own, _) = material_chipload(&bench.material, tool.radius * 2.0)?;
+        Some(own * CHIP_RUB_SHARE * f64::from(tool.thermal_flutes()))
+    }).collect();
     let mut spindle_cursor = 0usize;
     let mut spindle_on = false;
     let mut spindle_rpm = 0.0_f64;
@@ -5577,27 +5646,61 @@ fn verify_with_sweep(
                 }
                 spindle_on = w.word.turning();
                 spindle_rpm = if spindle_on { w.word.rpm } else { 0.0 };
+                if spindle_on && bench.min_rpm.is_some_and(|min| spindle_rpm < min)
+                    && let Some(row) = walk.get_mut(m.op)
+                {
+                    row.under.get_or_insert((m.index, m.from, spindle_rpm));
+                }
                 spindle_word = Some(spindle_cursor);
                 spindle_cursor += 1;
             }
         }
-        if entering && let Some(row) = walk.get_mut(m.op) {
-            let rate = m.feed.unwrap_or_else(|| program.ops.get(m.op).map_or(0.0, |o| o.plunge));
-            let descent = Descent { rate, mover: m.index, line: m.line, at: to };
-            if !vertical {
-                row.first_ramp.get_or_insert(descent);
-            } else if rate.is_finite() && rate > 0.0 && row.slowest_plunge.is_none_or(|prev| rate < prev.rate) {
-                row.slowest_plunge = Some(descent);
+        let rpm = if spindle_words.is_some() { spindle_rpm } else { program.ops.get(m.op).map_or(0., |o| o.rpm) };
+        if let Some(row) = walk.get_mut(m.op) {
+            let mut hot = None;
+            let rate = m.feed.or_else(|| program.ops.get(m.op).map(|o| if entering { o.plunge } else { o.feed }));
+            if let Some(rate) = rate.filter(|f| f.is_finite() && *f > 0.) {
+                let sample = RateSample { rate, rpm, mover: m.index, line: m.line, at: to };
+                let per_rev = rate / rpm;
+                if entering && rpm > 0. {
+                    let entry = if vertical { &mut row.slowest_plunge } else { &mut row.slowest_ramp };
+                    if entry.is_none_or(|prev| per_rev < prev.rate / prev.rpm) { *entry = Some(sample); }
+                }
+                if engaged && !plunge_entry && m.feed.is_some() {
+                    let (lo, hi) = row.rates.get_or_insert((rate, rate));
+                    *lo = lo.min(rate);
+                    *hi = hi.max(rate);
+                    if rpm > 0. {
+                        let (low, high) = row.chips.get_or_insert((sample, sample));
+                        if per_rev < low.rate / low.rpm { *low = sample; }
+                        if per_rev > high.rate / high.rpm { *high = sample; }
+                    }
+                }
+                if (engaged || entering) && rpm > 0. && !m.rapid
+                    && let Some(Some(base)) = floors.get(m.slot)
+                {
+                    let floor = base * if vertical || plunge_entry { PLUNGE_SHARE } else { 1.0 };
+                    // Quantize both comparisons using the actual post spelling.
+                    // Only rates close to or below the floor need formatting.
+                    if rate < floor * rpm + 0.001
+                        && let Ok(posted) = cam_post::emit::feed(rate).parse::<f64>()
+                        && posted > 0. && posted / rpm < floor
+                    {
+                        let seconds = confined_seconds(&field, m, posted);
+                        if seconds > 0. {
+                            hot = Some((seconds, RateSample { rate: posted, ..sample }, floor));
+                        }
+                    }
+                }
             }
-        }
-        if engaged
-            && let Some(rate) = m.feed.filter(|f| f.is_finite() && *f > 0.0)
-            && let Some(row) = walk.get_mut(m.op)
-            && !plunge_entry
-        {
-            let (lo, hi) = row.rates.get_or_insert((rate, rate));
-            *lo = lo.min(rate);
-            *hi = hi.max(rate);
+            if let Some((seconds, sample, floor)) = hot {
+                row.hot_seconds += seconds;
+                if row.hottest.is_none_or(|prev| row.hot_seconds > prev.0) {
+                    row.hottest = Some((row.hot_seconds, sample, floor));
+                }
+            } else {
+                row.hot_seconds = 0.;
+            }
         }
         if cuts && let Some(op_walk) = walk.get_mut(m.op) {
             if op_walk.cut_rpm.is_none() && spindle_on {
@@ -5613,6 +5716,10 @@ fn verify_with_sweep(
                 // tolerance is the word's own rounding (`M3 S15000` is an integer).
                 if commanded > 0.0 && (spindle_rpm - commanded).abs() > 0.5 && op_walk.slow.is_none() {
                     op_walk.slow = Some((m.index, m.from, spindle_rpm));
+                }
+                // The command may have been issued by a preceding operation on this tool.
+                if bench.min_rpm.is_some_and(|min| spindle_rpm < min) {
+                    op_walk.under.get_or_insert((m.index, m.from, spindle_rpm));
                 }
                 if bench.max_rpm.is_some_and(|max| spindle_rpm > max + 0.5) && op_walk.over.is_none() {
                     op_walk.over = Some((m.index, m.from, spindle_rpm));
@@ -6027,7 +6134,17 @@ fn verify_with_sweep(
                     ),
                 });
             }
-            // Above the machine's own top speed: the firmware clamps it silently.
+            // Outside the profile's speed range the firmware may clamp silently.
+            if let Some((mover, at_speed, rpm)) = walk_op.under
+                && let Some(min) = bench.min_rpm
+            {
+                findings.push(Finding {
+                    op_name: None, kind: "spindle_speed", severity: "failure", op: k, mover, at: at_speed,
+                    into: 0.0, obstacle: None, fixture: None, part: None, line: first_line,
+                    why: format!("{rpm} rpm is below spindle.min_rpm ({min} rpm). The firmware clamp changes chip load."),
+                    fix: format!("command at least {min} rpm and recheck cutting and entry feeds"),
+                });
+            }
             if let Some((mover, at_speed, rpm)) = walk_op.over
                 && let Some(max) = bench.max_rpm
             {
@@ -6257,7 +6374,10 @@ fn verify_with_sweep(
         // program actually runs at — a cutter rated at 20 000 rpm run at 3 000 takes nearly seven
         // times the chip the same feed implies at its rated speed, and that is what no material
         // band can see.
-        let speed = walk.get(k).and_then(|w| w.cut_rpm).or_else(|| {
+        // Keep aggregate findings anchored to the operation. Rounding F for the post can
+        // change which of several nearly equal chips wins without changing the finding.
+        let chips = walk.get(k).and_then(|w| w.chips);
+        let speed = chips.map(|(_, hi)| hi.rpm).or_else(|| walk.get(k).and_then(|w| w.cut_rpm)).or_else(|| {
             // No spindle model in this description: the operation's own declaration is the only
             // speed there is, and the reply says the spindle was not judged.
             if program.spindle.is_none() {
@@ -6269,6 +6389,7 @@ fn verify_with_sweep(
         if let (Some(heaviest), Some(flutes), Some(rpm)) = (tool.max_chipload, tool.flutes, speed)
             && rpm > 0.0
         {
+            let max_feed = chips.map_or(max_feed, |(_, hi)| hi.rate);
             let ceiling = rpm * f64::from(flutes) * heaviest;
             if max_feed > ceiling + 1e-6 {
                 let per_tooth = max_feed / (rpm * f64::from(flutes));
@@ -6299,13 +6420,15 @@ fn verify_with_sweep(
         // **The chip load.** Feed over `rpm × flutes` is what one tooth takes per turn; outside
         // the band for this material the cut either rubs or overloads the cutter. A warning:
         // the numbers are a recommendation, not a limit, and no byte of the posted program moves.
-        for feed in [Some(min_feed), (max_feed > min_feed + 1e-6).then_some(max_feed)].into_iter().flatten() {
+        let low = chips.map_or((min_feed, op.rpm), |(lo, _)| (lo.rate, lo.rpm));
+        let high = chips.map_or((max_feed, op.rpm), |(_, hi)| (hi.rate, hi.rpm));
+        for (feed, rpm) in [Some(low), (high != low).then_some(high)].into_iter().flatten() {
             let Some(band) = band else { break };
             // No flute count is no judgement: a chip load divided by a placeholder is a number
             // about the engine, not about the cutter, and a warning drawn from it would teach an
             // operator to click past this check.
             let Some(flutes) = tool.flutes else { continue };
-            let Some(per_tooth) = chip_load(feed, op.rpm, flutes) else { continue };
+            let Some(per_tooth) = chip_load(feed, rpm, flutes) else { continue };
             if per_tooth < band.lo || per_tooth > band.hi {
                 let (into, what) = if per_tooth > band.hi {
                     (per_tooth - band.hi, "heavier than")
@@ -6322,12 +6445,12 @@ fn verify_with_sweep(
                     into,
                     why: format!(
                         "`{}` feeds {:.0} mm/min at {:.0} rpm on {} flute(s) on a Ø{:.2} mm cutter: that is {:.4} mm per tooth, {what} the {:.3}–{:.3} mm band this build uses for {}",
-                        op.id, feed, op.rpm, flutes, tool.radius * 2.0, per_tooth, band.lo, band.hi, band.name
+                        op.id, feed, rpm, flutes, tool.radius * 2.0, per_tooth, band.lo, band.hi, band.name
                     ),
                     fix: if per_tooth > band.hi {
-                        format!("slow the feed to {:.0} mm/min or less, or raise the rpm, so each tooth takes {:.3}–{:.3} mm", band.hi * op.rpm * f64::from(flutes), band.lo, band.hi)
+                        format!("slow the feed to {:.0} mm/min or less, or raise the rpm, so each tooth takes {:.3}–{:.3} mm", band.hi * rpm * f64::from(flutes), band.lo, band.hi)
                     } else {
-                        format!("raise the feed to {:.0} mm/min or more, or lower the rpm: a tooth taking less than {:.3} mm rubs instead of cutting", band.lo * op.rpm * f64::from(flutes), band.lo)
+                        format!("raise the feed to {:.0} mm/min or more, or lower the rpm: a tooth taking less than {:.3} mm rubs instead of cutting", band.lo * rpm * f64::from(flutes), band.lo)
                     },
                     obstacle: None,
                 fixture: None,
@@ -6347,10 +6470,24 @@ fn verify_with_sweep(
         //
         // A metal is not judged here at all: aluminum loses its edge on the high side, and its own
         // numbers are the build's defaults (see [`rubs_when_thin`]).
+        let flutes = tool.thermal_flutes();
+        if let Some((seconds, sample, floor)) = walk.get(k).and_then(|w| w.hottest)
+            && seconds >= 1.0 - 1e-6 && flutes > 0
+        {
+            findings.push(Finding {
+                op_name: None, kind: "thermal_rubbing", severity: "warning", op: k,
+                mover: sample.mover, at: sample.at, line: sample.line, into: 0.0,
+                obstacle: None, fixture: None, part: None,
+                why: format!("{}: {:.1} s of confined cutting below the rubbing floor. F{:.1} at {:.0} rpm gives {:.5} mm/tooth (floor {:.5}). Plastic can melt and weld to the cutter.",
+                    op.id, seconds, sample.rate, sample.rpm, sample.rate / sample.rpm / f64::from(flutes), floor / f64::from(flutes)),
+                fix: format!("Check chip evacuation. At this RPM stay above F{:.1}, or reduce RPM and recheck cutter and power limits.", floor * sample.rpm),
+            });
+        }
         if let Some(flutes) = tool.flutes {
             let diameter = tool.radius * 2.0;
-            if let Some(thin) = thin_feed(&bench.material, diameter, op.rpm, min_feed, flutes) {
-                let teeth_per_min = op.rpm * f64::from(flutes);
+            let (min_feed, rpm) = low;
+            if let Some(thin) = thin_feed(&bench.material, diameter, rpm, min_feed, flutes) {
+                let teeth_per_min = rpm * f64::from(flutes);
                 let round_up = thin.expected * teeth_per_min;
                 let nominal_chip = op.feed / teeth_per_min;
                 let risk = if thin.per_tooth < thin.hazard {
@@ -6370,7 +6507,7 @@ fn verify_with_sweep(
                         "`{}` in {} at {:.0} rpm. Minimum engaged chip {:.4} mm/tooth (F{min_feed:.0}), nominal {nominal_chip:.4} mm/tooth (F{:.0}). \
                          Below preferred preset (80% threshold, preset {:.4} mm/tooth). {risk} Below {:.4} mm/tooth (30% of preset), \
                          rubbing can melt the plastic and leave strings of swarf. Preset feed F{round_up:.0}.",
-                        op.id, material_word(&bench.material), op.rpm, thin.per_tooth, op.feed, thin.expected, thin.hazard
+                        op.id, material_word(&bench.material), rpm, thin.per_tooth, op.feed, thin.expected, thin.hazard
                     ),
                     fix: format!("check engagement and machine limits before increasing feed toward F{round_up:.0} or reducing rpm"),
                     obstacle: None,
@@ -6386,10 +6523,10 @@ fn verify_with_sweep(
             // **or an entry that is not a plunge at all** — so the finding says which of the two
             // this operation does today.
             let Some(row) = walk.get(k) else { continue };
-            for (entry, sample) in [(Entry::Ramp, row.first_ramp), (Entry::Straight, row.slowest_plunge)] {
-                let Some(Descent { rate, mover, line, at }) = sample else { continue };
-                let Some(thin) = thin_plunge(&bench.material, diameter, op.rpm, rate, flutes) else { continue };
-                let enough = thin.expected * op.rpm * f64::from(flutes);
+            for (entry, sample) in [(Entry::Ramp, row.slowest_ramp), (Entry::Straight, row.slowest_plunge)] {
+                let Some(RateSample { rate, rpm, mover, line, at }) = sample else { continue };
+                let Some(thin) = thin_plunge(&bench.material, diameter, rpm, rate, flutes) else { continue };
+                let enough = thin.expected * rpm * f64::from(flutes);
                 let verb = match entry {
                     Entry::Straight => "plunges straight down",
                     Entry::Ramp => "ramps in",
@@ -6398,7 +6535,7 @@ fn verify_with_sweep(
                     Entry::Straight => format!(
                         "plunge at about F{enough:.0} mm/min at {:.0} rpm ({:.4} mm per tooth), or ramp in instead — \
                          the entry is a Z-only descent today",
-                        op.rpm, thin.expected
+                        rpm, thin.expected
                     ),
                     Entry::Ramp => format!(
                         "the entry ramps, but the ramp feed is still {:.0} mm/min: check for {:.4} mm per \
@@ -6422,7 +6559,7 @@ fn verify_with_sweep(
                          can polish the floor and re-weld the swarf behind the tip",
                         op.id,
                         rate,
-                        op.rpm,
+                        rpm,
                         flutes,
                         thin.per_tooth,
                         thin.expected,
