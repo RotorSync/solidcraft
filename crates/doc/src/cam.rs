@@ -1758,6 +1758,13 @@ pub struct CamOperation {
     /// Reduce feed at concave wall turns unless the feed is pinned.
     #[serde(default, skip_serializing_if = "is_false")]
     pub corner_feed: bool,
+    /// Clear pocket interiors with clipped parallel strokes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub raster: bool,
+    /// Allow verified safe-plane links and fast bore pilot returns.
+    /// Peck drills always use the cleared column, including in older jobs.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub efficient_links: bool,
     /// Prefer a straight outer wall away from tab transitions.
     #[serde(default, skip_serializing_if = "is_false")]
     pub smart_seam: bool,

@@ -457,6 +457,11 @@ impl CamJobView {
                 smart_seam: specs.get(op.id.as_str()).filter(|s| s.smart_seam).map(|_| true),
                 finish_leads: specs.get(op.id.as_str()).filter(|s| s.finish_leads).map(|_| true),
                 overlap: specs.get(op.id.as_str()).map(|s| s.overlap).filter(|v| *v != 0.0),
+                strategy: specs.get(op.id.as_str()).and_then(|s| match s.op.as_str() {
+                    "adaptive" => Some("adaptive".into()),
+                    "pocket" if s.raster => Some("raster".into()),
+                    _ => None,
+                }),
                 ramp_angle: specs.get(op.id.as_str()).and_then(|s| s.ramp_angle),
                 blocks: specs.get(op.id.as_str()).map(|s| s.blocks.iter().flat_map(|b| b.lines.iter().cloned()).collect()).unwrap_or_default(),
                 // The same lines, kept with where each group goes: the sheet prints the flat list,

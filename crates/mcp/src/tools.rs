@@ -800,6 +800,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              proposed operation IDs into the job in the same call. Returns `{plan, accepted?}`.",
             object(
                 json!({
+                    "strategy": {"type":"string","enum":["auto","adaptive","offset","raster"]},
+                    "entry": {"type":"string","enum":["auto","helix","ramp","plunge"]},
+                    "ramp_angle": {"type":"number","exclusiveMinimum":0,"exclusiveMaximum":90},
                     "setup": {"type": "integer", "minimum": 0, "description": "Setup index to plan (0 = Side A, 1 = Side B; default active setup)"},
                     "auto_load": {"type": "boolean", "description": "Allow proposing unmounted library cutters (default false)"},
                     "alternatives": {"type": "boolean", "description": "Include alternative tool proposals (default false)"},
@@ -819,8 +822,11 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              pockets, contours with tabs, drills, bores, engraves, chamfers, and 3D rough/finish.",
             object(
                 json!({
+                    "strategy": {"type":"string","enum":["auto","adaptive","offset","raster"]},
+                    "entry": {"type":"string","enum":["auto","helix","ramp","plunge"]},
+                    "ramp_angle": {"type":"number","exclusiveMinimum":0,"exclusiveMaximum":90},
                     "action": {"type": "string", "enum": ["add", "set", "remove", "move", "order"], "description": "Toolpath action (default \"add\")"},
-                    "op": string("Operation kind for action \"add\": face, pocket, contour, drill, bore, engrave, deburr, chamfer, trace, rough3d, finish3d"),
+                    "op": string("Operation kind for action \"add\": face, pocket, adaptive, contour, drill, bore, engrave, deburr, chamfer, trace, rough3d, finish3d"),
                     "id": string("Operation id (for set, remove, move, or explicit id on add)"),
                     "index": {"type": "integer", "minimum": 0, "description": "Operation index (for set, remove, move)"},
                     "to": {"type": "integer", "minimum": 0, "description": "Destination index for action \"move\""},
@@ -1734,7 +1740,7 @@ fn cam_prepare(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<Value, Str
 
 /// `cam_plan`: run `cam.plan` and optionally accept all or selected operation IDs.
 fn cam_plan(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<Value, String> {
-    let mut params = pick(a, &["setup", "auto_load", "alternatives"]);
+    let mut params = pick(a, &["setup", "auto_load", "alternatives", "entry", "ramp_angle", "strategy"]);
     if params.get("alternatives").is_none() {
         params["alternatives"] = json!(false);
     }
@@ -1772,6 +1778,7 @@ fn cam_toolpath(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<Value, St
                     "side",
                     "tabs",
                     "coolant",
+                    "strategy", "entry", "ramp_angle",
                     "stepdown",
                     "stepover",
                     "feed",
@@ -1783,7 +1790,7 @@ fn cam_toolpath(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<Value, St
             exec(b, "cam.toolpath.add", p)
         }
         "set" => {
-            let p = pick(
+            let mut p = pick(
                 a,
                 &[
                     "id",
@@ -1799,15 +1806,18 @@ fn cam_toolpath(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<Value, St
                     "side",
                     "tabs",
                     "coolant",
-                    "stepdown",
-                    "stepover",
-                    "feed",
-                    "plunge",
-                    "rpm",
-                    "stock_to_leave",
+                    "strategy",
+                    "entry",
+                    "ramp_angle",
                     "refresh_cut",
                 ],
             );
+            // Add accepts shorthand rates. Set requires all six under cut,
+            // and an absent cut keeps the operation's existing overrides.
+            let cut = pick(a, &["stepdown", "stepover", "feed", "plunge", "rpm", "stock_to_leave"]);
+            if cut.as_object().is_some_and(|fields| !fields.is_empty()) {
+                p["cut"] = cut;
+            }
             exec(b, "cam.toolpath.set", p)
         }
         "remove" => exec(b, "cam.toolpath.remove", pick(a, &["id", "index", "setup"])),

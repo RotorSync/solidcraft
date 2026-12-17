@@ -954,3 +954,19 @@ fn carvera_validator_catches_unspaced_rotary_and_m1180() {
     );
 }
 
+
+#[test]
+fn wave11_in_file_probe_cannot_start_a_hand_loaded_cutter() {
+    let mut job = load(&fixture("square20.json")).unwrap();
+    job.rotary = Some(Default::default());
+    job.operations[0].a = Some(0.0);
+    job.tools[0].hand_loaded = true;
+    for drop_tool in [true, false] {
+        let probe = ProbeConfig { drop_tool, ..ProbeConfig::default() };
+        let post = CarveraPost::new().with_probe(ProbeStyle::InFile, probe);
+        let err = post.render(&job).unwrap_err().to_string();
+        assert!(err.contains("hand-loaded") && err.contains("in-file probing"), "{err}");
+    }
+    let normal = CarveraPost::new().render(&job).unwrap();
+    assert!(!normal.lines().any(|l| l.starts_with("M6 ")));
+}

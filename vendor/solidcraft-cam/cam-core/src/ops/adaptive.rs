@@ -1,51 +1,16 @@
-//! Adaptive clearing: one continuous, constant-engagement pass per depth level.
-//!
-//! A concentric pocket ([`crate::ops::pocket`]) takes a `stepover`-wide bite out of the
-//! wall and then walks the cutter to the middle in rings of the same width. That is fast
-//! in foam and tolerable in aluminium at a shallow depth, but the width of the bite is the
-//! whole problem: the cutter takes a full stepover on the wall ring and is effectively
-//! slotting whenever the pocket is narrower than two stepovers.
-//!
-//! Adaptive clearing fixes the other half of the sum instead. It takes a *small* radial
-//! engagement (a fraction of the cutter diameter, on every pass) and, because the chip
-//! load is therefore roughly constant and never a full-width slot, a *deep* axial pass.
-//! The path is longer per level; there are far fewer levels. On a 12 mm through-pocket
-//! with a 3.175 mm cutter that is the difference between twelve 1 mm levels and two
-//! 6.35 mm ones: a shorter cycle, not a longer one, and a much quieter cut.
-//!
-//! The shape of the path follows from that:
-//!
-//! - **Start in the core, work outwards.** The rings are the same offsets the pocket
-//!   planner uses, but they are cut from the innermost one out, so the cutter is always
-//!   stepping into material from open space rather than diving into a wall.
-//! - **Enter by helix or ramp, once per level.** The entry is [`crate::entry`]'s, aimed at
-//!   the innermost ring, and every later level re-enters down the column the first level
-//!   already cleared.
-//! - **Chain the rings into one pass.** Each ring starts at the point nearest where the
-//!   previous one finished, and the link between them is fed at depth when it is short
-//!   (at most two engagements, so it is a step-over, not a slot) and inside the pocket.
-//!   Anything longer lifts to `safe_z` instead of cutting across.
-//!
-//! Limitations, stated plainly. The cycle time this saves is measured at the *same* feed
-//! as the pocket it replaces, and that is generous: a pass that is three times deeper and
-//! half as wide removes about three times the material per revolution, so the feed per
-//! tooth that suits the concentric pass will not always suit this one. Treat the reported
-//! saving as the ceiling the toolpath allows, and let the feeds and speeds decide how much
-//! of it survives. This is also a constant-engagement *spiral of offsets*, not a
-//! trochoidal generator — it does not add the loop-shaped moves that keep engagement
-//! constant through a concave corner or a full-width channel. A region whose rings break
-//! into several disjoint loops is entered at each new loop with a plunge inside the pocket
-//! rather than a fresh ramp. Both are the next thing to add, not something this planner
-//! pretends to do.
+//! Adaptive clearing. A front grows from each connected component's entry,
+//! clipped to the cutter-centre region at every advance. Narrow straight
+//! channels use overlapping trochoidal turns. The final wall pass also
+//! sweeps islands and any inactive fragments at the edge of a front.
 
-use crate::emit::PathBuilder;
 use crate::direction::{both_sides_span, loop_length, DirectionPolicy, DirectionReport};
-use crate::entry::{self, EntryMode, EntryRequest, DEFAULT_RAMP_ANGLE_DEG};
+use crate::emit::PathBuilder;
+use crate::entry::{self, EntryMode, DEFAULT_RAMP_ANGLE_DEG};
 use crate::error::{Error, Result};
 use crate::geom::{P2, P3};
 use crate::model::{OpType, Operation};
 use crate::ops::pocket::{ramp_into_closed_loop, ring_offsets};
-use crate::ops::{Reach, allows_plunge, check, finish_with, z_levels};
+use crate::ops::{allows_plunge, check, finish_with, z_levels_from, Reach};
 use crate::order::nearest_neighbour_order;
 use crate::region::Region;
 use crate::tool::{Settings, Tool};
@@ -71,14 +36,14 @@ pub fn default_engagement(tool: &Tool) -> f64 {
 
 /// Axial depth for an adaptive pass, mm.
 ///
-/// The deeper of the policy (`AXIAL_DEPTH_FACTOR` diameters) and the depth the caller
-/// already asked for, capped by what the flutes can clear and by the depth of the pocket
-/// itself. Honouring a *deeper* requested stepdown matters: an operator who has measured
-/// 6 mm per pass in foam should not be talked down to 3 mm by a constant.
+/// Zero selects the default. A positive limit always wins over the policy.
 pub fn adaptive_axial_depth(tool: &Tool, depth: f64, requested: f64) -> f64 {
-    let policy = (tool.diameter * AXIAL_DEPTH_FACTOR).min(tool.flute_length);
-    let cap = (-depth).max(0.05);
-    requested.max(policy).min(cap).max(0.05)
+    let step = if requested == 0.0 {
+        tool.diameter * AXIAL_DEPTH_FACTOR
+    } else {
+        requested
+    };
+    step.min(tool.flute_length).min(-depth)
 }
 
 #[derive(Clone, Debug)]
@@ -95,6 +60,10 @@ pub struct AdaptiveRequest<'a> {
     /// Largest radial engagement between two passes, mm. Must be positive and smaller
     /// than the cutter diameter, or the pass is the slot this operation exists to avoid.
     pub engagement: f64,
+    /// Exterior blank edges certified by the caller.
+    pub open_edges: Vec<(P2, P2)>,
+    /// Keep any power or thermal feed ceiling through chip thinning.
+    pub cap_feed: bool,
     /// Axial depth per pass, mm. `None` uses [`adaptive_axial_depth`].
     pub axial_depth: Option<f64>,
     pub entry: EntryMode,
@@ -127,6 +96,8 @@ impl<'a> AdaptiveRequest<'a> {
             depth,
             radial_stock: 0.0,
             engagement: default_engagement(tool),
+            open_edges: Vec::new(),
+            cap_feed: false,
             axial_depth: None,
             entry: EntryMode::default(),
             ramp_angle_deg: DEFAULT_RAMP_ANGLE_DEG,
@@ -139,6 +110,16 @@ impl<'a> AdaptiveRequest<'a> {
 }
 
 pub fn plan(req: &AdaptiveRequest<'_>) -> Result<Operation> {
+    plan_region(req, false)
+}
+
+/// Height-map slices have a changing centre region. Keep their contour
+/// families together around the relief instead of growing a planar front.
+pub(super) fn plan_slice(req: &AdaptiveRequest<'_>) -> Result<Operation> {
+    plan_region(req, true)
+}
+
+fn plan_region(req: &AdaptiveRequest<'_>, slice: bool) -> Result<Operation> {
     let tool = req.tool;
     let engagement = req.engagement;
     if !engagement.is_finite() || engagement <= 0.0 {
@@ -167,162 +148,201 @@ pub fn plan(req: &AdaptiveRequest<'_>) -> Result<Operation> {
         )));
     }
 
-    // The axial depth is the half of the strategy that buys the cycle time: a small radial
-    // bite and a deep pass, bounded by the flute rather than by the stepdown.
-    let axial = match req.axial_depth {
-        Some(a) => {
-            if !a.is_finite() || a <= 0.0 {
-                return Err(Error::config(format!(
-                    "{}: axial_depth must be positive, got {a}",
-                    req.id
-                )));
-            }
-            a
-        }
-        None => adaptive_axial_depth(tool, req.depth, req.settings.stepdown),
-    };
-    // Report the settings actually used, so the cycle time and the post see the real pass.
-    // Light radial engagement gets radial chip-thinning feed compensation in metals.
+    // Validate requested limits independently of the remaining stock.
+    if req.axial_depth.is_some_and(|a| !a.is_finite() || a <= 0.) {
+        return Err(Error::config("adaptive axial_depth must be positive"));
+    }
+    let surface = req.reach.surface.min(0.);
+    if surface <= req.depth {
+        // Replanning over an already cleared floor needs no entry or
+        // spindle motion. Keep positive settings for the operation record.
+        let settings = Settings {
+            stepdown: req.axial_depth.unwrap_or(req.settings.stepdown),
+            stepover: engagement,
+            ..req.settings
+        };
+        check(&req.id, tool, &settings, req.depth, req.reach)?;
+        return Ok(finish_with(&req.id, OpType::Adaptive, tool, settings, Vec::new(), None));
+    }
+    let axial = adaptive_axial_depth(tool, req.depth - surface, req.axial_depth.unwrap_or(0.));
+    let scaled =
+        super::engagement_feed_for(&req.settings, engagement / tool.diameter, &req.material);
     let settings = Settings {
         stepdown: axial,
-        feed: super::engagement_feed_for(&req.settings, engagement / tool.diameter, &req.material),
+        stepover: engagement,
+        feed: if req.cap_feed {
+            scaled.min(req.settings.feed)
+        } else {
+            scaled
+        },
         ..req.settings
     };
     check(&req.id, tool, &settings, req.depth, req.reach)?;
-
-    let tool_r = tool.radius();
-    // Where the cutter centre may travel: the pocket eroded by the cutter radius (plus
-    // stock, if the wall is being left for a finishing pass).
-    let allowed = req.region.inflate(-(tool_r + req.radial_stock));
-    // The same envelope, a micron looser, for deciding whether a link may be fed at
-    // depth. The wall ring's own corners sit exactly *on* `allowed`, and the region's
-    // containment test counts the boundary as outside: without this every pass into the
-    // wall ring would lift to safe_z and plunge back down for a one-step-over link.
-    let link_envelope = req.region.inflate(-(tool_r + req.radial_stock - 1e-3));
+    let levels = z_levels_from(surface, req.depth, axial)?;
+    let r = tool.radius();
+    let inset = r + req.radial_stock;
+    let (extended, outside) = super::pocket::open_boundary(req.region, &req.open_edges, inset);
+    let work = extended.as_ref().unwrap_or(req.region);
+    let allowed = work.try_inflate(-inset)?;
     if allowed.is_empty() {
         return Err(Error::geometry(format!(
-            "{}: a {} mm cutter does not fit in this pocket",
-            req.id, tool.diameter
-        )));
-    }
-
-    // The same offsets a pocket cuts, at the adaptive engagement instead of the stepover,
-    // then reversed so the innermost ring is cut first and the wall last.
-    let offsets = ring_offsets(req.region, tool_r, req.radial_stock, engagement);
-    let mut rings: Vec<Region> = offsets
-        .iter()
-        .map(|d| req.region.inflate(-d))
-        .filter(|r| !r.is_empty())
-        .collect();
-    rings.reverse();
-    if rings.is_empty() {
-        return Err(Error::geometry(format!(
-            "{}: no clearing rings were generated",
+            "{}: cutter does not fit the pocket",
             req.id
         )));
     }
-
-    let levels = z_levels(req.depth, axial)?;
-    let mut b = PathBuilder::new(settings, req.depth).with_arc_fitting(req.arcs);
+    let mut report = DirectionReport::new(&req.policy);
+    let mut b = PathBuilder::new(settings, req.depth).with_arc_fitting(slice && req.arcs);
     b.retract()?;
-
-    let initial_cut_to = if req.reach.surface < -1e-6 {
-        req.reach.surface.clamp(req.depth, 0.0)
-    } else {
-        0.0
-    };
-    let first_start = rings
-        .first()
-        .and_then(|ring| ring.loops().first())
-        .and_then(|l| l.first().copied());
-    let entry_plan = entry::plan(&EntryRequest {
-        region: req.region,
-        allowed: &allowed,
-        tool_radius: tool_r,
-        stepdown: axial.min((initial_cut_to - req.depth).max(1e-3)),
-        ramp_angle_deg: req.ramp_angle_deg,
-        mode: req.entry,
-        allow_plunge: allows_plunge(&req.material),
-        towards: first_start,
-    })?;
-
-    // For compact single-boundary helical-entry pockets (no islands and high solidity, e.g.
-    // rectangular/circular/polygonal pockets), geodesic wavefronts expand smoothly as closed rings
-    // with near-zero retracts while capping corner engagement. For islands or deep concave
-    // horseshoes (e.g. 3D roughing around a dome or nose cone where a single seed shatters into
-    // hundreds of open arcs hopping across the part), two-pass concentric offset rings stay down
-    // continuously around the feature.
-    let solidity = allowed.bounds().map_or(0.0, |bb| {
-        let box_area = bb.width() * bb.height();
-        if box_area > 1e-6 { allowed.area().abs() / box_area } else { 0.0 }
-    });
-    let wavefronts: Option<Vec<WavefrontStep>> =
-        if entry_plan.mode == EntryMode::Helix && allowed.loops().len() == 1 && solidity >= 0.72 {
-            build_wavefronts(&allowed, entry_plan.point, entry_plan.helix_radius, engagement, &req.policy)
+    // Leave two sampling cells of radial room for curvature and the
+    // conservative disc raster. This keeps straight passes at the requested
+    // feed while the measured load still governs corners and connecting cuts.
+    let pitch = (engagement - 2. * sweep_cell(r, engagement)).min(r * 0.8);
+    let mut seeds = Vec::new();
+    for (i, lp) in allowed.loops().iter().enumerate() {
+        if allowed.is_hole(i) {
+            continue;
+        }
+        let mut loops = vec![lp.clone()];
+        let shell = Region::new(loops.clone());
+        for (j, hole) in allowed.loops().iter().enumerate() {
+            if allowed.depths().get(j).copied() == allowed.depths().get(i).map(|d| d + 1)
+                && hole.first().is_some_and(|p| shell.contains(*p))
+            {
+                loops.push(hole.clone());
+            }
+        }
+        let component = Region::new(loops);
+        let open = outside.filter(|(_, lead)| component.contains(*lead));
+        let ep = if let Some((_, lead)) = open {
+            entry::EntryPlan {
+                mode: EntryMode::Plunge,
+                point: lead,
+                helix_radius: 0.,
+                helix_pitch: 0.,
+                ramp_length: 0.,
+                ramp_direction: P2::ORIGIN,
+                clearance: 0.,
+            }
+        } else {
+            entry::adaptive_seed(
+                &component,
+                r,
+                axial,
+                req.entry,
+                req.ramp_angle_deg,
+                allows_plunge(&req.material),
+            )?
+        };
+        let channel = if !slice && open.is_none() && ep.mode == EntryMode::Helix {
+            trochoids(&component, ep.point, r, pitch, &req.policy)?
         } else {
             None
         };
-
-    // The column the entry clears: a link that starts and ends inside it crosses air, not
-    // steel, so it may be fed at depth however long it is.
-    let cleared_radius = entry_plan.helix_radius + tool_r;
-    let allow_plunge = matches!(req.entry, EntryMode::Plunge) || allows_plunge(&req.material);
-    let mut cut_to = initial_cut_to;
-    let mut report = DirectionReport::new(&req.policy);
-    for z in &levels {
-        b.reenter(entry_plan.arrival(), cut_to)?;
-        match entry_plan.mode {
-            EntryMode::Helix => entry::helix(&mut b, &entry_plan, cut_to, *z)?,
-            EntryMode::Ramp => entry::ramp(&mut b, &entry_plan, cut_to, *z)?,
-            EntryMode::Plunge | EntryMode::Auto => {
-                b.feed_to(P3::at(entry_plan.point, *z), settings.plunge)?;
+        let steps = if let Some(cuts) = channel {
+            Some(vec![WavefrontStep { cuts }])
+        } else if slice
+            || (req.entry == EntryMode::Plunge && open.is_none() && component.loops().len() == 1)
+        {
+            // Retain concentric offsets for an explicitly plunging soft-stock cut.
+            None
+        } else {
+            let centre = ep.point;
+            // Keep intermediate Boolean intersections clear of the wall by
+            // several grid units. The last lap follows the exact inset.
+            let interior = component.try_inflate(-0.01)?;
+            Some(
+                build_wavefronts(&interior, centre, ep.helix_radius, pitch, &req.policy)
+                    .ok_or_else(|| {
+                        Error::geometry("adaptive front failed to cover reachable stock")
+                    })?,
+            )
+        };
+        seeds.push((component, ep, open, steps));
+    }
+    let mut cut_to = surface;
+    let mut segments = Vec::new();
+    for z in levels {
+        let level_start = b.segments().len();
+        for (component, ep, open, steps) in &seeds {
+            let envelope = component.try_inflate(0.001)?;
+            if let Some((air, lead)) = open {
+                b.reenter(*air, z)?;
+                b.feed(P3::at(*lead, z))?;
+            } else {
+                b.reenter(ep.arrival(), cut_to)?;
+                match ep.mode {
+                    EntryMode::Helix => entry::helix(&mut b, ep, cut_to, z)?,
+                    EntryMode::Ramp => {
+                        entry::ramp(&mut b, ep, cut_to, z)?;
+                        // Sweep the arrival column to this level before
+                        // crediting it for the next level's air return.
+                        b.feed(P3::at(ep.point, z))?;
+                    }
+                    EntryMode::Plunge if allows_plunge(&req.material) => b.plunge_to(z)?,
+                    _ => return Err(Error::config("no safe adaptive entry")),
+                }
+            }
+            if let Some(steps) = steps {
+                cut_wavefronts(
+                    &mut b,
+                    steps,
+                    component,
+                    &envelope,
+                    pitch,
+                    cut_to,
+                    z,
+                    req.ramp_angle_deg,
+                    &req.policy,
+                    &mut report,
+                )?;
+            } else {
+                let pocket = if seeds.len() == 1 {
+                    work.clone()
+                } else {
+                    component.try_inflate(inset)?
+                };
+                let rings: Vec<_> = ring_offsets(&pocket, r, req.radial_stock, engagement)
+                    .into_iter()
+                    .rev()
+                    .map(|d| pocket.inflate(-d))
+                    .filter(|a| !a.is_empty())
+                    .collect();
+                cut_level(
+                    &mut b,
+                    &envelope,
+                    &rings,
+                    engagement,
+                    ep.point,
+                    r + ep.helix_radius,
+                    cut_to,
+                    z,
+                    allows_plunge(&req.material),
+                    req.ramp_angle_deg,
+                    &req.policy,
+                    &mut report,
+                    work,
+                    r,
+                )?;
             }
         }
-        if let Some(steps) = &wavefronts {
-            cut_wavefronts(
-                &mut b,
-                steps,
-                &allowed,
-                &link_envelope,
-                engagement,
-                cut_to,
-                *z,
-                allow_plunge,
-                req.ramp_angle_deg,
-                &req.policy,
-                &mut report,
-                req.region,
-                tool_r,
-            )?;
-        } else {
-            cut_level(
-                &mut b,
-                &link_envelope,
-                &rings,
-                engagement,
-                entry_plan.point,
-                cleared_radius,
-                cut_to,
-                *z,
-                allow_plunge,
-                req.ramp_angle_deg,
-                &req.policy,
-                &mut report,
-                req.region,
-                tool_r,
-            )?;
+        let level = b.segments().get(level_start..).unwrap_or_default();
+        let mut level = level.to_vec();
+        if !slice {
+            limit_load(&mut level, z, r, engagement, settings, &allowed)?;
         }
-        cut_to = *z;
+        segments.extend(level);
+        cut_to = z;
     }
-
+    let n = b.segments().len();
     b.retract()?;
     b.validate()?;
+    segments.extend_from_slice(b.segments().get(n..).unwrap_or_default());
     Ok(finish_with(
         &req.id,
         OpType::Adaptive,
         tool,
         settings,
-        b.into_segments(),
+        segments,
         Some(report),
     ))
 }
@@ -355,6 +375,7 @@ fn cut_level(
     // the island continuously). Both families expand away from `rings[0]` independently, eliminating
     // ring-by-ring ping-ponging and redundant `ramp_into_closed_loop` entries on sharp corners.
     let link_limit = engagement * 4.2;
+    let mut visited = Vec::new();
     for want_island in [false, true] {
         let mut prev_cleared: Option<&Region> = None;
         for ring in rings {
@@ -393,7 +414,11 @@ fn cut_level(
                 let oriented_raw = policy.orient(pts, material_inside);
                 let oriented = if oriented_raw.len() > 16 {
                     let s = simplify_2d(&oriented_raw, 0.008);
-                    if s.len() >= 3 { s } else { oriented_raw }
+                    if s.len() >= 3 {
+                        s
+                    } else {
+                        oriented_raw
+                    }
                 } else {
                     oriented_raw
                 };
@@ -447,6 +472,7 @@ fn cut_level(
                             for &v in lp {
                                 let d = v.dist(start);
                                 if d <= link_limit
+                                    && visited.contains(&v)
                                     && best.is_none_or(|(_, bd)| d < bd)
                                     && envelope.segment_inside(v, start, 0.1)
                                 {
@@ -463,6 +489,7 @@ fn cut_level(
                     } else if !allow_plunge && cut_to > z + 1e-6 {
                         b.reenter(start, cut_to)?;
                         ramp_into_closed_loop(b, &closed, cut_to, z, ramp_angle_deg)?;
+                        visited.extend_from_slice(&closed);
                         continue;
                     } else {
                         b.hop_to(start)?;
@@ -470,6 +497,7 @@ fn cut_level(
                     }
                 }
                 b.feed_polyline(&closed, z)?;
+                visited.extend_from_slice(&closed);
             }
             prev_cleared = Some(ring);
         }
@@ -477,10 +505,7 @@ fn cut_level(
     Ok(())
 }
 
-/// One step of geodesic wavefront expansion: the previously cleared region `cleared_prev` and
-/// the newly active closed loops or open cutting arcs on `∂W_k \ W_{k-1}`.
 struct WavefrontStep {
-    cleared_prev: Region,
     cuts: Vec<WavefrontCut>,
 }
 
@@ -536,69 +561,6 @@ fn simplify_2d(pts: &[P2], tol: f64) -> Vec<P2> {
         .collect()
 }
 
-/// Try to find a short path from `at` to `goal` staying strictly on the boundary of `cleared`
-/// (already-cleared space at the current Z) so we avoid a full Z-retract over an island.
-fn link_along_cleared(cleared: &Region, at: P2, goal: P2, max_walk: f64) -> Option<Vec<P2>> {
-    let snap_tol = 0.25;
-    let mut best_path: Option<(f64, Vec<P2>)> = None;
-    for lp in cleared.loops() {
-        let n = lp.len();
-        if n < 3 {
-            continue;
-        }
-        let mut ia = None;
-        let mut da = snap_tol;
-        let mut ib = None;
-        let mut db = snap_tol;
-        for (i, &v) in lp.iter().enumerate() {
-            let d0 = v.dist(at);
-            if d0 < da {
-                da = d0;
-                ia = Some(i);
-            }
-            let d1 = v.dist(goal);
-            if d1 < db {
-                db = d1;
-                ib = Some(i);
-            }
-        }
-        let (Some(i0), Some(i1)) = (ia, ib) else {
-            continue;
-        };
-        if i0 == i1 {
-            return Some(vec![goal]);
-        }
-        // Try both forward and backward boundary walks and pick the shorter one under `max_walk`.
-        for forward in [true, false] {
-            let mut path = Vec::new();
-            let mut cur = i0;
-            let mut dist = 0.0_f64;
-            let mut prev_p = at;
-            while cur != i1 {
-                cur = if forward { (cur + 1) % n } else { (cur + n - 1) % n };
-                let Some(&v) = lp.get(cur) else { break };
-                dist += prev_p.dist(v);
-                if dist > max_walk {
-                    break;
-                }
-                path.push(v);
-                prev_p = v;
-            }
-            if cur == i1 {
-                dist += prev_p.dist(goal);
-                if dist <= max_walk && best_path.as_ref().is_none_or(|(bd, _)| dist < *bd) {
-                    path.push(goal);
-                    best_path = Some((dist, simplify_2d(&path, 0.02)));
-                }
-            }
-        }
-    }
-    best_path.map(|(_, p)| p)
-}
-
-/// Build geodesic constant-engagement wavefronts expanding from the helical entry column across
-/// `allowed`. Returns `None` if the entry column does not intersect `allowed` cleanly, letting
-/// the caller fall back to concentric offset rings.
 fn build_wavefronts(
     allowed: &Region,
     center: P2,
@@ -607,7 +569,7 @@ fn build_wavefronts(
     policy: &DirectionPolicy,
 ) -> Option<Vec<WavefrontStep>> {
     let seed = circle_region(center, helix_radius.max(0.05), 48)
-        .intersection(allowed)
+        .intersection_unsimplified(allowed)
         .ok()?;
     if seed.is_empty() {
         return None;
@@ -616,8 +578,11 @@ fn build_wavefronts(
     let mut prev = seed;
     let mut steps: Vec<WavefrontStep> = Vec::new();
 
-    for _ in 0..512 {
-        let next = prev.inflate(engagement).intersection(allowed).ok()?;
+    for _ in 0..2048 {
+        let next = prev
+            .inflate(engagement)
+            .intersection_unsimplified(allowed)
+            .ok()?;
         let prev_area = prev.area().abs();
         let next_area = next.area().abs();
         if next_area <= prev_area + 1e-4 {
@@ -645,7 +610,9 @@ fn build_wavefronts(
                 let snap = active.clone();
                 for i in 0..n {
                     if !snap[i] && snap[(i + n - 1) % n] && snap[(i + 1) % n] {
-                        if let (Some(&p), Some(&q)) = (oriented.get((i + n - 1) % n), oriented.get((i + 1) % n)) {
+                        if let (Some(&p), Some(&q)) =
+                            (oriented.get((i + n - 1) % n), oriented.get((i + 1) % n))
+                        {
                             if p.dist(q) <= engagement * 1.5 {
                                 active[i] = true;
                             }
@@ -654,7 +621,7 @@ fn build_wavefronts(
                 }
             }
             if active.iter().all(|&a| a) {
-                let simp = simplify_2d(&oriented, 0.008);
+                let simp = oriented;
                 if simp.len() >= 3 {
                     cuts.push(WavefrontCut {
                         pts: simp,
@@ -701,7 +668,7 @@ fn build_wavefronts(
                     // Ignore sub-0.12 mm Clipper boolean sliver specks that would otherwise cause
                     // needless full Z-retracts; the final perimeter lap finishes exact walls.
                     if run.len() >= 2 && run_len >= 0.12 {
-                        let simp = simplify_2d(&run, 0.008);
+                        let simp = run;
                         if simp.len() >= 2 {
                             cuts.push(WavefrontCut {
                                 pts: simp,
@@ -714,25 +681,364 @@ fn build_wavefronts(
             }
         }
         if !cuts.is_empty() {
-            steps.push(WavefrontStep {
-                cleared_prev: prev.clone(),
-                cuts,
-            });
+            steps.push(WavefrontStep { cuts });
         }
         prev = next;
         if allowed_area - next_area < 0.01 {
             break;
         }
     }
-    if steps.is_empty() {
+    if allowed.difference(&prev).ok()?.area().abs() > 0.01 {
         return None;
     }
     Some(steps)
 }
 
-/// Advance along a closed polyline `pts` by `dist` mm from its first point, returning the rotated
-/// polyline starting at that advanced point. Used to make a shallow tangential spiral transition
-/// between concentric wavefronts instead of a 90° perpendicular stab into solid material.
+/// For a straight narrow channel, advance a fraction of the orbital
+/// diameter per revolution. Walk both ways from the pilot, keeping the
+/// entire orbit within the inset. The wall pass squares off the ends.
+fn trochoids(
+    area: &Region,
+    seed: P2,
+    r: f64,
+    pitch: f64,
+    policy: &DirectionPolicy,
+) -> Result<Option<Vec<WavefrontCut>>> {
+    let [outline] = area.loops() else {
+        return Ok(None);
+    };
+    let Some(edge) = outline
+        .iter()
+        .zip(outline.iter().cycle().skip(1))
+        .map(|(a, b)| *b - *a)
+        .max_by(|a, b| a.norm().total_cmp(&b.norm()))
+    else {
+        return Ok(None);
+    };
+    let axis = edge.unit();
+    let normal = P2::new(-axis.y, axis.x);
+    let range = |dir: P2| {
+        outline
+            .iter()
+            .map(|p| p.dot(dir))
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+                (lo.min(x), hi.max(x))
+            })
+    };
+    let (a, b) = range(axis);
+    let (c, d) = range(normal);
+    let (w, h) = (b - a, d - c);
+    // Only a rectangular centre region proves every orbit can fit.
+    if (w * h - area.area().abs()).abs() > 1e-6 * w * h || h > 2. * r || w < 2. * h {
+        return Ok(None);
+    }
+    let centre = axis * ((a + b) * 0.5) + normal * ((c + d) * 0.5);
+    let radius = 0.49 * w.min(h);
+    let advance = pitch.min(radius * 0.65);
+    if advance < 0.001 || w.max(h) / advance > 10_000. {
+        return Err(Error::geometry(
+            "insufficient room for bounded channel turns",
+        ));
+    }
+    let half = w * 0.5 - radius - 0.002;
+    let direction = if policy.walk_counter_clockwise(false) {
+        1.
+    } else {
+        -1.
+    };
+    let mut cuts = Vec::new();
+    for sign in [1., -1.] {
+        let start = (seed - centre).dot(axis).clamp(-half, half);
+        let run = sign * half - start;
+        let turns = (run.abs() / advance).ceil().max(1.);
+        let count = (turns as usize) * 32;
+        let mut pts = Vec::with_capacity(count + 1);
+        for i in 0..=count {
+            let t = i as f64 / count as f64;
+            let angle = axis.y.atan2(axis.x) + direction * std::f64::consts::TAU * t * turns;
+            let p = centre + axis * (start + run * t) + P2::polar(radius, angle);
+            if !area.contains(p) {
+                return Ok(None);
+            }
+            pts.push(p);
+        }
+        cuts.push(WavefrontCut {
+            pts,
+            closed: false,
+            material_inside: false,
+        });
+    }
+    Ok(Some(cuts))
+}
+
+/// Only a point actually visited at this depth is an air column.
+/// A disconnected active arc returns to an earlier cut, never to the
+/// nominal interior of a front which may contain an unswept sliver.
+#[allow(clippy::too_many_arguments)]
+fn cut_wavefronts(
+    b: &mut PathBuilder,
+    steps: &[WavefrontStep],
+    allowed: &Region,
+    envelope: &Region,
+    pitch: f64,
+    cut_to: f64,
+    z: f64,
+    angle: f64,
+    policy: &DirectionPolicy,
+    report: &mut DirectionReport,
+) -> Result<()> {
+    let mut visited = Vec::new();
+    if let Some(p) = b.xy() {
+        visited.push(p);
+    }
+    let wall = WavefrontStep {
+        cuts: allowed
+            .loops()
+            .iter()
+            .enumerate()
+            .map(|(i, lp)| {
+                let material_inside = allowed.is_hole(i);
+                WavefrontCut {
+                    pts: policy.orient(lp, material_inside),
+                    closed: true,
+                    material_inside,
+                }
+            })
+            .collect(),
+    };
+    for (index, step) in steps.iter().chain(std::iter::once(&wall)).enumerate() {
+        let starts: Vec<_> = step
+            .cuts
+            .iter()
+            .map(|c| c.pts.first().copied().unwrap_or(P2::ORIGIN))
+            .collect();
+        for i in nearest_neighbour_order(b.xy(), &starts) {
+            let Some(cut) = step.cuts.get(i) else {
+                continue;
+            };
+            let mut pts = if cut.closed {
+                let near = rotate_to_nearest(&cut.pts, b.xy());
+                // Enter tangentially from the cleared side of a growing front.
+                let lead = (pitch * 4.5).min(loop_length(&near) * 0.25);
+                let advanced = advance_along_closed(&near, lead);
+                if index < steps.len()
+                    && b.xy()
+                        .zip(advanced.first())
+                        .is_some_and(|(p, q)| envelope.segment_inside(p, *q, 0.01))
+                {
+                    advanced
+                } else {
+                    near
+                }
+            } else {
+                cut.pts.clone()
+            };
+            let Some(&start) = pts.first() else { continue };
+            if cut.closed {
+                pts.push(start);
+            }
+            if index < steps.len() {
+                // A short chord may shortcut the protected side of an
+                // island. Only simplify if the original inset proves every
+                // chord. The terminal wall retains its exact vertices.
+                let inside = |points: &[P2]| {
+                    points
+                        .windows(2)
+                        .all(|p| allowed.segment_inside(p[0], p[1], 0.01))
+                };
+                let chords = simplify_2d(&pts, (0.01 * pitch).min(0.008));
+                if chords.len() >= 4 && inside(&chords) {
+                    pts = chords;
+                } else if !inside(&pts) {
+                    return Err(Error::geometry(
+                        "adaptive wave crosses a protected boundary",
+                    ));
+                }
+            }
+            let length = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
+            let sense = if cut.closed {
+                policy.sense_of(
+                    cut.material_inside,
+                    crate::geom::polygon_signed_area(&pts) > 0.,
+                )
+            } else {
+                policy.sense_of(false, policy.walk_counter_clockwise(false))
+            };
+            report.pass(sense, length);
+            let direct = b.xy().is_some_and(|p| {
+                p.dist(start) <= pitch * 5. && envelope.segment_inside(p, start, 0.01)
+            });
+            if !direct {
+                let anchor = visited
+                    .iter()
+                    .copied()
+                    .filter(|p| p.dist(start) <= pitch * 2.0)
+                    .filter(|p| envelope.segment_inside(*p, start, 0.01))
+                    .min_by(|p, q| p.dist(start).total_cmp(&q.dist(start)));
+                if let Some(at) = anchor {
+                    b.reenter(at, z)?;
+                } else if b
+                    .xy()
+                    .is_some_and(|p| envelope.segment_inside(p, start, 0.01))
+                {
+                    // A long link through the front is still a cutting feed.
+                    // The swept-stock controller prices it like any other cut.
+                } else {
+                    if !cut.closed {
+                        let back: Vec<_> = pts.iter().copied().rev().skip(1).collect();
+                        pts.extend(back);
+                    }
+                    b.reenter(start, cut_to)?;
+                    ramp_into_closed_loop(b, &pts, cut_to, z, angle)?;
+                    visited.extend(pts);
+                    continue;
+                }
+            }
+            b.feed(P3::at(start, z))?;
+            b.feed_polyline(&pts, z)?;
+            visited.extend(pts);
+        }
+    }
+    Ok(())
+}
+
+fn sweep_cell(r: f64, ae: f64) -> f64 {
+    (r / 16.).min(ae / 8.)
+}
+
+/// Sample the leading half of the cutter against a conservative inner
+/// approximation of the discs already swept at this Z. Count occupied
+/// angular bins (including separated contact patches) and convert the
+/// angle to equivalent radial width. Limit width x feed through corners
+/// and links. Entry feeds and operator-pinned rates remain independent.
+fn limit_load(
+    segments: &mut [crate::model::Segment],
+    z: f64,
+    r: f64,
+    ae: f64,
+    settings: Settings,
+    allowed: &Region,
+) -> Result<()> {
+    use crate::model::Segment;
+    let cell = sweep_cell(r, ae);
+    if cell < 1e-5 || r / cell > 96. {
+        return Err(Error::config("adaptive sampling pitch too small"));
+    }
+    let mut lo = P2::new(f64::INFINITY, f64::INFINITY);
+    let mut hi = P2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for seg in segments.iter() {
+        let [x, y, _] = seg.to();
+        lo = P2::new(lo.x.min(x), lo.y.min(y));
+        hi = P2::new(hi.x.max(x), hi.y.max(y));
+    }
+    let pad = P2::new(r + cell, r + cell);
+    lo = lo - pad;
+    hi = hi + pad;
+    let nx = ((hi.x - lo.x) / cell).ceil() as usize;
+    let ny = ((hi.y - lo.y) / cell).ceil() as usize;
+    if nx == 0 || ny == 0 || nx.saturating_mul(ny) > 32_000_000 {
+        return Err(Error::geometry("adaptive sweep exceeds the cell budget"));
+    }
+    let mut cleared = vec![false; nx * ny];
+    let key = |p: P2| {
+        (
+            ((p.x - lo.x) / cell) as usize,
+            ((p.y - lo.y) / cell) as usize,
+        )
+    };
+    let mut prev = None;
+    let mut budget = 2_000_000usize;
+    for seg in segments {
+        let [x, y, h] = seg.to();
+        let end = P2::new(x, y);
+        let from = prev.replace((end, h));
+        let Segment::Feed { feed, .. } = seg else {
+            continue;
+        };
+        if (h - z).abs() > 1e-6 {
+            continue;
+        }
+        let start = from
+            .filter(|(_, v): &(P2, f64)| (*v - h).abs() < 1e-6)
+            .map_or(end, |v| v.0);
+        let d = end - start;
+        let n = (d.norm() / cell).ceil().max(1.) as usize;
+        budget = budget
+            .checked_sub(n)
+            .ok_or_else(|| Error::geometry("adaptive sweep limit"))?;
+        let mut peak = ae;
+        let theta = d.y.atan2(d.x);
+        for i in 1..=n {
+            let p = start.lerp(end, i as f64 / n as f64);
+            if d.norm() > 1e-6 {
+                let bin = std::f64::consts::PI / 24.;
+                let mut count = 0;
+                for k in 0..24 {
+                    let probe = p + P2::polar(r, theta + (k as f64 - 11.5) * bin);
+                    let (x, y) = key(probe);
+                    if x >= nx || y >= ny || !cleared[y * nx + x] {
+                        count += 1;
+                    }
+                }
+                peak = peak.max(r * (1. - (bin * count as f64).cos()));
+            }
+            // Fill only full cells inside this swept disc, row by row.
+            let (ix, iy) = key(p);
+            let reach = (r / cell).ceil() as usize;
+            let inner = r - cell * std::f64::consts::FRAC_1_SQRT_2;
+            for j in iy.saturating_sub(reach)..=iy.saturating_add(reach).min(ny - 1) {
+                let dy = lo.y + (j as f64 + 0.5) * cell - p.y;
+                if dy.abs() >= inner {
+                    continue;
+                }
+                let dx = (inner * inner - dy * dy).sqrt();
+                let left = (((p.x - dx - lo.x) / cell - 0.5).ceil() as usize)
+                    .max(ix.saturating_sub(reach));
+                let right = (((p.x + dx - lo.x) / cell - 0.5).floor() as usize).min(nx - 1);
+                if left <= right {
+                    cleared[j * nx + left..=j * nx + right].fill(true);
+                }
+            }
+        }
+        if !settings.pin_feed && d.norm() > 1e-6 {
+            *feed = feed.min(settings.feed * ae / peak);
+        }
+    }
+    // A clipped front may cover the region mathematically yet omit an
+    // active arc. Check the emitted sweep too. The final wall lap covers
+    // the fringe outside the centre region. Refuse a missed interior cell.
+    for (i, _) in cleared.iter().enumerate().filter(|(_, cut)| !**cut) {
+        let p = lo + P2::new((i % nx) as f64 + 0.5, (i / nx) as f64 + 0.5) * cell;
+        if allowed.contains(p) {
+            return Err(Error::geometry(
+                "adaptive sweep leaves material in the reachable interior",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn circle_region(c: P2, r: f64, sides: usize) -> Region {
+    let n = sides.max(12);
+    #[allow(clippy::cast_precision_loss)]
+    let nf = n as f64;
+    let pts: Vec<P2> = (0..n)
+        .map(|i| {
+            #[allow(clippy::cast_precision_loss)]
+            let a = std::f64::consts::TAU * (i as f64) / nf;
+            P2::new(c.x + r * a.cos(), c.y + r * a.sin())
+        })
+        .collect();
+    Region::new(vec![pts])
+}
+
+/// The same closed loop, started at whichever point on its boundary (vertex or edge projection) is
+/// nearest `towards`.
+///
+/// Projecting onto edges matters for rectangular or elongated pockets: the innermost ring's
+/// corners sit far from the entry helix in the centre, while its long edges pass right beside the
+/// entry column. Starting on the projected point keeps the transition a short radial step rather
+/// than a needless retract and plunge.
 fn advance_along_closed(pts: &[P2], dist: f64) -> Vec<P2> {
     let n = pts.len();
     if n < 3 || dist <= 1e-6 {
@@ -769,425 +1075,6 @@ fn advance_along_closed(pts: &[P2], dist: f64) -> Vec<P2> {
     pts.to_vec()
 }
 
-/// Axis-aligned 2D bounding box of a polyline, for fast spatial dependency & clearance checks.
-#[derive(Clone, Copy)]
-struct BBox2 {
-    min_x: f64,
-    min_y: f64,
-    max_x: f64,
-    max_y: f64,
-}
-
-impl BBox2 {
-    fn of_pts(pts: &[P2]) -> Self {
-        let mut b = BBox2 {
-            min_x: f64::INFINITY,
-            min_y: f64::INFINITY,
-            max_x: f64::NEG_INFINITY,
-            max_y: f64::NEG_INFINITY,
-        };
-        for &p in pts {
-            b.min_x = b.min_x.min(p.x);
-            b.min_y = b.min_y.min(p.y);
-            b.max_x = b.max_x.max(p.x);
-            b.max_y = b.max_y.max(p.y);
-        }
-        b
-    }
-
-    fn overlaps_expanded(&self, other: &BBox2, pad: f64) -> bool {
-        self.min_x - pad <= other.max_x
-            && self.max_x + pad >= other.min_x
-            && self.min_y - pad <= other.max_y
-            && self.max_y + pad >= other.min_y
-    }
-
-    fn seg_within(&self, a: P2, b: P2, pad: f64) -> bool {
-        let sx0 = a.x.min(b.x);
-        let sx1 = a.x.max(b.x);
-        let sy0 = a.y.min(b.y);
-        let sy1 = a.y.max(b.y);
-        sx0 <= self.max_x + pad
-            && sx1 >= self.min_x - pad
-            && sy0 <= self.max_y + pad
-            && sy1 >= self.min_y - pad
-    }
-}
-
-/// Minimum point-to-polyline distance from `p` to any vertex of `pts`.
-fn min_dist_to_pts(p: P2, pts: &[P2]) -> f64 {
-    pts.iter().fold(f64::INFINITY, |acc, &q| acc.min(p.dist(q)))
-}
-
-/// True if two polylines have any vertex pair within `thresh` mm.
-fn polylines_within(a: &[P2], b: &[P2], thresh: f64) -> bool {
-    for &p in a {
-        for &q in b {
-            if p.dist(q) <= thresh {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// True if segment `a -> b` stays at least `pad` mm clear of all vertices in `pts`.
-fn segment_clear_of_pts(a: P2, b: P2, pts: &[P2], pad: f64) -> bool {
-    let dx = b.x - a.x;
-    let dy = b.y - a.y;
-    let len2 = dx * dx + dy * dy;
-    for &p in pts {
-        let d = if len2 <= 1e-18 {
-            a.dist(p)
-        } else {
-            let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0);
-            P2::new(a.x + t * dx, a.y + t * dy).dist(p)
-        };
-        if d < pad {
-            return false;
-        }
-    }
-    true
-}
-
-/// Execute geodesic wavefront clearing for one depth level using a branch-first dependency-DAG
-/// scheduler: finishes all consecutive wavefronts along one corridor/lobe around an island before
-/// hopping across to another lobe, eliminating hundreds of cross-island retracts while strictly
-/// preserving predecessor ordering (engagement <= `engagement` everywhere).
-#[allow(clippy::too_many_arguments)]
-fn cut_wavefronts(
-    b: &mut PathBuilder,
-    steps: &[WavefrontStep],
-    allowed: &Region,
-    envelope: &Region,
-    engagement: f64,
-    cut_to: f64,
-    z: f64,
-    allow_plunge: bool,
-    ramp_angle_deg: f64,
-    policy: &DirectionPolicy,
-    report: &mut DirectionReport,
-    region: &Region,
-    tool_r: f64,
-) -> Result<()> {
-    // Flatten wavefront cuts into DAG nodes `(step_idx, cut_idx)` with spatial bounding boxes.
-    struct Node {
-        step_idx: usize,
-        cut_idx: usize,
-        bbox: BBox2,
-        start: P2,
-    }
-    let mut nodes: Vec<Node> = Vec::new();
-    let mut step_ranges: Vec<(usize, usize)> = Vec::with_capacity(steps.len());
-    for (si, step) in steps.iter().enumerate() {
-        let start_id = nodes.len();
-        for (ci, cut) in step.cuts.iter().enumerate() {
-            let start = cut.pts.first().copied().unwrap_or(P2::ORIGIN);
-            nodes.push(Node {
-                step_idx: si,
-                cut_idx: ci,
-                bbox: BBox2::of_pts(&cut.pts),
-                start,
-            });
-        }
-        step_ranges.push((start_id, nodes.len()));
-    }
-
-    let n_nodes = nodes.len();
-    let mut deps_left = vec![0usize; n_nodes];
-    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
-    let dep_pad = engagement * 2.2;
-
-    for si in 1..steps.len() {
-        let Some(&(p0, p1)) = step_ranges.get(si - 1) else { continue };
-        let Some(&(c0, c1)) = step_ranges.get(si) else { continue };
-        for cid in c0..c1 {
-            let Some(cn) = nodes.get(cid) else { continue };
-            let Some(c_cut) = steps.get(cn.step_idx).and_then(|s| s.cuts.get(cn.cut_idx)) else {
-                continue;
-            };
-            let mut linked_any = false;
-            for pid in p0..p1 {
-                let Some(pn) = nodes.get(pid) else { continue };
-                let Some(p_cut) = steps.get(pn.step_idx).and_then(|s| s.cuts.get(pn.cut_idx)) else {
-                    continue;
-                };
-                let must_wait = c_cut.closed
-                    || p_cut.closed
-                    || (cn.bbox.overlaps_expanded(&pn.bbox, dep_pad)
-                        && polylines_within(&c_cut.pts, &p_cut.pts, dep_pad));
-                if must_wait {
-                    deps_left[cid] += 1;
-                    dependents[pid].push(cid);
-                    linked_any = true;
-                }
-            }
-            // Safety fallback: if a cut had no direct predecessor in `si - 1` (e.g. emerged past
-            // a corner), wait on the nearest predecessor in `si - 1`.
-            if !linked_any && p0 < p1 {
-                let mut best_p = p0;
-                let mut best_d = f64::INFINITY;
-                for pid in p0..p1 {
-                    if let Some(pn) = nodes.get(pid) {
-                        let d = pn.start.dist(cn.start);
-                        if d < best_d {
-                            best_d = d;
-                            best_p = pid;
-                        }
-                    }
-                }
-                deps_left[cid] += 1;
-                dependents[best_p].push(cid);
-            }
-        }
-    }
-
-    let mut done = vec![false; n_nodes];
-    let mut ready: Vec<usize> = (0..n_nodes).filter(|&i| deps_left[i] == 0).collect();
-
-    // Helper: check if direct move `at -> goal` crosses no unexecuted earlier/same-step cut.
-    let link_avoids_uncut = |at: P2, goal: P2, target_step: usize, done_flags: &[bool]| -> bool {
-        let check_pad = engagement * 1.15;
-        for (nid, node) in nodes.iter().enumerate() {
-            if done_flags.get(nid).copied().unwrap_or(true) || node.step_idx > target_step {
-                continue;
-            }
-            if !node.bbox.seg_within(at, goal, check_pad) {
-                continue;
-            }
-            if let Some(cut) = steps.get(node.step_idx).and_then(|s| s.cuts.get(node.cut_idx)) {
-                if !segment_clear_of_pts(at, goal, &cut.pts, check_pad) {
-                    return false;
-                }
-            }
-        }
-        true
-    };
-
-    while !ready.is_empty() {
-        let cur_xy = b.xy();
-        // Pick the ready cut that stays down (cheapest direct link) or is nearest in XY!
-        let best_pos = if let Some(at) = cur_xy {
-            let mut best_i = 0usize;
-            let mut best_score = f64::INFINITY;
-            for (ri, &nid) in ready.iter().enumerate() {
-                let Some(node) = nodes.get(nid) else { continue };
-                let Some(step) = steps.get(node.step_idx) else { continue };
-                let Some(cut) = step.cuts.get(node.cut_idx) else { continue };
-                let d = if cut.closed {
-                    min_dist_to_pts(at, &cut.pts)
-                } else {
-                    at.dist(node.start)
-                };
-                // Strongly prefer continuing the current branch without a Z-retract over hopping
-                // to a far lobe.
-                let direct_ok = cut.closed
-                    || (step.cleared_prev.inflate(0.05).segment_inside(at, node.start, 0.2)
-                        && link_avoids_uncut(at, node.start, node.step_idx, &done));
-                let score = if direct_ok {
-                    d
-                } else {
-                    d + 2.0 * (b.settings().safe_z - z).max(0.0) + 15.0
-                };
-                if score < best_score {
-                    best_score = score;
-                    best_i = ri;
-                }
-            }
-            best_i
-        } else {
-            0
-        };
-
-        let nid = ready.swap_remove(best_pos);
-        let Some(node) = nodes.get(nid) else { continue };
-        let Some(step) = steps.get(node.step_idx) else { continue };
-        let Some(cut) = step.cuts.get(node.cut_idx) else { continue };
-
-        let from = b.xy();
-        if cut.closed {
-            let near = rotate_to_nearest(&cut.pts, from);
-            let perim = loop_length(&near);
-            let tan_lead = (engagement * 4.5).min(perim * 0.25);
-            let loop_pts = if from.is_some() && perim > engagement * 4.0 {
-                let cand = advance_along_closed(&near, tan_lead);
-                let ok = from.zip(cand.first()).is_some_and(|(at, &st)| {
-                    envelope.segment_inside(at, st, 0.1)
-                });
-                if ok { cand } else { near }
-            } else {
-                near
-            };
-            let sense = policy.sense_of(
-                cut.material_inside,
-                crate::geom::polygon_signed_area(&loop_pts) > 0.0,
-            );
-            report.pass(sense, loop_length(&loop_pts));
-            if let Some(&start) = loop_pts.first() {
-                let mut closed = loop_pts;
-                closed.push(start);
-                let mut ramped = false;
-                if let Some(at) = from {
-                    if at.dist(start) > 1e-6 {
-                        if envelope.segment_inside(at, start, 0.1) {
-                            b.feed(P3::at(start, z))?;
-                        } else if !allow_plunge && cut_to > z + 1e-6 {
-                            b.reenter(start, cut_to)?;
-                            ramp_into_closed_loop(b, &closed, cut_to, z, ramp_angle_deg)?;
-                            ramped = true;
-                        } else {
-                            b.hop_to(start)?;
-                            b.plunge_to(z)?;
-                        }
-                    }
-                }
-                if !ramped {
-                    b.feed_polyline(&closed, z)?;
-                }
-            }
-        } else if let Some(&start) = cut.pts.first() {
-            let len: f64 = cut
-                .pts
-                .windows(2)
-                .filter_map(|w| match w {
-                    [p, q] => Some(p.dist(*q)),
-                    _ => None,
-                })
-                .sum();
-            let open_sense = match policy.mode {
-                crate::direction::CutMode::Climb => crate::direction::CutSense::Climb,
-                crate::direction::CutMode::Conventional => crate::direction::CutSense::Conventional,
-            };
-            report.pass(open_sense, len);
-            if let Some(at) = from {
-                if at.dist(start) > 1e-6 {
-                    let cleared_link = step.cleared_prev.inflate(0.05);
-                    let z_hop_equiv = (2.0 * (b.settings().safe_z - z).max(0.0)).max(12.0);
-                    if cleared_link.segment_inside(at, start, 0.2)
-                        && link_avoids_uncut(at, start, node.step_idx, &done)
-                    {
-                        b.feed(P3::at(start, z))?;
-                    } else if let Some(walk) =
-                        link_along_cleared(&step.cleared_prev, at, start, z_hop_equiv * 1.4)
-                    {
-                        let safe_walk = walk
-                            .windows(2)
-                            .all(|w| link_avoids_uncut(w[0], w[1], node.step_idx, &done))
-                            && walk.first().is_none_or(|&w0| {
-                                link_avoids_uncut(at, w0, node.step_idx, &done)
-                            });
-                        if safe_walk {
-                            for wp in walk {
-                                b.feed(P3::at(wp, z))?;
-                            }
-                        } else if step.cleared_prev.inflate(0.05).contains(start) {
-                            b.hop_to(start)?;
-                            b.air_reenter_to(P3::at(start, z))?;
-                        } else {
-                            b.reenter(start, cut_to)?;
-                            b.plunge_to(z)?;
-                        }
-                    } else if step.cleared_prev.inflate(0.05).contains(start) {
-                        b.hop_to(start)?;
-                        b.air_reenter_to(P3::at(start, z))?;
-                    } else {
-                        b.reenter(start, cut_to)?;
-                        b.plunge_to(z)?;
-                    }
-                }
-            }
-            b.feed_polyline(&cut.pts, z)?;
-        }
-
-        done[nid] = true;
-        for &dep_id in &dependents[nid] {
-            if let Some(cnt) = deps_left.get_mut(dep_id) {
-                *cnt = cnt.saturating_sub(1);
-                if *cnt == 0 {
-                    ready.push(dep_id);
-                }
-            }
-        }
-    }
-
-    // One clean wall-finishing lap around `allowed` removes any chord scallops left by the arcs
-    // and guarantees any disconnected component is also cleared.
-    let loops = allowed.loops();
-    let starts: Vec<P2> = loops
-        .iter()
-        .map(|l| l.first().copied().unwrap_or(P2::ORIGIN))
-        .collect();
-    for i in nearest_neighbour_order(b.xy(), &starts) {
-        let Some(pts) = loops.get(i) else {
-            continue;
-        };
-        let depth = allowed.depths().get(i).copied().unwrap_or(0);
-        let material_inside = depth % 2 == 1;
-        let oriented = policy.orient(pts, material_inside);
-        let loop_pts = rotate_to_nearest(&oriented, b.xy());
-        let sense = policy.sense_of(
-            material_inside,
-            crate::geom::polygon_signed_area(&loop_pts) > 0.0,
-        );
-        report.pass(sense, loop_length(&loop_pts));
-        if let Some((from_mm, to_mm)) = both_sides_span(&loop_pts, &|p| !region.contains(p), tool_r) {
-            report.force(
-                report.passes,
-                from_mm,
-                to_mm,
-                format!(
-                    "material lies within one {tool_r:.2} mm cutter radius on both sides of this ring, \
-                     so both walls are cut at once and only one can be climb"
-                ),
-            );
-        }
-        let Some(&start) = loop_pts.first() else {
-            continue;
-        };
-        let mut closed = loop_pts;
-        closed.push(start);
-        match b.xy() {
-            Some(at) if at.dist(start) <= 1e-6 => {}
-            Some(at) if envelope.segment_inside(at, start, 0.1) => {
-                b.feed(P3::at(start, z))?;
-            }
-            _ => {
-                if !allow_plunge && cut_to > z + 1e-6 {
-                    b.reenter(start, cut_to)?;
-                    ramp_into_closed_loop(b, &closed, cut_to, z, ramp_angle_deg)?;
-                    continue;
-                }
-                b.hop_to(start)?;
-                b.plunge_to(z)?;
-            }
-        }
-        b.feed_polyline(&closed, z)?;
-    }
-    Ok(())
-}
-
-/// Regular polygon approximating a circle of radius `r` centred at `c`.
-fn circle_region(c: P2, r: f64, sides: usize) -> Region {
-    let n = sides.max(12);
-    #[allow(clippy::cast_precision_loss)]
-    let nf = n as f64;
-    let pts: Vec<P2> = (0..n)
-        .map(|i| {
-            #[allow(clippy::cast_precision_loss)]
-            let a = std::f64::consts::TAU * (i as f64) / nf;
-            P2::new(c.x + r * a.cos(), c.y + r * a.sin())
-        })
-        .collect();
-    Region::new(vec![pts])
-}
-
-/// The same closed loop, started at whichever point on its boundary (vertex or edge projection) is
-/// nearest `towards`.
-///
-/// Projecting onto edges matters for rectangular or elongated pockets: the innermost ring's
-/// corners sit far from the entry helix in the centre, while its long edges pass right beside the
-/// entry column. Starting on the projected point keeps the transition a short radial step rather
-/// than a needless retract and plunge.
 fn rotate_to_nearest(pts: &[P2], towards: Option<P2>) -> Vec<P2> {
     let Some(target) = towards else {
         return pts.to_vec();
@@ -1283,6 +1170,7 @@ mod tests {
         let mut req = AdaptiveRequest::new("a1", tool, Settings::default(), region, depth);
         req.engagement = engagement;
         req.entry = EntryMode::Plunge;
+        req.material = "foam".into();
         req
     }
 
@@ -1327,6 +1215,150 @@ mod tests {
     }
 
     #[test]
+    fn wave11_swept_load_prices_a_slot_and_recognizes_the_return() {
+        let s = Settings::default();
+        let row = |x| Segment::Feed {
+            to: [x, 0., -1.],
+            feed: s.feed,
+            air_reentry: false,
+        };
+        let mut path = [row(-5.), row(5.), row(-2.)];
+        let allowed = Region::rect(Bounds::new(P2::new(-5., -0.5), P2::new(5., 0.5)));
+        limit_load(&mut path, -1., 2., 1., s, &allowed).unwrap();
+        let Segment::Feed { feed: slot, .. } = path[1] else {
+            panic!()
+        };
+        let Segment::Feed { feed: air, .. } = path[2] else {
+            panic!()
+        };
+        assert!(slot * 4. <= s.feed + 1e-6);
+        assert!(air > slot);
+    }
+
+    #[test]
+    fn wave11_already_cleared_adaptive_floor_has_no_entry() {
+        let tool = six_mm_flat();
+        let area = square(22.);
+        let mut req = AdaptiveRequest::new("done", &tool, Settings::default(), &area, -3.);
+        for surface in [-3., -4.] {
+            req.reach.surface = surface;
+            let op = plan(&req).unwrap();
+            assert!(op.segments.is_empty());
+            op.settings.validate().unwrap();
+        }
+        req.axial_depth = Some(0.);
+        assert!(plan(&req).is_err());
+    }
+
+    #[test]
+    fn wave11_disconnected_metal_front_refuses_oversteep_ramp() {
+        let area = square(10.).difference(&square(4.)).unwrap();
+        let mut b = PathBuilder::new(Settings::default(), -1.);
+        b.reenter(P2::new(-3., 0.), -1.).unwrap();
+        // The island blocks a straight link. A 0.2 mm stroke, doubled
+        // back on itself, drops only 0.279 mm in twenty laps at 2 degrees.
+        let steps = [WavefrontStep { cuts: vec![WavefrontCut {
+            pts: vec![P2::new(3., 0.), P2::new(3., 0.2)],
+            closed: false,
+            material_inside: false,
+        }] }];
+        let policy = DirectionPolicy::default();
+        let mut report = DirectionReport::new(&policy);
+        let err = cut_wavefronts(&mut b, &steps, &area, &area, 0.5, 0., -1., 2., &policy, &mut report).unwrap_err();
+        assert!(err.to_string().contains("20 laps"), "{err}");
+    }
+
+    #[test]
+    fn wave11_recessed_axial_and_radial_limits() {
+        let tool = six_mm_flat();
+        let area = square(22.);
+        let mut req = plunging(&tool, &area, -5., 0.75);
+        req.reach.surface = -4.;
+        req.axial_depth = Some(0.4);
+        let op = plan(&req).unwrap();
+        assert_eq!(op.settings.stepover, 0.75);
+        assert_eq!(op.settings.stepdown, 0.4);
+        let levels = cut_levels(&op);
+        assert_eq!(levels, vec![-5., -4.8, -4.4, -4.]);
+    }
+
+    #[test]
+    fn wave11_concave_islands_and_disconnected_components() {
+        let tool = six_mm_flat();
+        let rect = |a, b, c, d| Region::rect(Bounds::new(P2::new(a, b), P2::new(c, d)));
+        let area = rect(-30., -20., 30., 20.)
+            .difference(&rect(-17., -4., -10., 4.))
+            .unwrap()
+            .difference(&rect(7., -4., 14., 4.))
+            .unwrap()
+            .difference(&rect(-3., 10., 3., 21.))
+            .unwrap()
+            .union(&rect(36., -12., 50., 12.))
+            .unwrap();
+        let mut req = AdaptiveRequest::new("islands", &tool, Settings::default(), &area, -1.);
+        let op = plan(&req).unwrap();
+        assert!(op
+            .segments
+            .iter()
+            .any(|s| s.is_cut() && s.to()[0] > 36. && s.to()[2] == -1.));
+        for pair in op.segments.windows(2) {
+            let [x, y, z] = pair[1].to();
+            if !pair[1].is_cut() || z >= 0. {
+                continue;
+            }
+            let p = P2::new(x, y);
+            assert!(area.contains(p) && area.clearance(p) > 2.97, "{p:?}");
+            let [a, b, h] = pair[0].to();
+            if z < h && (a - x).hypot(b - y) < 1e-7 {
+                assert!(matches!(
+                    pair[1],
+                    Segment::Feed {
+                        air_reentry: true,
+                        ..
+                    }
+                ));
+            }
+        }
+        req.entry = EntryMode::Plunge;
+        assert!(plan(&req).is_err());
+    }
+
+    #[test]
+    fn wave11_trochoidal_channel_has_overlapping_turns() {
+        let tool = six_mm_flat();
+        let channel = Region::rect(Bounds::new(P2::new(-20., -4.), P2::new(20., 4.)));
+        let mut req = AdaptiveRequest::new("slot", &tool, Settings::default(), &channel, -1.);
+        req.engagement = 0.6;
+        let op = plan(&req).unwrap();
+        let turns: Vec<_> = op
+            .segments
+            .windows(2)
+            .filter(|w| w[0].to()[1] < 0. && w[1].to()[1] >= 0. && w[0].to()[2] == -1.)
+            .map(|w| w[1].to()[0])
+            .collect();
+        assert!(turns.len() > 40);
+        assert!(
+            turns
+                .windows(2)
+                .filter(|p| (p[0] - p[1]).abs() < 0.7)
+                .count()
+                > 38
+        );
+        assert!(op.segments.iter().all(|s| s.to()[1].abs() <= 1.001));
+    }
+
+    #[test]
+    fn wave11_adaptive_outside_in() {
+        let tool = six_mm_flat();
+        let area = square(24.);
+        let mut req = AdaptiveRequest::new("shelf", &tool, Settings::default(), &area, -1.);
+        req.open_edges
+            .push((P2::new(-12., -12.), P2::new(12., -12.)));
+        let op = plan(&req).unwrap();
+        assert!(op.segments.iter().find(|s| s.to()[2] < 0.).unwrap().to()[1] < -15.);
+    }
+
+    #[test]
     fn a_square_pocket_is_cleared_as_an_adaptive_operation() {
         let region = square(40.0);
         let tool = six_mm_flat();
@@ -1354,10 +1386,19 @@ mod tests {
                 b - a <= 1.5 + 1e-6,
                 "rings {a} and {b} are further apart than the engagement"
             );
-            assert!(b > a, "rings must be cut from the core outwards: {widths:?}");
+            assert!(
+                b > a,
+                "rings must be cut from the core outwards: {widths:?}"
+            );
         }
-        assert!((widths.first().copied().unwrap_or(0.0) - 2.0).abs() < 1e-6, "{widths:?}");
-        assert!((widths.last().copied().unwrap_or(0.0) - 17.0).abs() < 1e-6, "{widths:?}");
+        assert!(
+            (widths.first().copied().unwrap_or(0.0) - 2.0).abs() < 1e-6,
+            "{widths:?}"
+        );
+        assert!(
+            (widths.last().copied().unwrap_or(0.0) - 17.0).abs() < 1e-6,
+            "{widths:?}"
+        );
     }
 
     #[test]
@@ -1518,15 +1559,17 @@ mod tests {
     #[test]
     fn defaults_follow_the_cutter_and_never_exceed_the_flute() {
         assert!((default_engagement(&six_mm_flat()) - 1.8).abs() < 1e-9);
-        assert!((default_engagement(&Tool::new("T1", ToolType::Flat, 3.175)) - 0.9525).abs() < 1e-9);
+        assert!(
+            (default_engagement(&Tool::new("T1", ToolType::Flat, 3.175)) - 0.9525).abs() < 1e-9
+        );
         // Policy: two diameters, capped by the flute, capped by the pocket depth.
-        assert!((adaptive_axial_depth(&six_mm_flat(), -12.0, 1.0) - 12.0).abs() < 1e-9);
-        assert!((adaptive_axial_depth(&six_mm_flat(), -3.0, 1.0) - 3.0).abs() < 1e-9);
+        assert!((adaptive_axial_depth(&six_mm_flat(), -12.0, 0.0) - 12.0).abs() < 1e-9);
+        assert!((adaptive_axial_depth(&six_mm_flat(), -3.0, 0.0) - 3.0).abs() < 1e-9);
         let mut short_flute = six_mm_flat();
         short_flute.flute_length = 4.0;
-        assert!((adaptive_axial_depth(&short_flute, -12.0, 1.0) - 4.0).abs() < 1e-9);
-        // A deeper request is honoured, a shallower one is raised to the policy.
-        assert!((adaptive_axial_depth(&short_flute, -12.0, 6.0) - 6.0).abs() < 1e-9);
+        assert!((adaptive_axial_depth(&short_flute, -12.0, 0.0) - 4.0).abs() < 1e-9);
+        assert_eq!(adaptive_axial_depth(&short_flute, -12., 0.4), 0.4);
+        assert!((adaptive_axial_depth(&short_flute, -12.0, 6.0) - 4.0).abs() < 1e-9);
     }
 
     /// Adaptive clearing restarts each level at the column it entered by, which is a traverse; a

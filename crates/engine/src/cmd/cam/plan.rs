@@ -567,7 +567,7 @@ pub(crate) fn resolve_floor_members(
     let data = cache.as_mut().ok_or_else(|| invalid("missing setup geometry"))?;
     let members = &spec.member_faces;
     let anchor = spec.face.and_then(|f| usize::try_from(f).ok()).ok_or_else(|| invalid("missing floor face"))?;
-    if !matches!(spec.op.trim().to_ascii_lowercase().as_str(), "pocket" | "rest")
+    if !matches!(spec.op.trim().to_ascii_lowercase().as_str(), "pocket" | "adaptive" | "rest")
         || spec.region.is_some()
         || members.len() > data.body.body.face_count()
         || members.windows(2).any(|p| p[0] >= p[1])
@@ -3570,7 +3570,11 @@ pub(super) fn op_settings(tool: &JobTool, spec: &solidcraft_doc::cam::CamOperati
     if let Some([rpm, feed, plunge]) = spec.thermal_cut
         && tool.allows_thermal_rates(spec)
     {
-        if spec.op != "pocket" || !spec.corner_feed || rpm > tool.tool.rpm || feed > settings.feed || plunge > settings.plunge
+        if !matches!(spec.op.as_str(), "pocket" | "adaptive")
+            || !spec.corner_feed
+            || rpm > tool.tool.rpm
+            || feed > settings.feed
+            || plunge > settings.plunge
             || ![rpm, feed, plunge].iter().all(|v| v.is_finite() && *v > 0.)
         {
             return Err(bad(cmd, "invalid thermal pocket settings. Refresh the cut after changing the tool"));
@@ -3878,7 +3882,7 @@ pub(crate) fn reads_the_part(op: &str, spec: &solidcraft_doc::cam::CamOperation)
     // area and pays for no tessellation here.
     let names_a_loop = spec.region.as_ref().is_some_and(|r| !r.loops.is_empty());
     follows_the_surface(op)
-        || (matches!(op.trim().to_ascii_lowercase().as_str(), "pocket" | "rest") && (spec.face.is_some() || names_a_loop))
+        || (matches!(op.trim().to_ascii_lowercase().as_str(), "pocket" | "adaptive" | "rest") && (spec.face.is_some() || names_a_loop))
 }
 
 /// The worst place a planned contour's **cutting** moves go below the part's own surface, **when
@@ -5776,8 +5780,8 @@ pub(crate) fn plan_or_empty_rest(
         }
         depth
     };
-    if spec.corner_feed && !matches!(op.as_str(), "pocket" | "rest" | "contour") {
-        return Err(bad(cmd, "corner_feed needs a pocket, rest or contour"));
+    if spec.corner_feed && !matches!(op.as_str(), "pocket" | "adaptive" | "rest" | "contour") {
+        return Err(bad(cmd, "corner_feed needs a pocket, adaptive, rest or contour"));
     }
     if (spec.smart_seam || spec.finish_leads) && op != "contour" {
         return Err(bad(cmd, "smart_seam and finish_leads need a contour"));
@@ -6088,7 +6092,7 @@ pub(crate) fn plan_or_empty_rest(
             crate::cmd::cam_rest::derive_proposed_level(job, spec, live, &usable, &usable, &usable, depth, threshold)
                 .map_err(|m| bad(cmd, format!("`{id}`: {m}")))?
         } else {
-            match crate::cmd::cam_rest::derive(job, spec, source_kind, spec.reference_tool, threshold, spec.depth) {
+            match crate::cmd::cam_rest::derive(job, spec, source_kind, spec.reference_tool, threshold, spec.depth, stock) {
                 Ok(r) => r,
                 Err(first_err) => {
                     // During `cam.plan` measurement, proposed rows are not yet installed in `job.operations`,
@@ -6416,7 +6420,7 @@ pub(crate) fn plan_or_empty_rest(
         // lid's rotated side B that row was laid to 6.90 mm straight through a shelf standing at
         // 0.80 mm, 200 gouge findings and 2.99 M gouge cells (t_537aa27c). A pocket the operator
         // drew names its region and is still untouched by this reading.
-        if op == "pocket"
+        if matches!(op.as_str(), "pocket" | "adaptive")
             && !names_own
             && !keep_off
             && let Some(p) = part
@@ -6674,6 +6678,20 @@ pub(crate) fn plan_or_empty_rest(
                 );
             }
         }
+        let exterior_edges = || {
+            if picked.is_some() || job.is_rotary() || !job.fixtures.is_empty() || !keepouts.is_empty() || job.setup.setup_count() != 1 {
+                return Vec::new();
+            }
+            exterior_blank_edges(region, job.stock.xy_bounds(), job_tool.tool.radius() + stock_to_leave)
+        };
+        let incoming = job.operations.last().and_then(|prev| {
+            let prior = job.setup.operations.iter().find(|s| s.id == prev.id)?;
+            if prior.setup != spec.setup || prior.tool != spec.tool || prior.id == spec.id {
+                return None;
+            }
+            let [x, y, _] = prev.segments.last()?.to();
+            Some(P2::new(x, y))
+        });
         if dbg_pocket && matches!(op.as_str(), "pocket" | "adaptive") {
             dbg_region = Some(region.clone());
         }
@@ -6786,6 +6804,27 @@ pub(crate) fn plan_or_empty_rest(
                 }
                 let surf = highest_surface(stock, region);
                 let mut req = PocketRequest::new(&id, &job_tool.tool, wall_settings, region, -floor);
+                req.raster = spec.raster;
+                if entry == cam_core::entry::EntryMode::Auto && spec.after.is_none() {
+                    req.open_edges = exterior_edges();
+                }
+                // Only an actual predecessor on the same floor may turn a
+                // new pocket into a wall pass. Prove the floor from live stock.
+                if let (Some(id), Some(model)) = (&spec.after, stock)
+                    && job.setup.operations.iter().any(|rough| {
+                        rough.id == *id
+                            && matches!(rough.op.as_str(), "pocket" | "adaptive")
+                            && rough.setup == spec.setup
+                            && rough.depth == spec.depth
+                            && rough.cut.stock_to_leave.unwrap_or_default() > 0.
+                    })
+                    && stock_to_leave == 0.
+                    && !spec.raster
+                    && let Some(open) = crate::cmd::cam_plan::stock_open_for_finish(region, model, floor)
+                    && open.area().abs() > 0.5 * region.area().abs()
+                {
+                    req.cleared_floor = Some(open);
+                }
                 req.corner_min_feed = corner_min_feed;
                 req.cap_ring_feed = power_limited || thermal_active;
                 req.reach =
@@ -6805,6 +6844,9 @@ pub(crate) fn plan_or_empty_rest(
                 // `2 * r_eff + cell` and intersected with `region` (proven to keep every valid
                 // tool center reaching uncut stock while staying strictly inside `region`).
                 if let Some(stock_model) = stock
+                    && req.cleared_floor.is_none()
+                    && !req.raster
+                    && req.open_edges.is_empty()
                     && std::env::var_os("SC_CAM_NO_LEVEL_CLIP").is_none()
                     && !region.is_empty()
                     && surf > -floor + 1e-6
@@ -6871,7 +6913,14 @@ pub(crate) fn plan_or_empty_rest(
                 let mut strokes = None;
                 if let Some(r) = rest.as_ref() {
                     if !r.strokes.is_empty() {
-                        strokes = Some(crate::cmd::cam_rest::stroke_segments(&settings, r.surface, floor, &r.strokes));
+                        strokes = Some(crate::cmd::cam_rest::chain_strokes(
+                            &settings,
+                            r.surface,
+                            floor,
+                            &r.strokes,
+                            (keepouts.is_empty() && job.fixtures.is_empty()).then_some((&r.model, job_tool.tool.radius(), &r.limit)),
+                            incoming,
+                        ));
                     }
                 }
                 // A rest pass with neither a stroke nor a site would be an empty program; the
@@ -6979,7 +7028,8 @@ pub(crate) fn plan_or_empty_rest(
             "adaptive" => {
                 // Same region rule as the pocket above: on a level, the mouths of its holes are the
                 // pocket's work, not its walls — and the keep-outs are already out of it.
-                let mut req = AdaptiveRequest::new(&id, &job_tool.tool, settings, region, -floor);
+                let mut req = AdaptiveRequest::new(&id, &job_tool.tool, wall_settings, region, -floor);
+                req.cap_feed = power_limited || thermal_active;
                 req.reach =
                     Reach { surface: highest_surface(stock, region), clearance: wall_relief(job_tool), ..Reach::default() };
                 req.material = job.material.clone();
@@ -6988,6 +7038,16 @@ pub(crate) fn plan_or_empty_rest(
                 req.policy = policy;
                 req.entry = entry;
                 req.ramp_angle_deg = ramp_angle;
+                // An unstated operation inherits the resolved cutter limits.
+                // Adaptive defaults may tighten those limits, never raise them.
+                req.engagement = spec.cut.stepover.unwrap_or_else(|| {
+                    settings.stepover.min(cam_core::ops::adaptive::default_engagement(&job_tool.tool))
+                });
+                let policy = job_tool.tool.diameter * cam_core::ops::adaptive::AXIAL_DEPTH_FACTOR;
+                req.axial_depth = Some(spec.cut.stepdown.unwrap_or_else(|| settings.stepdown.min(policy)));
+                if entry == cam_core::entry::EntryMode::Auto {
+                    req.open_edges = exterior_edges();
+                }
                 cam_core::ops::adaptive::plan(&req)
             }
             "contour" => {
@@ -7437,7 +7497,7 @@ pub(crate) fn plan_or_empty_rest(
                 if let Some(bed) = &bed {
                     // The plate's own positions, one drill per hole, at each hole's floor. The peck
                     // is chosen from the job's stated material, and the row says which rule chose it.
-                    plan_bed_drill(&id, &job_tool.tool, settings, bed, &job.material, spec.peck, &mut notes)
+                    plan_bed_drill(&id, &job_tool.tool, settings, bed, &job.material, spec.peck, incoming, &mut notes)
                 } else {
                     let found = if !spec.holes.is_empty() {
                         stated_holes(&spec)
@@ -7506,15 +7566,16 @@ pub(crate) fn plan_or_empty_rest(
                         Some(operation) => Ok(operation),
                         None => {
                             let mut req = DrillRequest::new(&id, &job_tool.tool, settings, &centres, -floor);
-                    req.peck = spec.peck;
-                    // **A drill's shank is its own hole's wall.** The bit is the size of the hole,
-                    // so the body above the flutes is against the wall for every millimetre past
-                    // them: clearance 0, and the flute length is the reach.
-                    req.reach = Reach {
-                        surface: highest_surface_under(stock, holes.iter().map(|h| h.centre)),
-                        clearance: 0.0,
-                        bottom: material_floor(part, &holes, job.stock_envelope()[2]),
-                    };
+                            req.incoming = incoming;
+                            req.peck = spec.peck;
+                            // **A drill's shank is its own hole's wall.** The bit is the size of the hole,
+                            // so the body above the flutes is against the wall for every millimetre past
+                            // them: clearance 0, and the flute length is the reach.
+                            req.reach = Reach {
+                                surface: highest_surface_under(stock, holes.iter().map(|h| h.centre)),
+                                clearance: 0.0,
+                                bottom: material_floor(part, &holes, job.stock_envelope()[2]),
+                            };
                             cam_core::ops::drill::plan(&req)
                         }
                     }
@@ -7540,6 +7601,8 @@ pub(crate) fn plan_or_empty_rest(
                 }
                 holes = found;
                 let mut req = BoreRequest::new(&id, &job_tool.tool, settings, &holes, -floor);
+                req.fast_return = spec.efficient_links;
+                req.incoming = incoming;
                 // **The operator's own entry preference, honoured.** This arm used to leave the
                 // request at cam-core's defaults, so `entry: "helix"` on a bore was accepted,
                 // stored, printed by the sheet — and never consulted: every bore was planned
@@ -7660,6 +7723,7 @@ pub(crate) fn plan_or_empty_rest(
             // reads and the mesh `cam.verify` measures are the same two numbers.
             "deburr" => {
                 let mut req = cam_core::ops::deburr::DeburrRequest::new(&id, &job_tool.tool, settings, &[], 0.0);
+                req.incoming = incoming;
                 let Some(width) = spec.width else {
                     return Err(bad(
                         cmd,
@@ -8017,6 +8081,15 @@ pub(crate) fn plan_or_empty_rest(
     match planned {
         Ok(operation) => {
             let mut operation = operation;
+            // Use the same published vertical rate ceiling as verification.
+            // All consumers must see the capped feed, including readback.
+            if let Some(max) = job.machine.feeds.max_feed_z.or(Some(job.machine.feeds.max_feed_xy)).filter(|m| m.is_finite() && *m > 0.) {
+                for segment in &mut operation.segments {
+                    if let cam_core::model::Segment::Feed { air_reentry: true, feed, .. } = segment {
+                        *feed = feed.min(max);
+                    }
+                }
+            }
             if let (true, Some(region)) = (dbg_pocket, dbg_region.as_ref()) {
                 pocket_debug(
                     &id,
@@ -9280,6 +9353,7 @@ fn peck_note(tool: &Tool, depth: f64, material: &str, peck: &Peck) -> String {
 /// **the job's material** — so the same hole is pecked differently in plastic and in aluminium. The
 /// sentence saying which rule chose it is appended to `notes`, which is what the operation's row
 /// and the reply print.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn plan_bed_drill(
     id: &str,
     tool: &Tool,
@@ -9287,6 +9361,7 @@ pub(super) fn plan_bed_drill(
     bed: &[PlacedBedHole],
     material: &str,
     peck: Option<f64>,
+    incoming: Option<P2>,
     notes: &mut Vec<String>,
 ) -> std::result::Result<Operation, cam_core::Error> {
     let mut groups: Vec<(f64, Vec<P2>)> = Vec::new();
@@ -9299,6 +9374,10 @@ pub(super) fn plan_bed_drill(
     let mut merged: Option<Operation> = None;
     for (depth, centres) in groups {
         let mut req = DrillRequest::new(id, tool, settings, &centres, -depth);
+        req.incoming = merged.as_ref().and_then(|op| op.segments.last()).map(|seg| {
+            let [x, y, _] = seg.to();
+            P2::new(x, y)
+        }).or(incoming);
         // Every peck clears the hole completely: the drill comes back to the job's `safe_z`, not
         // one peck above the last bite. This is the mode the material rules below are written for —
         // a plastic chip that is only broken off and left in the hole welds back onto the wall, and
@@ -9471,4 +9550,41 @@ fn trace_bounds(pieces: &[solidcraft_doc::cam::CamPathPiece]) -> [f64; 4] {
         return [0.0; 4];
     }
     [x0, y0, x1, y1]
+}
+
+/// Coincidence with a part silhouette or a previously machined shelf
+/// does not establish outside air. Require an entire straight blank edge
+/// segment and room for the cutter on the inward side of its midpoint.
+fn exterior_blank_edges(region: &Region, blank: cam_core::geom::Bounds, r: f64) -> Vec<(P2, P2)> {
+    let mut edges = Vec::new();
+    for (i, lp) in region.loops().iter().enumerate() {
+        if region.is_hole(i) {
+            continue;
+        }
+        for (&a, &b) in lp.iter().zip(lp.iter().cycle().skip(1)) {
+            let on = |x: f64, y: f64, t: f64| (x - t).abs() < 1e-6 && (y - t).abs() < 1e-6;
+            if a.dist(b) < 2. * r + 1.
+                || !(on(a.x, b.x, blank.min.x) || on(a.x, b.x, blank.max.x) || on(a.y, b.y, blank.min.y) || on(a.y, b.y, blank.max.y))
+            {
+                continue;
+            }
+            let mid = (a + b) * 0.5;
+            let n = P2::new(a.y - b.y, b.x - a.x).unit();
+            let inward = if region.contains(mid + n * 0.05) { n } else { n * (-1.) };
+            let p = mid + inward * (r + 0.05);
+            if p.x > blank.min.x && p.x < blank.max.x && p.y > blank.min.y && p.y < blank.max.y && region.contains(p) && region.clearance(p) >= r {
+                edges.push((a, b));
+            }
+        }
+    }
+    edges
+}
+
+#[test]
+fn wave11_outside_entry_requires_a_real_blank_edge() {
+    use cam_core::geom::Bounds;
+    let blank = Bounds::new(P2::ORIGIN, P2::new(60., 40.));
+    let pocket = |x| Region::rect(Bounds::new(P2::new(x, 10.), P2::new(30., 30.)));
+    assert!(exterior_blank_edges(&pocket(0.1), blank, 2.).is_empty());
+    assert_eq!(exterior_blank_edges(&pocket(0.), blank, 2.).len(), 1);
 }

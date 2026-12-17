@@ -13,7 +13,7 @@
 //!
 //! There are exactly three places a spindle word is written today:
 //!
-//! 1. **A tool change** — `M5` and its dwell, then `M6 T<n>`, then `M3 S<tool rpm>` and its dwell.
+//! 1. **A tool change** — `M5` and its dwell, then `M6 T<n>`, then `M3 S<effective first operation rpm>` and its dwell.
 //!    The `M5` is written before the *first* tool change too: the program starts with the spindle
 //!    known-off rather than assumed-off, which is what the reference post does (`proof-28611.nc:9`).
 //! 2. **A change from the last known speed**, including a return to the tool speed — `M3 S<op rpm>` and its dwell,
@@ -109,15 +109,15 @@ pub fn planned_words<'a>(
     let mut loaded: Option<&str> = None;
     for (k, (tool_id, op_rpm, invalidate)) in operations.into_iter().enumerate() {
         let Some(&(id, tool_rpm)) = tools.iter().find(|(id, _)| *id == tool_id) else { continue };
+        let rpm = op_rpm.filter(|r| r.is_finite() && *r > 0.0).unwrap_or(tool_rpm);
         if loaded != Some(id) {
             // `tool_change`: lift, stop, dwell, change, start, dwell — the `M5` is written even
             // before the first tool, so the file never assumes a spindle state it did not set.
             words.push(SpindleWord { op: Some(k), on: false, clockwise: true, rpm: 0.0, dwell_s });
-            words.push(SpindleWord { op: Some(k), on: true, clockwise, rpm: tool_rpm, dwell_s });
+            words.push(SpindleWord { op: Some(k), on: true, clockwise, rpm, dwell_s });
             loaded = Some(id);
-            last_rpm = Some(tool_rpm);
+            last_rpm = Some(rpm);
         }
-        let rpm = op_rpm.filter(|r| r.is_finite() && *r > 0.0).unwrap_or(tool_rpm);
         if needs_speed(last_rpm, rpm) {
             words.push(SpindleWord { op: Some(k), on: true, clockwise, rpm, dwell_s });
             last_rpm = Some(rpm);

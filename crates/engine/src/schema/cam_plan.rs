@@ -20,6 +20,12 @@ use crate::schema::cam::{CamFaceParam, CamJobView, CamToolParam};
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct CamPlanParams {
+    /// Rough pocket strategy. Auto compares measured candidates.
+    pub strategy: Option<String>,
+    /// Entry mode for rough pockets.
+    pub entry: Option<String>,
+    /// Ramp angle in degrees.
+    pub ramp_angle: Option<f64>,
     /// The face to plan, `{body, index}` (default: the selected face, or the top face of the body
     /// named by `body`). A job is planned on one face: features on another side are another setup.
     pub face: Option<CamFaceParam>,

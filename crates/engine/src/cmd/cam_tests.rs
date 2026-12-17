@@ -13418,3 +13418,259 @@ fn wave5_wall_reach_is_measured_at_the_perimeter() {
     t.shank = 2.175;
     assert!(check(&t, "pocket", -0.5).is_none());
 }
+
+#[test]
+fn wave11_adaptive_proposal_verifies_and_reads_back() {
+    for strategy in ["auto", "adaptive", "raster", "offset"] {
+        let (mut s, _) = pocketed_plate();
+        let plan = run(&mut s, "cam.plan", json!({"strategy":strategy,"auto_load":false}));
+        if strategy == "adaptive" {
+            assert!(plan["ops"].as_array().unwrap().iter().any(|o| o["kind"] == "adaptive"), "{plan}");
+        }
+        run(&mut s, "cam.plan.accept", json!({}));
+        let job = s.cam.as_ref().unwrap();
+        let face = &job.operations[0];
+        let pocket = &job.operations[1];
+        assert_eq!(face.settings.retract_z, job.settings.safe_z);
+        assert_eq!(face.segments.last().unwrap().to()[2], job.settings.safe_z);
+        assert_eq!(pocket.segments.first().unwrap().to()[2], job.settings.safe_z);
+        assert_eq!(job.operations.last().unwrap().settings.retract_z, job.settings.retract_z);
+        let check = run(&mut s, "cam.verify", json!({}));
+        assert_eq!(check["failures"], 0, "{strategy} {}", check["findings"]);
+        let path = scratch("wave11").join(format!("{strategy}.nc"));
+        let result = run(&mut s, "cam.gcode.export", json!({"path":path}));
+        assert_eq!(result["readback"]["round_trip"], true, "{result}");
+        assert_eq!(result["readback"]["same_findings"], true);
+    }
+}
+
+#[test]
+fn wave11_adaptive_settings_and_single_start() {
+    let (mut s, top) = plate_with_pocket();
+    run(
+        &mut s,
+        "cam.job.create",
+        json!({"face":{"body":"Plate","index":top},"tool_diameter":3.175,
+        "stock":[60,40,8],"face_allowance":0.0,"rpm":9000,"feed":889,"plunge":381,"material":"aluminum_6061"}),
+    );
+    run(
+        &mut s,
+        "cam.toolpath.add",
+        json!({"op":"adaptive","region":{"loops":[2]},"depth":3.,
+        "stepdown":0.45,"stepover":0.65,"rpm":8200.}),
+    );
+    let op = &s.cam.as_ref().unwrap().operations[0];
+    assert_eq!((op.settings.stepover, op.settings.stepdown), (0.65, 0.45));
+    let path = scratch("wave11-custom").join("custom.nc");
+    let out = run(&mut s, "cam.gcode.export", json!({"path":path}));
+    let text = std::fs::read_to_string(path).unwrap();
+    assert_eq!(out["readback"]["round_trip"], true, "{out}");
+    assert_eq!(text.lines().filter(|l| l.starts_with("M3 ")).collect::<Vec<_>>(), vec!["M3 S8200"]);
+    assert!(text.contains("M3 S8200\nG4 S3"));
+}
+
+#[test]
+fn wave11_stepped_adaptive_is_a_rest_predecessor() {
+    use solidcraft_doc::cam::CamOperation;
+    let rough = CamOperation {
+        id: "r".into(),
+        op: "adaptive".into(),
+        tool: Some(2),
+        setup: 1,
+        member_faces: vec![4, 8],
+        face: Some(4),
+        depth: Some(3.),
+        ..Default::default()
+    };
+    let mut rest = CamOperation { id: "s".into(), op: "rest".into(), tool: Some(3), reference_tool: Some(2), ..rough.clone() };
+    assert!(crate::cmd::cam_rest::is_level_reference(&rest, &rough));
+    rest.setup = 0;
+    assert!(!crate::cmd::cam_rest::is_level_reference(&rest, &rough));
+}
+
+#[test]
+fn wave11_strokes_chain_only_in_a_clear_corridor() {
+    use crate::cmd::cam_rest::{Stroke, chain_strokes};
+    use crate::cmd::cam_stock::StockModel;
+    use cam_core::geom::P2;
+    let settings = cam_core::Settings::default();
+    let strokes = [0., 2., 4.].map(|x| Stroke { pts: vec![P2::new(x, 0.), P2::new(x + 1., 0.)], length_mm: 1., place: 0 });
+    let mut stock = StockModel::blank([30., 30., 8.]);
+    stock.cut_disc(P2::ORIGIN, 10., 2.);
+    let lifts = |proof| {
+        chain_strokes(&settings, 0., 1., &strokes, proof, None).unwrap().iter().filter(|s| !s.is_cut() && s.to()[2] >= settings.safe_z).count()
+    };
+    let room = cam_core::region::Region::rect(cam_core::geom::Bounds::new(P2::new(-10., -10.), P2::new(10., 10.)));
+    assert!(lifts(Some((&stock, 1., &room))) < lifts(None));
+    let repeated = chain_strokes(&settings, 0., 3., &strokes[..1], Some((&stock, 1., &room)), None).unwrap();
+    assert_eq!(repeated.iter().filter(|s| !s.is_cut() && s.to()[2] >= settings.safe_z).count(), 2);
+    let levels: Vec<_> = repeated.iter().filter(|s| s.is_cut() && s.to()[0] == 1.).map(|s| s.to()[2]).collect();
+    assert_eq!(levels, [-1., -2., -3.]);
+}
+
+#[test]
+fn wave11_wall_finish_skips_the_roughers_cleared_interior() {
+    let (mut s, top) = plate_with_pocket();
+    run(&mut s, "cam.job.create", json!({
+        "face":{"body":"Plate","index":top}, "material":"aluminum_6061", "tools":[
+            {"number":1,"kind":"flat","diameter":3.175,"flutes":2,"flute_length":12,"overall_length":38,"shank":3.175,
+             "rpm":10000,"feed":800,"plunge":250,"stepdown":1.0,"stepover":0.5},
+            {"number":2,"kind":"flat","diameter":2,"flutes":2,"flute_length":10,"overall_length":38,"shank":3.175,
+             "rpm":10000,"feed":600,"plunge":200,"stepdown":0.8,"stepover":0.4}
+        ]
+    }));
+    let plan = run(&mut s, "cam.plan", json!({"auto_load":false,"strategy":"adaptive"}));
+    let rows = plan["ops"].as_array().unwrap();
+    let row = rows.iter().find(|r| r["stage"] == "finish" && r["kind"] == "pocket").unwrap();
+    run(&mut s, "cam.plan.accept", json!({}));
+    let ops = &s.cam.as_ref().unwrap().operations;
+    let i = ops.iter().position(|o| o.id == row["id"].as_str().unwrap()).unwrap();
+    assert_ne!(ops[i - 1].tool, ops[i].tool);
+    assert_eq!(ops[i - 1].settings.retract_z, s.cam.as_ref().unwrap().settings.retract_z);
+    let wall = &ops[i].segments;
+    assert!(wall.iter().any(|s| s.is_cut()));
+    assert!(wall.iter().filter(|s| s.is_cut()).all(|s| {
+        let [x, y, _] = s.to();
+        x.abs().max(y.abs()) >= 7.
+    }));
+    let path = scratch("wave11-wall").join("finish.nc");
+    let out = run(&mut s, "cam.gcode.export", json!({"path":path}));
+    assert_eq!(out["readback"]["round_trip"], true);
+    assert_eq!(out["readback"]["same_findings"], true);
+}
+
+#[test]
+fn wave11_auto_selects_a_faster_deep_adaptive_cut() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":60,"width":40,"height":10,"body_name":"Plate"}));
+    run(&mut s, "solid.box", json!({"length":26,"width":20,"height":9,"corner":[17,10,3],"body_name":"Pocket"}));
+    run(&mut s, "solid.combine", json!({"target":"Plate","tools":["Pocket"],"operation":"cut"}));
+    s.selection = vec![crate::Sel::Body { name: "Plate".to_string() }];
+    run(&mut s, "cam.job.create", json!({"tool_diameter":3.175,"material":"aluminum_6061","face_allowance":0,"stock":[60,40,10]}));
+    let offset = run(&mut s, "cam.plan", json!({"strategy":"offset","auto_load":false}));
+    let auto = run(&mut s, "cam.plan", json!({"strategy":"auto","auto_load":false}));
+    let first = &auto["ops"][0];
+    assert_eq!(first["kind"], "adaptive");
+    assert_eq!(first["coverage"]["keeps_claim"], true);
+    assert!(first["est_seconds"].as_f64().unwrap() < offset["ops"][0]["est_seconds"].as_f64().unwrap());
+    run(&mut s, "cam.plan.accept", json!({}));
+    assert_eq!(run(&mut s, "cam.verify", json!({}))["failures"], 0);
+    let path = scratch("wave11-auto").join("adaptive.nc");
+    let out = run(&mut s, "cam.gcode.export", json!({"path":path}));
+    assert_eq!(out["readback"]["round_trip"], true);
+    assert_eq!(out["readback"]["same_findings"], true);
+    assert_eq!(out["readback"]["faults"], json!([]));
+}
+
+#[test]
+fn wave11_island_discovery_uses_the_requested_entry() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":60,"width":40,"height":8,"body_name":"Plate"}));
+    for (name, length, width, x, y) in [("Pocket", 40, 26, 10, 7), ("A", 5, 6, 19, 17), ("B", 5, 6, 36, 17)] {
+        run(&mut s, "solid.box", json!({"length":length,"width":width,"height":5,"corner":[x,y,6],"body_name":name}));
+    }
+    run(&mut s, "solid.combine", json!({"target":"Pocket","tools":["A","B"],"operation":"cut"}));
+    run(&mut s, "solid.combine", json!({"target":"Plate","tools":["Pocket"],"operation":"cut"}));
+    s.selection = vec![crate::Sel::Body { name: "Plate".to_string() }];
+    run(&mut s, "cam.job.create", json!({"tool_diameter":3.175,"material":"aluminum_6061","face_allowance":0,"stock":[60,40,8]}));
+    let plan = run(&mut s, "cam.plan", json!({"strategy":"adaptive","auto_load":false}));
+    assert_eq!(plan["ops"][0]["kind"], "adaptive");
+    run(&mut s, "cam.plan.accept", json!({}));
+    assert_eq!(run(&mut s, "cam.verify", json!({}))["failures"], 0);
+    let path = scratch("wave11-islands").join("islands.nc");
+    let out = run(&mut s, "cam.gcode.export", json!({"path":path}));
+    assert_eq!(out["readback"]["round_trip"], true);
+    assert_eq!(out["readback"]["same_findings"], true);
+}
+
+#[test]
+fn wave11_adaptive_inherits_job_and_rack_cut_limits() {
+    for rack in [false, true] {
+        let (mut s, top) = plate_with_pocket();
+        let mut create = json!({
+            "face":{"body":"Plate","index":top},"stock":[60,40,8],"face_allowance":0.,
+            "tool_diameter":3.175,"material":"aluminum_6061","stepdown":0.75,"stepover":0.65
+        });
+        if rack {
+            create["tools"] = json!([{"number":1,"kind":"flat","diameter":3.175,"flutes":2,
+                "flute_length":12,"overall_length":38,"shank":3.175,"stepdown":0.5,"stepover":0.45}]);
+            create.as_object_mut().unwrap().remove("tool_diameter");
+        }
+        run(&mut s, "cam.job.create", create);
+        let result = run(&mut s, "cam.toolpath.add", json!({"op":"adaptive","region":{"loops":[2]},"depth":3.}));
+        let cut = &result["job"]["operations"][0]["cut"];
+        let (down, over) = if rack { (0.5, 0.45) } else { (0.75, 0.65) };
+        assert_eq!(cut["stepdown"], down);
+        assert_eq!(cut["stepover"], over);
+        assert_eq!(run(&mut s, "cam.verify", json!({}))["failures"], 0);
+    }
+}
+
+#[test]
+fn wave11_proposed_adaptive_respects_a_pinned_rack_stepdown() {
+    // At 7 mm this qualifies for a power-derived adaptive depth above
+    // the ordinary stepdown. The operator's rack limit must still win.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":60,"width":40,"height":10,"body_name":"Plate"}));
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":9,"corner":[20,10,3],"body_name":"Pocket"}));
+    run(&mut s, "solid.combine", json!({"target":"Plate","tools":["Pocket"],"operation":"cut"}));
+    s.selection = vec![crate::Sel::Body { name: "Plate".to_string() }];
+    run(&mut s, "cam.job.create", json!({
+        "stock":[60,40,10],"face_allowance":0.,
+        "material":"aluminum_6061","tools":[{"number":1,"kind":"flat","diameter":3.175,"flutes":2,
+        "flute_length":12,"overall_length":38,"shank":3.175,"stepdown":0.5,"stepover":1.5}]
+    }));
+    let proposal = run(&mut s, "cam.plan", json!({"strategy":"adaptive","auto_load":false}));
+    let first = &proposal["ops"][0];
+    assert_eq!(first["kind"], "adaptive");
+    assert!(first["stepdown"].as_f64().unwrap() <= 0.5);
+    run(&mut s, "cam.plan.accept", json!({}));
+    assert!(s.cam.as_ref().unwrap().operations[0].settings.stepdown <= 0.5);
+}
+
+#[test]
+fn wave11_wall_finish_cuts_a_standing_forty_micron_floor() {
+    use crate::cmd::cam_stock::StockModel;
+    use cam_core::geom::P2;
+    let (mut s, top) = plate_with_pocket();
+    run(&mut s, "cam.job.create", json!({
+        "face":{"body":"Plate","index":top},"stock":[60,40,8],"face_allowance":0.,
+        "material":"aluminum_6061","tool_diameter":3.175
+    }));
+    run(&mut s, "cam.toolpath.add", json!({"op":"pocket","id":"rough","region":{"loops":[2]},"depth":3.,"stock_to_leave":0.2}));
+    let job = s.cam.as_ref().unwrap();
+    let mut finish = job.setup.operations[0].clone();
+    finish.id = "wall".into();
+    finish.after = Some("rough".into());
+    finish.cut.stock_to_leave = None;
+    let interior = |depth| {
+        let mut stock = StockModel::blank(job.stock.size);
+        stock.cut_disc(P2::ORIGIN, 16., depth);
+        let (op, _) = super::plan::plan_proposed(job, &finish, Some(&stock), None, "cam.plan").unwrap();
+        op.segments.iter().any(|s| {
+            let [x, y, z] = s.to();
+            s.is_cut() && x.abs().max(y.abs()) < 7. && z <= -2.999
+        })
+    };
+    assert!(interior(2.96));
+    assert!(!interior(3.));
+}
+
+#[test]
+fn wave11_removing_last_link_restores_full_retract() {
+    let (mut s, _) = pocketed_plate();
+    run(&mut s, "cam.plan", json!({"strategy":"offset","auto_load":false}));
+    run(&mut s, "cam.plan.accept", json!({}));
+    while s.cam.as_ref().unwrap().operations.len() > 2 {
+        let last = s.cam.as_ref().unwrap().operations.len() - 1;
+        run(&mut s, "cam.toolpath.remove", json!({"index":last}));
+    }
+    let job = s.cam.as_ref().unwrap();
+    assert_eq!(job.operations[0].settings.retract_z, job.settings.safe_z);
+    run(&mut s, "cam.toolpath.remove", json!({"index":1}));
+    let job = s.cam.as_ref().unwrap();
+    assert_eq!(job.operations.len(), 1);
+    let last = &job.operations[0];
+    assert_eq!(last.settings.retract_z, job.settings.retract_z);
+    assert_eq!(last.segments.last().unwrap().to()[2], job.settings.retract_z);
+}

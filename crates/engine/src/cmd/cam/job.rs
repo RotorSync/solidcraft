@@ -17416,7 +17416,18 @@ fn plan_setup_over_excluding_inner(
         } else {
             None
         };
-        let (operation, placement) = plan_operation(&job, spec, area.as_ref(), cleared.as_ref(), part, stock, rotary_top_z, cmd)?;
+        // The general rest pass reads actual remaining corners. The planning
+        // raster pads pocket sweeps by half a cell, enough to erase a narrow
+        // pencil stroke. Project the other indexes, then replay this index
+        // with physical cutter radii just as the flat rest planner does.
+        let exact_rest = if job.is_rotary() && spec.op == "rest" && spec.member_faces.is_empty() {
+            let carried = start_stock(s, &job, spec.setup, cmd)?;
+            Some(crate::cmd::cam_rest::in_process_stock(&job, spec.setup, &carried))
+        } else {
+            None
+        };
+        let (operation, placement) =
+            plan_operation(&job, spec, area.as_ref(), cleared.as_ref(), part, exact_rest.as_ref().or(stock), rotary_top_z, cmd)?;
         if std::env::var_os("SC_CAM_REBUILD_TRACE").is_some() {
             // **The walk, watched** (`SC_CAM_REBUILD_TRACE=1`): what each saved row became before
             // anything is judged about it. A field report cannot be diagnosed from a verdict alone.
@@ -17541,6 +17552,7 @@ fn plan_setup_over_excluding_inner(
         job.placement.insert(operation.id.clone(), placement);
         job.operations.push(operation);
     }
+    join_flat_operations(&mut job);
     // Validate hand-loaded cutter ordering against the actually rebuilt program operations.
     check_hand_loaded_order(&job, cmd)?;
     // **What the edit saved**, for the measurement and for anyone reading a slow re-tool: how many
@@ -18419,5 +18431,60 @@ mod wave6_tests {
         assert!(unsure.contains("indeterminate") && unsure.contains("missing witness"));
         assert!(!unsure.contains("detached") && !unsure.contains("tabless"));
         assert!(Attachment::Held.followup_block("trace", || Some("rim".into())).unwrap().contains("rim"));
+    }
+}
+
+/// Change the shared motion before simulation, estimation, verify or post.
+/// A flat blank, part and its tabs all end at or below zero. With no
+/// fixtures or keep-outs the whole safe plane is a clear XY corridor.
+pub(super) fn join_flat_operations(job: &mut CamJob) {
+    use cam_core::model::Segment::Rapid;
+    let full = job.settings.retract_z;
+    let safe = job.settings.safe_z;
+    if !(safe >= 1.0 && full > safe) || job.is_rotary() {
+        return;
+    }
+    // A prefix reused after deleting/changing its successor must regain
+    // its original exit. Re-evaluate every join in actual execution order.
+    for op in &mut job.operations {
+        if op.settings.retract_z == safe
+            && let Some(Rapid { to }) = op.segments.last_mut()
+            && to[2] == safe
+        {
+            to[2] = full;
+            op.settings.retract_z = full;
+        }
+    }
+    if !job.keepouts.is_empty() || !job.fixtures.is_empty() || job.setup.setup_count() != 1 {
+        return;
+    }
+    for i in 1..job.operations.len() {
+        let (before, after) = job.operations.split_at_mut(i);
+        let (Some(prev), Some(next)) = (before.last_mut(), after.first_mut()) else { continue };
+        if prev.tool != next.tool
+            || prev.settings.safe_z != safe
+            || next.settings.safe_z != safe
+            || prev.settings.retract_z != full
+            || [prev.id.as_str(), next.id.as_str()].iter().any(|id| {
+                job.setup
+                    .operations
+                    .iter()
+                    .find(|s| s.id == *id)
+                    .is_none_or(|s| !s.efficient_links || !s.blocks.is_empty() || s.tabs.is_some() || s.setup != 0)
+            })
+        {
+            continue;
+        }
+        let Some(Rapid { to: end }) = prev.segments.last_mut() else { continue };
+        let Some(Rapid { to: start }) = next.segments.first_mut() else { continue };
+        if end[2] != full || !(start[2] == full || start[2] == safe) {
+            continue;
+        }
+        end[2] = safe;
+        prev.settings.retract_z = safe;
+        start[2] = safe;
+        if matches!(next.segments.as_slice(), [Rapid { to: a }, Rapid { to: b }, ..] if a == b) {
+            next.segments.remove(0);
+        }
     }
 }

@@ -105,6 +105,8 @@ pub struct DeburrRequest<'a> {
     /// What the stock already is where this operation cuts: the surface it starts at, which is the
     /// upper face of every rim it was handed.
     pub reach: Reach,
+    /// End of the previous operation in this setup, when known.
+    pub incoming: Option<P2>,
     /// Optional radial offset of a cone tool's centerline into the air side of each rim, mm.
     /// `None` auto-selects flank engagement for flat-tipped cones (`tip_diameter > 0`) and `0.0`
     /// for sharp zero-tip V-bits and ball noses. Automatically clamped per rim for small bores so
@@ -135,6 +137,7 @@ impl<'a> DeburrRequest<'a> {
             material: "plastic".to_string(),
             arcs: true,
             reach: Reach::default(),
+            incoming: None,
             tip_offset: None,
             prior_cutter_radius: None,
             tab_keepouts: Vec::new(),
@@ -555,7 +558,7 @@ pub fn plan_with_spans(req: &DeburrRequest<'_>, trimmed: &[(usize, OpenSpans)]) 
     // Nearest-neighbour between rims, grouped highest elevation first so multi-level deburrs
     // cleanly finish upper faces before descending to lower shelves.
     let mut order: Vec<usize> = (0..prepared.len()).collect();
-    let mut at = P2::new(0.0, 0.0);
+    let mut at = req.incoming.unwrap_or(P2::ORIGIN);
     let mut walked: Vec<usize> = Vec::with_capacity(prepared.len());
     while !order.is_empty() {
         let (k, _) = order

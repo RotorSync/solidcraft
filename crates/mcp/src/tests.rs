@@ -7911,3 +7911,39 @@ fn remote_external_changes_emit_resource_notifications_via_poll_and_serve() {
     drop(to_server);
     handle.join().unwrap();
 }
+
+#[test]
+fn wave11_cam_strategy_and_entry_schema() {
+    let defs = tool_definitions();
+    for name in ["cam_plan", "cam_toolpath"] {
+        let tool = defs.iter().find(|t| t["name"] == name).unwrap();
+        let p = &tool["inputSchema"]["properties"];
+        assert_eq!(p["strategy"]["enum"], json!(["auto", "adaptive", "offset", "raster"]));
+        assert!(p["entry"]["enum"].as_array().unwrap().contains(&json!("helix")));
+        assert_eq!(p["ramp_angle"]["type"], "number");
+    }
+}
+
+#[test]
+fn wave11_cam_toolpath_set_applies_adaptive_cut_overrides() {
+    let mut s = server();
+    for (command, params) in [
+        ("solid.box", json!({"length":40,"width":30,"height":6,"body_name":"Plate"})),
+        ("solid.box", json!({"length":12,"width":8,"height":3,"corner":[14,11,4],"body_name":"Pocket"})),
+        ("solid.combine", json!({"target":"Plate","tools":["Pocket"],"operation":"cut"})),
+        ("select.set", json!({"items":[{"type":"body","name":"Plate"}]})),
+        ("cam.job.create", json!({"tool_diameter":3.175,"material":"aluminum_6061","stock":[40,30,6],"face_allowance":0})),
+    ] {
+        tool(&mut s, "execute", json!({"command":command,"params":params}));
+    }
+    tool(&mut s, "cam_toolpath", json!({"op":"pocket","id":"rough","depth":2.,"region":{"loops":[2]}}));
+    let reply = tool(&mut s, "cam_toolpath", json!({
+        "action":"set","id":"rough","strategy":"adaptive","stepdown":0.4,"stepover":0.6,
+        "feed":800.,"plunge":200.,"rpm":9000.,"stock_to_leave":0.1
+    }));
+    let op = &reply["job"]["operations"][0];
+    assert_eq!(op["op"], "adaptive", "{reply}");
+    for (key, value) in [("stepdown", 0.4), ("stepover", 0.6), ("feed", 800.), ("plunge", 200.), ("rpm", 9000.), ("stock_to_leave", 0.1)] {
+        assert_eq!(op["cut"][key].as_f64(), Some(value), "{key}: {op}");
+    }
+}

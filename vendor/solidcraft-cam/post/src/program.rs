@@ -140,6 +140,15 @@ pub(crate) fn program(
             })?;
 
         if loaded != Some(op.tool.as_str()) {
+            // A hand-loaded tool relies on being fitted and zeroed before
+            // the run. In-file probing replaces it, and this dialect forbids
+            // an operator pause to refit it, even if the probe is dropped.
+            if tool.hand_loaded && !probe_preamble.is_empty() {
+                return Err(PostError::BadToolId(format!(
+                    "{} is hand-loaded and cannot follow in-file probing. Probe separately before fitting and zeroing the cutter",
+                    tool.id
+                )));
+            }
             if tool.hand_loaded && loaded.is_some() {
                 return Err(PostError::BadToolId(format!(
                     "{} is hand-loaded (emits no M6) and cannot run after {}",
@@ -149,14 +158,21 @@ pub(crate) fn program(
             }
             tool_change(&mut em, style, tool, &mut loaded_collet, job.rotary.is_some())?;
             loaded = Some(op.tool.as_str());
-            last_rpm = Some(tool.rpm());
+            // Preserve nominal startup placement. An override starts once,
+            // immediately after the operation banner, before any motion.
+            last_rpm = if crate::spindle::needs_speed(Some(tool.rpm()), op.spindle_rpm(tool)) {
+                None
+            } else {
+                em.spindle_on(tool.rpm(), style.dwell_word, style.dwell_s);
+                Some(tool.rpm())
+            };
         }
         // The line an operator `goto`s to resume this operation mid-cut: pause, jog Z up, MDI
         // `goto N`, resume. It is written for **every** operation — not only where a tool changes —
         // because the recovery procedure is a lookup on the line number and a file whose second
         // operation has no line to look up is a file that cannot be resumed there. Written after
         // the tool change, so the line is only reached with the right cutter in the spindle and the
-        // spindle running, and before the first move of the operation.
+        // spindle either running or about to start at the operation's speed.
         em.comment(&format!(
             "{} {}",
             resume_prefix(&op.id, &op.kind, &op.tool),
@@ -699,7 +715,7 @@ fn header(job: &Toolpath, post_name: &str, air_cut: Option<f64>, notes: &[String
     bounded
 }
 
-/// Lift, stop, change, start. `post.py:130-144`, and note `M6 T<n>` on one line: the
+/// Lift, stop and change. The caller starts at the first cut speed. `post.py:130-144`, and note `M6 T<n>` on one line: the
 /// firmware's ATC handler rejects a bare `T<n>` (`docs/carvera-dialect.md` §2.4).
 ///
 /// The collet operand (`S<k>`) is written only when the machine's firmware has it, the tool
@@ -724,7 +740,6 @@ fn tool_change(em: &mut Emitter, style: &Style, tool: &Tool, loaded_collet: &mut
         // The spindle holds this tool's collet: the operator fitted it by hand. Recording it means
         // a later ATC change writes an `S` only when the shank really differs from the one held.
         *loaded_collet = tool.shank.and_then(|shank| style.machine.collet_for(shank));
-        em.spindle_on(tool.rpm(), style.dwell_word, style.dwell_s);
         return Ok(());
     }
     // The rack's own label, not a diameter and a shape word: this comment is read at the changer,
@@ -750,7 +765,6 @@ fn tool_change(em: &mut Emitter, style: &Style, tool: &Tool, loaded_collet: &mut
         *loaded_collet = wanted;
         em.push(format!("M6 T{slot}"));
         if is_rotary { em.forget_xy_at_park(); } else { em.forget_xy(); }
-        em.spindle_on(tool.rpm(), style.dwell_word, style.dwell_s);
         return Ok(());
     }
     let operand = match (*loaded_collet, wanted) {
@@ -762,7 +776,6 @@ fn tool_change(em: &mut Emitter, style: &Style, tool: &Tool, loaded_collet: &mut
     // The spindle holds this tool's collet once the change has run; a tool whose shank is
     // unknown leaves the collet unknown, so the next change cannot claim it already matches.
     *loaded_collet = wanted;
-    em.spindle_on(tool.rpm(), style.dwell_word, style.dwell_s);
     Ok(())
 }
 

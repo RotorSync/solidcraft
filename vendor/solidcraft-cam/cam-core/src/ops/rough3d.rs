@@ -329,7 +329,7 @@ pub fn plan(req: &Rough3DRequest<'_>) -> Result<(Operation, Rough3DReport)> {
         // `req.depth`. A positive number here reads as "a pocket 0.05 mm deep" and collapses every
         // level onto the crate's 0.05 mm floor: the 7.8 mm relief below came out at 156 levels and
         // eleven hours of cut instead of two levels and twenty minutes.
-        None => adaptive::adaptive_axial_depth(tool, req.floor, settings.stepdown),
+        None => adaptive::adaptive_axial_depth(tool, req.floor, 0.0),
     };
     // **The deepest level is the floor plus the allowance, not the floor.** The last cut may not be
     // lower than the material the finishing pass is owed: a level planned at the floor would take
@@ -422,13 +422,8 @@ pub fn plan(req: &Rough3DRequest<'_>) -> Result<(Operation, Rough3DReport)> {
 /// Split out so a test can hold one level's path against its own `z`, which is the invariant the
 /// merged operation must not lose: **no move of a level feeds below that level.**
 fn level_path(req: &Rough3DRequest<'_>, region: &Region, above: f64, z: f64) -> Result<Operation> {
-    // **Exactly one axial pass.** `adaptive` splits its own depth into passes of `axial_depth`, so
-    // the number that makes it take this level in one cut is the level's whole depth from the
-    // surface the pass starts at: with `axial = above − z` the planner would step from the stock's
-    // own top again and cut this level in several bites of its own choosing. `reach.surface` is
-    // still the level above — that is what tells the planner what material stands over this cut —
-    // but the step is not left to it.
-    let axial = (z - req.from).abs().max(1e-6);
+    // The preceding slice is the surface for this single pass.
+    let axial = (above - z).max(1e-6);
     let settings = Settings { stepdown: axial, ..req.settings };
     let mut asked = AdaptiveRequest::new(req.id.trim(), req.tool, settings, region, z);
     asked.radial_stock = req.stock_to_leave;
@@ -444,7 +439,7 @@ fn level_path(req: &Rough3DRequest<'_>, region: &Region, above: f64, z: f64) -> 
         clearance: req.clearance,
         bottom: f64::NEG_INFINITY,
     };
-    adaptive::plan(&asked)
+    adaptive::plan_slice(&asked)
 }
 
 /// Material in `region` that the cutter's disc cannot touch, mm², given where its centre may go.
@@ -890,7 +885,7 @@ mod tests {
         let settings = Settings::default();
         let mut req = Rough3DRequest::new("rule", &tool, settings, &map, -20.0);
         req.axial_depth = None;
-        let want = adaptive::adaptive_axial_depth(&tool, -20.0, settings.stepdown);
+        let want = adaptive::adaptive_axial_depth(&tool, -20.0, 0.0);
         assert!(
             (want - 2.0 * tool.diameter).abs() < 1e-9,
             "the crate's rule for a 3.175 mm cutter is 2 × D: {want}"

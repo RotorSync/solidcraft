@@ -305,3 +305,25 @@ fn wave9_spindle_restores_once_and_dwells_in_the_dialect() {
         assert!(words.iter().all(|w| w.1.as_deref() == Some(dwell)));
     }
 }
+
+#[test]
+fn wave11_first_speed_is_the_only_start_after_change() {
+    let mut job = load(include_str!("fixtures/square20.json")).unwrap();
+    job.operations.truncate(1);
+    job.operations[0].settings.rpm = Some(8150.0);
+    let file = CarveraPost::new().render(&job).unwrap();
+    let words = words_in(&file);
+    let starts: Vec<_> = words
+        .into_iter()
+        .filter(|(w, _)| w.starts_with("M3 "))
+        .collect();
+    assert_eq!(starts, vec![("M3 S8150".into(), Some("G4 S3".into()))]);
+    assert_eq!(
+        plan_of(&job)
+            .iter()
+            .filter(|w| w.on)
+            .map(|w| w.rpm)
+            .collect::<Vec<_>>(),
+        vec![8150.]
+    );
+}

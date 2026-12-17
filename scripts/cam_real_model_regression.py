@@ -163,21 +163,26 @@ def run_cli(cli: str, steps: list[dict], timeout: int) -> tuple[list[dict], floa
 
 
 def assert_no_safety_failures(name: str, verify: dict) -> dict:
-    gouges = verify.get("gouges", 0)
-    clr = verify.get("clearance_cells", 0)
-    obs = verify.get("obstacle_moves", 0)
-    below = verify.get("below_table_moves", 0)
-    if gouges or clr or obs or below:
-        raise AssertionError(
-            f"{name}: safety violation in cam.verify: gouges={gouges}, clearance_cells={clr}, obstacle_moves={obs}, below_table={below}"
-        )
+    # Current CLI reports the swept-volume counts under "checked". Missing
+    # counters must never turn an incompatible response into a safety pass.
+    checked = verify.get("checked")
+    if not isinstance(checked, dict):
+        raise AssertionError(f"{name}: cam.verify did not report checked counters")
+    keys = ("gouge_moves", "gouge_cells", "clearance_moves", "clearance_cells",
+            "fixture_moves", "obstacle_moves", "below_table_moves")
+    bad = {k: checked.get(k) for k in keys if type(checked.get(k)) is not int or checked[k] != 0}
+    # Also refuse any conflicting top-level counts from an older bridge.
+    bad.update({f"verify.{k}": verify[k] for k in (*keys, "gouges") if verify.get(k)})
+    if bad:
+        raise AssertionError(f"{name}: nonzero or missing cam.verify safety counts: {bad}")
     return {
         "verdict": verify.get("verdict"),
         "failures": verify.get("failures"),
         "warnings": verify.get("warnings"),
-        "gouges": gouges,
-        "clr": clr,
-        "obs": obs,
+        "gouges": checked["gouge_moves"],
+        "clr": checked["clearance_cells"],
+        "fixtures": checked["fixture_moves"],
+        "obs": checked["obstacle_moves"],
     }
 
 
@@ -202,6 +207,9 @@ def run_pw10_plug(cli: str, models_dir: pathlib.Path, timeout: int) -> dict:
         info = assert_no_safety_failures("pw10-plug", ver)
         if ver.get("verdict") != "OK" or ver.get("failures", 1) != 0:
             raise AssertionError(f"pw10-plug verify failed: {info}")
+        rb = res[-1].get("readback", {})
+        if rb.get("round_trip") is not True or rb.get("same_findings") is not True or rb.get("faults") != []:
+            raise AssertionError(f"pw10-plug readback failed: {rb}")
         sz = pathlib.Path(nc_path).stat().st_size
         if sz < 50_000:
             raise AssertionError(f"pw10-plug exported G-code unexpectedly small: {sz} bytes")

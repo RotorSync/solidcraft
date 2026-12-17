@@ -620,7 +620,8 @@ pub(super) fn prepare_add(
              for several at once",
         ));
     }
-    let op = q.op.trim().to_ascii_lowercase();
+    let mut op = q.op.trim().to_ascii_lowercase();
+    let raster = pocket_strategy(cmd, &mut op, q.strategy.as_deref())?;
     if !matches!(
         op.as_str(),
         "face"
@@ -802,6 +803,8 @@ pub(super) fn prepare_add(
         power_feed: None,
         thermal_cut: None,
         ramp_angle: q.ramp_angle,
+        raster,
+        efficient_links: true,
         blocks,
         tabs: q.tabs.as_ref().map(|t| solidcraft_doc::cam::CamTabs {
             count: t.count,
@@ -946,7 +949,12 @@ pub(super) fn prepare_spec(
     }
     let stock = if job.is_rotary() {
         // Authoritative execution-order prefix replay (never credits future setups > spec.setup).
-        super::job::replay_rotary_prefix(s, job, prior_slice, spec.setup, true, cmd)
+        if spec.op == "rest" && spec.member_faces.is_empty() {
+            let carried = super::job::replay_rotary_prefix(s, job, prior_slice, spec.setup, false, cmd);
+            crate::cmd::cam_rest::swept_prefix(job, spec.setup, &carried, prior_slice)
+        } else {
+            super::job::replay_rotary_prefix(s, job, prior_slice, spec.setup, true, cmd)
+        }
     } else {
         let mut st = if spec.setup == 0 {
             StockModel::blank_of(job, job.setup.index_of(0))
@@ -1055,6 +1063,9 @@ pub(super) fn toolpath_remove(s: &mut Session, p: &Value) -> Result<Value> {
         let removed = trimmed.operations.remove(position);
         trimmed.placement.remove(&removed.id);
         trimmed.setup = next_setup;
+        // The former penultimate operation now owns the final retract.
+        // Reuse the rebuild's exit policy even on this fast removal path.
+        super::job::join_flat_operations(&mut trimmed);
         trimmed
     };
     super::job::invalidate_from_setup(&mut updated, removed_setup);
@@ -1335,6 +1346,7 @@ pub(super) fn toolpath_set(s: &mut Session, p: &Value) -> Result<Value> {
             || q.smart_seam.is_some()
             || q.finish_leads.is_some()
             || q.overlap.is_some()
+            || q.strategy.is_some()
             || q.ramp_angle.is_some()
             || q.blocks.is_some()
             || q.clear_blocks
@@ -1420,6 +1432,7 @@ pub(super) fn toolpath_set(s: &mut Session, p: &Value) -> Result<Value> {
         && q.smart_seam.is_none()
         && q.finish_leads.is_none()
         && q.overlap.is_none()
+        && q.strategy.is_none()
         && q.ramp_angle.is_none()
         && q.blocks.is_none()
         && !q.clear_blocks
@@ -1587,6 +1600,13 @@ pub(super) fn toolpath_set(s: &mut Session, p: &Value) -> Result<Value> {
     // trace follows; the entry, the leads, the overlap and the ramp angle replace the words it had.
     if let Some(path) = &q.path {
         setup.operations[position].path = path_pieces(CMD, path, s, &frame)?;
+    }
+    if let Some(strategy) = q.strategy.as_deref() {
+        let row = &mut setup.operations[position];
+        row.raster = pocket_strategy(CMD, &mut row.op, Some(strategy))?;
+        if row.op == "adaptive" {
+            row.corner_feed = true;
+        }
     }
     if let Some(word) = q.entry.as_deref() {
         setup.operations[position].entry = entry_word_of(CMD, Some(word))?;
@@ -1803,4 +1823,18 @@ fn cut_refresh(setup: &mut solidcraft_doc::cam::CamSetup, tools: &[JobTool], pos
         "kept": kept,
         "moved": moved,
     }))
+}
+
+fn pocket_strategy(cmd: &'static str, op: &mut String, strategy: Option<&str>) -> Result<bool> {
+    let Some(word) = strategy else { return Ok(false) };
+    if !matches!(op.as_str(), "pocket" | "adaptive") {
+        return Err(bad(cmd, "strategy requires a pocket or adaptive operation"));
+    }
+    match word {
+        "adaptive" => *op = "adaptive".into(),
+        "offset" | "raster" => *op = "pocket".into(),
+        "auto" => {}
+        _ => return Err(bad(cmd, "strategy must be auto, offset, raster or adaptive")),
+    }
+    Ok(word == "raster")
 }

@@ -848,6 +848,9 @@ pub struct CamToolpathSetParams {
     /// The angle a ramp entry descends at, degrees.
     #[serde(default)]
     pub ramp_angle: Option<f64>,
+    /// Pocket clearing strategy (auto, offset, raster or adaptive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
     /// The literal blocks spliced into this operation's program, replacing the ones it had;
     /// `clear_blocks` drops every one of them.
     #[serde(default)]
@@ -1352,6 +1355,9 @@ pub struct CamAddParams {
     /// has rather than refusing a short one.
     #[serde(default)]
     pub ramp_angle: Option<f64>,
+    /// Pocket clearing strategy (auto, offset, raster or adaptive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
     /// Literal blocks spliced into the program at this operation: `[{"when": "start", "lines":
     /// ["M491", "(probe the setter)", "G4 P1"]}]`.
     ///
@@ -2589,6 +2595,9 @@ pub struct CamOpView {
     /// The angle a ramp entry descends at, degrees. Absent when the engine's own angle is used.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ramp_angle: Option<f64>,
+    /// Pocket clearing strategy (auto, offset, raster or adaptive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
     /// The literal blocks this operation splices into the program, in the order it writes them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub blocks: Vec<String>,

@@ -1599,3 +1599,14 @@ fn wave8_cylinder_rows_match_per_cell_rays_after_aligned_carry() {
         }
     }
 }
+
+#[test]
+fn wave11_rest_borrows_the_carried_rotary_stock() {
+    use crate::cmd::cam_rest::rest_stock;
+    let s = four_indexes();
+    let job = s.cam.as_ref().unwrap();
+    let carried = crate::cmd::cam::start_stock(&s, job, 1, "cam.plan").unwrap();
+    assert!(rest_stock(job, 1, None).is_err());
+    let stock = rest_stock(job, 1, Some(&carried)).unwrap();
+    assert!(std::ptr::eq(stock.as_ref(), &carried));
+}

@@ -313,6 +313,18 @@ impl Rest {
     }
 }
 
+pub(crate) fn rest_stock<'a>(
+    job: &crate::cmd::cam::CamJob,
+    setup: u8,
+    live: Option<&'a StockModel>,
+) -> std::result::Result<std::borrow::Cow<'a, StockModel>, String> {
+    use std::borrow::Cow;
+    if job.is_rotary() {
+        return live.map(Cow::Borrowed).ok_or_else(|| "rotary rest machining needs carried in-process stock".to_string());
+    }
+    Ok(Cow::Owned(in_process_stock(job, setup, &starting_stock(job, setup)?)))
+}
+
 /// **The stock a setup starts from, swept the way a rest pass has to read it.**
 ///
 /// Setup a starts on the blank. A later setup starts on the block the setup before it left,
@@ -321,15 +333,16 @@ impl Rest {
 /// *target*; this one sweeps the planned *moves*, because a rest pass asks what the cutter really
 /// left, and the corner a disc could not enter is inside the target and outside the sweep.
 ///
-/// An **index** is not a flip: the fourth axis presents another side of the blank, and each index
-/// is read off its own section rather than from the block the index before left, so a rest pass at
-/// an index is planned against that index's blank.
+/// A rotary setup must use the projected in-process stock from the job rebuild.
 ///
 /// `Err` when the block cannot be carried at all (a third setup, or a placement that is not a
 /// flip). Falling back to the blank would cut air where the far side took the material and ram it
 /// where the far side left more than the blank, and both look like a working program.
 pub(crate) fn starting_stock(job: &crate::cmd::cam::CamJob, setup: u8) -> std::result::Result<StockModel, String> {
-    if setup == 0 || job.is_rotary() {
+    if job.is_rotary() {
+        return Err("rotary rest machining needs carried in-process stock".into());
+    }
+    if setup == 0 {
         return Ok(StockModel::blank_of(job, job.setup.index_of(usize::from(setup))));
     }
     let mut stock = StockModel::blank_of(job, job.setup.index_of(0));
@@ -372,11 +385,14 @@ pub(crate) fn starting_stock(job: &crate::cmd::cam::CamJob, setup: u8) -> std::r
 /// enter is inside the region and outside the sweep. Sweeping the planned moves is what the
 /// simulator and `cam.verify` do, so a rest pass derived here and checked there are one reading.
 pub fn in_process_stock(job: &crate::cmd::cam::CamJob, setup: u8, blank: &StockModel) -> StockModel {
+    swept_prefix(job, setup, blank, &job.setup.operations)
+}
+
+pub(crate) fn swept_prefix(job: &crate::cmd::cam::CamJob, setup: u8, blank: &StockModel, specs: &[solidcraft_doc::cam::CamOperation]) -> StockModel {
     let mut stock = blank.clone();
-    let specs = &job.setup.operations;
     for operation in &job.operations {
         let built = specs.iter().find(|s| s.id == operation.id);
-        if built.is_some_and(|s| s.setup != setup) {
+        if built.is_none_or(|s| s.setup != setup) {
             continue;
         }
         let Some(place) = job.placement.get(&operation.id) else { continue };
@@ -891,24 +907,89 @@ fn descent_volume(stock: &StockModel, at: P2, radius: f64, from_z: f64, to_z: f6
 /// range this cuts. The descent is at the stroke's first point, which [`pencil_strokes`] chose as
 /// the end standing clear of the material — the plunge removes nothing and the flank does the work
 /// along the corner, which is the move an operator makes with a hand on the pendant.
+#[cfg(test)]
 pub fn stroke_segments(
     settings: &cam_core::tool::Settings,
     surface: f64,
     floor: f64,
     strokes: &[Stroke],
 ) -> Result<Vec<cam_core::model::Segment>, cam_core::error::Error> {
-    let mut path = cam_core::emit::PathBuilder::new(settings.clone(), -floor);
-    // A leftover can be an entire unswept strip. Respect the same live
-    // surface and axial limit as the ring path, including the final partial step.
-    for z in cam_core::ops::z_levels_from(surface, -floor, settings.stepdown)? {
-        for stroke in strokes {
-            let Some(first) = stroke.pts.first().copied() else { continue };
-            path.hop_to(first)?;
-            path.plunge_to(z)?;
-            path.feed_polyline(&stroke.pts, z)?;
-            path.lift_to_safe()?;
+    chain_strokes(settings, surface, floor, strokes, None, None)
+}
+
+pub(crate) fn chain_strokes(
+    settings: &cam_core::tool::Settings,
+    surface: f64,
+    floor: f64,
+    strokes: &[Stroke],
+    corridor: Option<(&StockModel, f64, &Region)>,
+    incoming: Option<P2>,
+) -> Result<Vec<cam_core::model::Segment>, cam_core::error::Error> {
+    let levels = cam_core::ops::z_levels_from(surface, -floor, settings.stepdown)?;
+    // Isolated short strokes can finish all their levels in one visit.
+    // Retrace the exact cleared polyline, then cut in the same direction
+    // at the next depth. Do not fit arcs across those return vertices.
+    let compact = levels.len() > 1 && corridor.is_some_and(|(_, r, _)| {
+        strokes.iter().all(|s| s.pts.len() <= 6 && s.length_mm <= 6. * r)
+    });
+    let mut path = cam_core::emit::PathBuilder::new(*settings, -floor).with_arc_fitting(!compact);
+    let inside = corridor.and_then(|(_, radius, limit)| limit.try_inflate(-radius - 0.005).ok());
+    let strokes: Vec<_> = strokes.iter().filter(|s| !s.pts.is_empty()).collect();
+    let starts: Vec<_> = strokes.iter().filter_map(|s| s.pts.first().copied()).collect();
+    for passes in levels.chunks(if compact { levels.len().max(1) } else { 1 }) {
+        let Some(&z) = passes.first() else { continue };
+        for i in cam_core::order::nearest_neighbour_order(path.xy().or(incoming), &starts) {
+            let Some(stroke) = strokes.get(i) else { continue };
+            let Some(&first) = stroke.pts.first() else { continue };
+            // The disc about the midpoint, expanded by half the link length,
+            // encloses the entire swept capsule including both endpoints.
+            let link = corridor.zip(path.position()).and_then(|((stock, radius, _), at)| {
+                let length = at.xy().dist(first);
+                if length > 6.0 * radius || (at.z - z).abs() > 1e-6 {
+                    return None;
+                }
+                let mid = at.xy().lerp(first, 0.5);
+                let top = stock.highest_surface_along(&[mid], radius + length / 2.0 + 0.01);
+                // Below zero the whole cutter must also stay inside the
+                // reference selection, even when the stock is already gone.
+                let within = inside.as_ref().is_some_and(|room| room.segment_inside(at.xy(), first, 0.01));
+                let h = (top + 0.5).max(if within { z } else { 0.5 });
+                (h < settings.safe_z && h - z < 0.7 * (settings.safe_z - z)).then_some((at.xy(), h))
+            });
+            if let Some((at, h)) = link {
+                path.feed(cam_core::geom::P3::at(at, h))?;
+                path.feed(cam_core::geom::P3::at(first, h))?;
+            } else {
+                path.hop_to(first)?;
+            }
+            if compact {
+                let mut rail: Vec<P2> = Vec::new();
+                for &pt in &stroke.pts {
+                    // Coalesce only collinear forward moves.
+                    if let [.., a, b] = rail.as_slice()
+                        && a.dist(*b) + b.dist(pt) - a.dist(pt) <= 1e-12
+                    {
+                        rail.pop();
+                    }
+                    rail.push(pt);
+                }
+                for (k, &depth) in passes.iter().enumerate() {
+                    path.plunge_to(depth)?;
+                    path.feed_polyline(&rail, depth)?;
+                    if k + 1 < passes.len() {
+                        for &pt in rail.iter().rev().skip(1) {
+                            path.feed(cam_core::geom::P3::at(pt, depth))?;
+                        }
+                    }
+                }
+            } else {
+                path.plunge_to(z)?;
+                path.feed_polyline(&stroke.pts, z)?;
+            }
         }
+        path.lift_to_safe()?;
     }
+    path.validate()?;
     Ok(path.into_segments())
 }
 
@@ -1362,7 +1443,7 @@ pub(crate) fn is_level_reference(spec: &solidcraft_doc::cam::CamOperation, other
         && other.member_faces == spec.member_faces
         && spec.reference_tool.is_some()
         && spec.reference_tool == other.tool
-        && matches!(other.op.as_str(), "pocket" | "rest")
+        && matches!(other.op.as_str(), "pocket" | "adaptive" | "rest")
         && spec.depth.zip(other.depth).is_some_and(|(a, b)| (a - b).abs() <= crate::cmd::cam::plan::FLOOR_EPS)
 }
 
@@ -1391,6 +1472,7 @@ pub fn derive(
     ref_slot: Option<i64>,
     threshold: f64,
     floor_wanted: Option<f64>,
+    live: Option<&StockModel>,
 ) -> std::result::Result<Rest, String> {
     let setup = spec.setup;
     // **The reference cutter**: the tool of the operation this pass finishes. A slot narrows it to a
@@ -1515,8 +1597,9 @@ pub fn derive(
     // block the far side left, read from this face — the same reading the setup sheet prints and
     // the plan's own stock model advances, so the rest region and the cut it is planned against
     // describe one block.
-    let blank = starting_stock(job, setup)?;
-    let stock = in_process_stock(job, setup, &blank);
+    // Rotary rebuilding already projected the earlier indexes and swept the
+    // rows on this index. Replaying those cuts against a blank loses the far side.
+    let stock = rest_stock(job, setup, live)?;
     // The cutter this pass runs with is what its leftover has to be grown by, so the planner is
     // given an area a disc of its own size can stand in.
     let tool_radius = job.tool_for(spec.tool).map_or(0.0, |t| t.tool.diameter / 2.0);

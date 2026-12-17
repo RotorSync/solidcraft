@@ -92,6 +92,9 @@ pub struct PocketRequest<'a> {
     /// and intersected with `region` avoids cutting air over already-cleared shelves while keeping
     /// the exact same safety boundary and stepdown invariant. An empty `Region` skips the Z level.
     pub level_regions: Vec<(f64, Region)>,
+    /// Proof of the predecessor's actual sweep at the requested floor.
+    pub cleared_floor: Option<Region>,
+    pub raster: bool,
 }
 
 impl<'a> PocketRequest<'a> {
@@ -121,6 +124,8 @@ impl<'a> PocketRequest<'a> {
             entry_at: None,
             open_edges: Vec::new(),
             level_regions: Vec::new(),
+            cleared_floor: None,
+            raster: false,
         }
     }
 }
@@ -354,6 +359,63 @@ const CENTRE_LOOP_MM: f64 = 0.05;
 /// Leftover smaller than this is not a column worth a pass, mm².
 const CLEANUP_FLOOR_MM2: f64 = 0.02;
 
+pub(super) fn open_boundary(
+    region: &Region,
+    edges: &[(P2, P2)],
+    tool_r: f64,
+) -> (Option<Region>, Option<(P2, P2)>) {
+    // If open boundary segments are specified (open-sided pocket / shelf), extend the clearing
+    // region strictly along each open edge's outward normal by `tool_r + 0.50 mm` so the cutter
+    // clears cleanly past the open edge without leaving corner ears or touching closed side walls,
+    // and compute an open-air descent point outside the open edge.
+    let (extended_region, open_air_entry): (Option<Region>, Option<(P2, P2)>) = if edges.is_empty()
+    {
+        (None, None)
+    } else {
+        let mut ext_reg = region.clone();
+        let mut air_pt: Option<(P2, P2)> = None;
+        let ext_dist = tool_r + 0.50;
+        for &(a, b) in edges {
+            let dx = b.x - a.x;
+            let dy = b.y - a.y;
+            let len = dx.hypot(dy);
+            if len <= 1e-6 {
+                continue;
+            }
+            let n1 = P2::new(-dy / len, dx / len);
+            let n2 = P2::new(dy / len, -dx / len);
+            let mid = P2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+            let probe = P2::new(mid.x + n1.x * 0.05, mid.y + n1.y * 0.05);
+            let outward = if !region.contains(probe) { n1 } else { n2 };
+            // Extend strictly along `outward` (zero sideways overhang past closed side walls),
+            // and pull slightly inward (`0.05 mm`) on the seam so Clipper unions cleanly.
+            let a_in = P2::new(a.x - outward.x * 0.05, a.y - outward.y * 0.05);
+            let b_in = P2::new(b.x - outward.x * 0.05, b.y - outward.y * 0.05);
+            let a_out = P2::new(a.x + outward.x * ext_dist, a.y + outward.y * ext_dist);
+            let b_out = P2::new(b.x + outward.x * ext_dist, b.y + outward.y * ext_dist);
+            let pad = Region::new(vec![vec![a_in, b_in, b_out, a_out]]);
+            if let Ok(merged) = ext_reg.union(&pad) {
+                ext_reg = merged;
+            }
+            if air_pt.is_none() {
+                let descend = P2::new(
+                    mid.x + outward.x * (tool_r + 0.35),
+                    mid.y + outward.y * (tool_r + 0.35),
+                );
+                let lead_in = P2::new(mid.x + outward.x * 0.35, mid.y + outward.y * 0.35);
+                air_pt = Some((descend, lead_in));
+            }
+        }
+        (Some(ext_reg), air_pt)
+    };
+    let air = open_air_entry.filter(|(_, p)| {
+        extended_region
+            .as_ref()
+            .is_some_and(|r| r.inflate(-tool_r).contains(*p))
+    });
+    (extended_region, air)
+}
+
 pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
     let tool = req.tool;
     let settings = req.settings;
@@ -374,53 +436,8 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
     let tool_r = tool.radius();
     let stepover = settings.effective_stepover(tool);
 
-    // If open boundary segments are specified (open-sided pocket / shelf), extend the clearing
-    // region strictly along each open edge's outward normal by `tool_r + 0.50 mm` so the cutter
-    // clears cleanly past the open edge without leaving corner ears or touching closed side walls,
-    // and compute an open-air descent point outside the open edge.
-    let (extended_region, open_air_entry): (Option<Region>, Option<(P2, P2)>) =
-        if req.open_edges.is_empty() {
-            (None, None)
-        } else {
-            let mut ext_reg = req.region.clone();
-            let mut air_pt: Option<(P2, P2)> = None;
-            let ext_dist = tool_r + 0.50;
-            for &(a, b) in &req.open_edges {
-                let dx = b.x - a.x;
-                let dy = b.y - a.y;
-                let len = dx.hypot(dy);
-                if len <= 1e-6 {
-                    continue;
-                }
-                let n1 = P2::new(-dy / len, dx / len);
-                let n2 = P2::new(dy / len, -dx / len);
-                let mid = P2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
-                let probe = P2::new(mid.x + n1.x * 0.05, mid.y + n1.y * 0.05);
-                let outward = if !req.region.contains(probe) { n1 } else { n2 };
-                // Extend strictly along `outward` (zero sideways overhang past closed side walls),
-                // and pull slightly inward (`0.05 mm`) on the seam so Clipper unions cleanly.
-                let a_in = P2::new(a.x - outward.x * 0.05, a.y - outward.y * 0.05);
-                let b_in = P2::new(b.x - outward.x * 0.05, b.y - outward.y * 0.05);
-                let a_out = P2::new(a.x + outward.x * ext_dist, a.y + outward.y * ext_dist);
-                let b_out = P2::new(b.x + outward.x * ext_dist, b.y + outward.y * ext_dist);
-                let pad = Region::new(vec![vec![a_in, b_in, b_out, a_out]]);
-                if let Ok(merged) = ext_reg.union(&pad) {
-                    ext_reg = merged;
-                }
-                if air_pt.is_none() {
-                    let descend = P2::new(
-                        mid.x + outward.x * (tool_r + 0.35),
-                        mid.y + outward.y * (tool_r + 0.35),
-                    );
-                    let lead_in = P2::new(
-                        mid.x + outward.x * 0.45,
-                        mid.y + outward.y * 0.45,
-                    );
-                    air_pt = Some((descend, lead_in));
-                }
-            }
-            (Some(ext_reg), air_pt)
-        };
+    let (extended_region, open_air_entry) =
+        open_boundary(req.region, &req.open_edges, tool_r + req.radial_stock);
     let work_region = extended_region.as_ref().unwrap_or(req.region);
 
     // Where the cutter centre may travel: the pocket eroded by the cutter radius (plus
@@ -433,7 +450,11 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
         )));
     }
 
-    let offsets = ring_offsets(work_region, tool_r, req.radial_stock, stepover);
+    let offsets = if req.raster || req.cleared_floor.is_some() {
+        vec![tool_r + req.radial_stock]
+    } else {
+        ring_offsets(work_region, tool_r, req.radial_stock, stepover)
+    };
     if offsets.is_empty() {
         return Err(Error::geometry(format!(
             "{}: no cutting rings were generated",
@@ -467,7 +488,16 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
     // concentric rings and NEVER runs residual cusp dots ahead of the main rings into solid stock.
     let first = swept_bands(&main_rings, tool_r);
     let leftover = first.as_ref().and_then(|swept| work_region.difference(swept).ok()).unwrap_or_else(Region::empty);
-    let cleanup = cleanup_rings(&leftover, &allowed, tool_r, req.radial_stock, stepover);
+    let cleanup = if req.raster {
+        Vec::new()
+    } else {
+        // Keep unswept corners where the smaller cutter can reach them.
+        let remaining = match &req.cleared_floor {
+            Some(open) => leftover.difference(open)?,
+            None => leftover,
+        };
+        cleanup_rings(&remaining, &allowed, tool_r, req.radial_stock, stepover)
+    };
     if main_rings.is_empty() && cleanup.is_empty() {
         return Err(Error::geometry(format!(
             "{}: every cutting ring turned out empty",
@@ -506,11 +536,11 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
         0.0
     };
     let levels = z_levels_from(start_z, req.depth, settings.stepdown)?;
-    let mut b = PathBuilder::new(settings, req.depth).with_arc_fitting(req.arcs);
+    let mut b = PathBuilder::new(settings, req.depth).with_arc_fitting(req.arcs && !req.raster);
     b.retract()?;
 
     let mut plan: Option<EntryPlan> = None;
-    let mut loop_ramp_entry = false;
+    let mut loop_ramp_entry = req.cleared_floor.is_some() && req.entry == EntryMode::Auto;
     let mut cut_to = start_z;
     let mut report = DirectionReport::new(&req.policy);
 
@@ -724,9 +754,9 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
 
         for (pos, &ri) in main_order.iter().enumerate() {
             if let Some(ring) = main_rings.get(ri) {
-                // First ring entering uncut stock (without an open-air edge) or single-ring narrow
-                // pocket slots full-width (`ae / D = 1.0`); subsequent offset rings cut at `stepover`.
-                let ring_is_opening = pos == 0 && open_air_entry.is_none();
+                // An exterior entry proves only the approach is clear. The
+                // first ring can still slot at full width along closed walls.
+                let ring_is_opening = pos == 0;
                 cut_loops(
                     &mut b,
                     &allowed,
@@ -747,6 +777,10 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
                 )?;
             }
         }
+        if req.raster {
+            b.set_feed(Some(feed_step.min(settings.feed)));
+            raster_interior(&mut b, &allowed, *z, stepover.min(tool_r))?;
+        }
         cut_cleanup_rings(
             &mut b,
             &allowed,
@@ -760,7 +794,7 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
             &mut report,
             work_region,
             tool_r,
-            main_rings.is_empty() && open_air_entry.is_none(),
+            main_rings.is_empty(),
             feed_slot,
             feed_step,
             max_cleanup_stay_down,
@@ -977,7 +1011,15 @@ pub(crate) fn ramp_into_closed_loop(
     z_to: f64,
     ramp_angle_deg: f64,
 ) -> Result<()> {
-    ramp_with_schedule(b,closed,z_from,z_to,ramp_angle_deg,None)
+    // Both adaptive re-entry paths share the pocket's twenty-lap limit.
+    // Do not let the scheduler shorten a required ramp or replace it with a plunge.
+    if ramp_angle_deg < 0.5 || !fits_loop_ramp(closed, z_from - z_to, ramp_angle_deg) {
+        return Err(Error::geometry(format!(
+            "adaptive hop cannot ramp {:.3} mm at {ramp_angle_deg} degrees in 20 laps. Reduce the stepdown",
+            z_from - z_to
+        )));
+    }
+    ramp_with_schedule(b, closed, z_from, z_to, ramp_angle_deg, None)
 }
 
 /// Cut the sloping laps and then exactly the distance left above the floor.
@@ -1159,8 +1201,10 @@ fn cut_loop(
     }
     closed.push(start);
 
+    // A return to the same XY on a deeper wall lap still needs a ramp.
     let mut hopped = false;
     match b.xy() {
+        _ if b.position().is_some_and(|p| p.z > z + 1e-6) => hopped = true,
         Some(at) if at.dist(start) <= 1e-6 => {}
         Some(at) => {
             if at.dist(start) <= max_stay_down && link_inside(allowed, at, start) {
@@ -1176,6 +1220,16 @@ fn cut_loop(
         .map(|(left, r, min)| super::corner::Schedule::new(&closed, left, r, base, Some(min)))
         .filter(super::corner::Schedule::active);
     if hopped {
+        // A short change of seam on successive laps can stay on the
+        // previous plane. Feed through the inset and start the next ramp
+        // there, even when the new start is the same point.
+        if let Some(at) = b.position().filter(|p| (p.z - cut_to).abs() <= 1e-6) {
+            if at.xy().dist(start) <= max_stay_down.min(0.25)
+                && link_inside(allowed, at.xy(), start)
+            {
+                b.feed(P3::at(start, cut_to))?;
+            }
+        }
         b.reenter(start, cut_to)?;
         if !hop.pinned_plunge && cut_to > z + 1e-6 {
             if fits_loop_ramp(&closed, cut_to - z, ramp_angle_deg) {
@@ -1247,6 +1301,41 @@ mod tests {
         }
         out.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         out
+    }
+
+    #[test]
+    fn wave11_open_edge_first_ring_uses_slot_feed_on_closed_walls() {
+        let tool = six_mm_flat();
+        let area = square(30.);
+        let mut req = PocketRequest::new("edge", &tool, Settings::default(), &area, -1.);
+        req.open_edges.push((P2::new(-15., -15.), P2::new(15., -15.)));
+        req.arcs = false;
+        let op = plan(&req).unwrap();
+        assert!(op.segments.iter().find(|s| s.to()[2] < 0.).unwrap().to()[1] < -18.);
+        // The far side of the first ring is 15 - 3 = 12 mm from centre.
+        let far: Vec<_> = op.segments.windows(2).filter(|w| {
+            w[0].to()[1] == 12. && w[1].to()[1] == 12. && w[0].to()[0] != w[1].to()[0]
+        }).collect();
+        assert!(!far.is_empty());
+        assert!(far.iter().all(|w| matches!(w[1], Segment::Feed { feed, .. } if feed == 560.)));
+        assert!(op.segments.iter().any(|s| matches!(s, Segment::Feed { feed, to, .. }
+            if *feed > 560. && to[2] == -1. && to[1].abs() < 11. && to[0].abs() < 11.)));
+    }
+
+    #[test]
+    fn wave11_wall_only_avoids_the_open_floor() {
+        let tool = six_mm_flat();
+        let area = square(48.);
+        let mut req = PocketRequest::new("finish", &tool, Settings::default(), &area, -1.);
+        let full = plan(&req).unwrap();
+        req.cleared_floor = Some(square(47.));
+        let wall = plan(&req).unwrap();
+        assert!(wall.segments.len() * 2 < full.segments.len());
+        assert!(wall
+            .segments
+            .iter()
+            .filter(|s| s.is_cut())
+            .all(|s| s.to()[0].abs().max(s.to()[1].abs()) > 20.));
     }
 
     #[test]
@@ -1948,4 +2037,50 @@ mod tests {
         assert!(slow > 0);
     }
 
+}
+
+/// Even-odd scan conversion of the eroded region. Each interval begins
+/// and ends on a wall just traced at this depth. An island or a neck can
+/// split a row, so only join when the entire link fits inside the inset.
+fn raster_interior(b: &mut PathBuilder, area: &Region, z: f64, pitch: f64) -> Result<()> {
+    let Some(bb) = area.bounds() else {
+        return Ok(());
+    };
+    let n = (bb.height() / pitch).ceil() as usize;
+    if n > 100_000 {
+        return Err(Error::config("too many raster rows"));
+    }
+    let mut reverse = false;
+    for row in 1..n {
+        let y = bb.min.y + bb.height() * row as f64 / n as f64;
+        let mut xs = Vec::new();
+        for lp in area.loops() {
+            for (&a, &q) in lp.iter().zip(lp.iter().cycle().skip(1)) {
+                if (a.y > y) != (q.y > y) {
+                    xs.push(a.x + (q.x - a.x) * (y - a.y) / (q.y - a.y));
+                }
+            }
+        }
+        xs.sort_by(f64::total_cmp);
+        if xs.len() % 2 != 0 {
+            return Err(Error::geometry("unpaired raster boundary"));
+        }
+        if reverse {
+            xs.reverse();
+        }
+        for pair in xs.chunks_exact(2) {
+            let (a, c) = (P2::new(pair[0], y), P2::new(pair[1], y));
+            if a.dist(c) < 1e-6 {
+                continue;
+            }
+            if b.xy().is_some_and(|at| link_inside(area, at, a)) {
+                b.feed(P3::at(a, z))?;
+            } else {
+                b.reenter(a, z)?;
+            }
+            b.feed(P3::at(c, z))?;
+        }
+        reverse = !reverse;
+    }
+    Ok(())
 }

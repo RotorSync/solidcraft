@@ -87,6 +87,52 @@ pub struct EntryRequest<'a> {
     pub towards: Option<P2>,
 }
 
+/// Seed a connected cutter-centre component, including its islands.
+/// A requested plunge never overrides the adaptive material policy.
+pub(crate) fn adaptive_seed(
+    allowed: &Region,
+    radius: f64,
+    stepdown: f64,
+    mode: EntryMode,
+    angle: f64,
+    allow_plunge: bool,
+) -> Result<EntryPlan> {
+    if !allow_plunge && mode == EntryMode::Plunge {
+        return Err(Error::config(
+            "adaptive plunge is not allowed in this material",
+        ));
+    }
+    let (point, room) = allowed
+        .max_inscribed_point()
+        .ok_or_else(|| Error::geometry("no entry room"))?;
+    // Supply the true wall clearance to the entry solver. The solver
+    // checks each candidate circle and ramp against the original component.
+    let half = room + radius;
+    let delta = P2::new(half, half);
+    let gauge = Region::rect(crate::geom::Bounds::new(point - delta, point + delta));
+    let ep = plan(&EntryRequest {
+        region: &gauge,
+        allowed,
+        tool_radius: radius,
+        stepdown,
+        ramp_angle_deg: angle,
+        mode,
+        allow_plunge,
+        towards: None,
+    })?;
+    if !allowed.contains(ep.point)
+        || (ep.mode == EntryMode::Ramp
+            && !allowed.segment_inside(
+                ep.point,
+                ep.point + ep.ramp_direction * ep.ramp_length,
+                0.01,
+            ))
+    {
+        return Err(Error::geometry("entry crosses an island"));
+    }
+    Ok(ep)
+}
+
 /// Decide how to enter. Returns an error rather than silently plunging when nothing fits.
 pub fn plan(req: &EntryRequest<'_>) -> Result<EntryPlan> {
     if !req.stepdown.is_finite() || req.stepdown < 0.001 {

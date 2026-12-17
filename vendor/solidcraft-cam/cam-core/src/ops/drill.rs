@@ -57,6 +57,8 @@ pub struct DrillRequest<'a> {
     /// What the stock already is where this operation cuts: the surface it starts at and the
     /// room its shank has beside the wall. [`Reach::default`] is the pristine blank.
     pub reach: Reach,
+    /// End of the previous operation in this setup, when known.
+    pub incoming: Option<P2>,
 }
 
 impl<'a> DrillRequest<'a> {
@@ -76,6 +78,7 @@ impl<'a> DrillRequest<'a> {
             peck: None,
             peck_mode: PeckMode::default(),
             reach: Reach::default(),
+            incoming: None,
         }
     }
 }
@@ -113,7 +116,8 @@ pub fn plan(req: &DrillRequest<'_>) -> Result<Operation> {
 
     let holes = dedupe(req.holes, 1e-3);
     // Nearest-neighbour from the first hole, so the drill does not tour the plate.
-    let order = order::nearest_neighbour_order(holes.first().copied(), &holes);
+    let order =
+        order::nearest_neighbour_order(req.incoming.or_else(|| holes.first().copied()), &holes);
 
     let mut b = PathBuilder::new(settings, req.depth).with_arc_fitting(false);
     b.retract()?;
@@ -150,8 +154,17 @@ fn drill_one(
         // Single plunge: straight to depth at the plunge rate.
         return b.feed_to(P3::at(centre, depth), plunge);
     };
+    if (-depth / step).ceil() > 100_000.0 {
+        return Err(Error::config("too many pecks".to_string()));
+    }
     let mut z = 0.0_f64;
     loop {
+        // Only the preceding peck proves this column. Resume plunge at
+        // least 0.5 mm above its bottom, even after a chip-break lift.
+        let approach = z + 0.5;
+        if z < 0.0 && b.z_or_safe() > approach + 0.1 && b.settings().feed > plunge {
+            b.air_reenter_to(P3::at(centre, approach))?;
+        }
         let next = (z - step).max(depth);
         b.feed_to(P3::at(centre, next), plunge)?;
         if next <= depth + 1e-9 {
@@ -219,7 +232,15 @@ mod tests {
         let feeds: Vec<[f64; 3]> = op
             .segments
             .iter()
-            .filter(|s| s.is_cut())
+            .filter(|s| {
+                matches!(
+                    s,
+                    Segment::Feed {
+                        air_reentry: false,
+                        ..
+                    }
+                )
+            })
             .map(Segment::to)
             .collect();
         // Three pecks per hole, four holes.
@@ -233,6 +254,31 @@ mod tests {
                 assert!(to[2] >= settings.safe_z - 1e-9, "rapid at z={}", to[2]);
             }
         }
+    }
+
+    #[test]
+    fn wave11_peck_returns_in_air_from_the_nearest_hole() {
+        let tool = drill_tool();
+        let h = holes();
+        let mut req = DrillRequest::new("pecks", &tool, Settings::default(), &h, -9.);
+        req.incoming = Some(h[2]);
+        req.peck = Some(3.);
+        let op = plan(&req).unwrap();
+        let air: Vec<_> = op
+            .segments
+            .iter()
+            .filter_map(|s| match s {
+                Segment::Feed {
+                    to,
+                    feed,
+                    air_reentry: true,
+                } if *feed > req.settings.plunge => Some(*to),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(air.len(), 8);
+        assert_eq!(air[0], [20., 20., -2.5]);
+        assert_eq!(air[1][2], -5.5);
     }
 
     #[test]

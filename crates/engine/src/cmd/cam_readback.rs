@@ -147,6 +147,8 @@ pub struct Readback {
     pub tool_changes: Vec<Said>,
     // (motion boundary, number of prior spindle words, slot) for each completed M6.
     changes: Vec<(usize, usize, i64)>,
+    // An in-file probe invalidates the assumption of a pre-fitted cutter.
+    probe_preamble: bool,
     /// Every 4th-axis word.
     pub indexes: Vec<IndexWord>,
     /// The spindle words, at the move index each takes effect before.
@@ -262,6 +264,7 @@ pub fn read_for_post(text: &str, post: &str) -> Readback {
     let mut pos = Pos::default();
     let mut rate: Option<f64> = None;
     let mut slot = 0_i64;
+    let mut needs_cutter = false;
     let mut parked = false;
     let mut last_word: Option<usize> = None;
     for (i, raw) in text.lines().enumerate() {
@@ -377,7 +380,14 @@ pub fn read_for_post(text: &str, post: &str) -> Readback {
         }
         // Carvera drops the wireless probe before loading the first cutter.
         let preamble = !grbl && rb.spindle.is_empty() && rb.moves.is_empty();
+        if !grbl && ((change && tool == Some(-1.0)) || words.iter().any(|w| w.letter == 'M' && near(w.num, 493.2))) {
+            rb.probe_preamble |= preamble;
+            needs_cutter = true;
+        }
         if change && let Some(t) = tool && !(preamble && t == -1.0) {
+            if t > 0.0 && t.fract() == 0.0 && !spindle_on {
+                needs_cutter = false;
+            }
             let n = slot_number(t);
             if !rb.slots.contains(&n) {
                 rb.slots.push(n);
@@ -403,6 +413,9 @@ pub fn read_for_post(text: &str, post: &str) -> Readback {
         {
             spindle_on = true;
             clockwise = prev.word.clockwise;
+        }
+        if spindle_on && needs_cutter {
+            rb.forbidden.push(Said { line, what: "spindle start after probing requires a cutter load (M6 T…)".into() });
         }
         if spindle_on || spindle_off {
             let word = SpindleWord {
@@ -658,7 +671,12 @@ pub fn round_trip(post: &Posted, rb: &Readback) -> Trip {
         // `tool.hand_loaded` is the only statement about it the check can have, so it asks for no
         // load it cannot see and says nothing it cannot prove.
         let slot = match post.doc.tools.iter().find(|t| t.id == op.tool) {
-            Some(t) if t.hand_loaded => None,
+            Some(t) if t.hand_loaded => {
+                if oi == 0 && rb.probe_preamble {
+                    trip.faults.push("in-file probing displaced the hand-loaded first cutter".into());
+                }
+                None
+            }
             _ => slot,
         };
         // A tool change lifts to the clearance before it changes anything, and says so with `M6`.

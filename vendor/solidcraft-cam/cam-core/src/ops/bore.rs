@@ -70,6 +70,9 @@ pub struct BoreRequest<'a> {
     /// What the stock already is where this operation cuts: the surface it starts at and the
     /// room its shank has beside the wall. [`Reach::default`] is the pristine blank.
     pub reach: Reach,
+    /// End of the previous operation in this setup, when known.
+    pub incoming: Option<P2>,
+    pub fast_return: bool,
 }
 
 impl<'a> BoreRequest<'a> {
@@ -94,6 +97,8 @@ impl<'a> BoreRequest<'a> {
             material: String::new(),
             policy: DirectionPolicy::default(),
             reach: Reach::default(),
+            incoming: None,
+            fast_return: true,
         }
     }
 }
@@ -178,7 +183,7 @@ pub fn plan(req: &BoreRequest<'_>) -> Result<Operation> {
     } else {
         z_levels_from(start_z, req.depth, settings.stepdown)?
     };
-    let order = order_permutation(&holes);
+    let order = order_permutation(&holes, req.incoming);
 
     let mut b = PathBuilder::new(settings, req.depth).with_arc_fitting(true);
     b.retract()?;
@@ -206,9 +211,9 @@ pub fn plan(req: &BoreRequest<'_>) -> Result<Operation> {
 }
 
 /// Nearest-neighbour from the first hole, so the cutter does not tour the plate.
-fn order_permutation(holes: &[Hole]) -> Vec<usize> {
+fn order_permutation(holes: &[Hole], incoming: Option<P2>) -> Vec<usize> {
     let points: Vec<P2> = holes.iter().map(|h| h.centre).collect();
-    nearest_neighbour_order(points.first().copied(), &points)
+    nearest_neighbour_order(incoming.or_else(|| points.first().copied()), &points)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -301,11 +306,8 @@ fn bore_one(
         let start_r = entry_plan.helix_radius.max(0.0);
         let radii = ring_radii(&req.id, start_r, rough_r, req.settings.stepover)?;
         let expand_radii: Vec<f64> = radii.iter().copied().filter(|&r| r > start_r + 1e-6).collect();
-        let safe_pilot_xy = if entry_plan.point.dist(hole.centre) <= tool_r {
-            hole.centre
-        } else {
-            entry_plan.point
-        };
+        let safe_pilot_xy = if req.fast_return { entry_plan.arrival() }
+            else if entry_plan.point.dist(hole.centre) <= tool_r { hole.centre } else { entry_plan.point };
 
         if entry_plan.mode == EntryMode::Helix {
             // Helical pilot clears the full central cylinder from `start_z` down to `req.depth`
@@ -342,7 +344,13 @@ fn bore_one(
                         b.set_feed(None);
                         let prev_z = levels[li - 1];
                         b.feed(crate::geom::P3::at(safe_pilot_xy, prev_z))?;
-                        b.feed_to(crate::geom::P3::at(safe_pilot_xy, z), req.settings.plunge)?;
+                        // The pilot's flat bottom turn swept this exact XY to full depth.
+                        let to = crate::geom::P3::at(safe_pilot_xy, z);
+                        if req.fast_return {
+                            b.air_reenter_to(to)?;
+                        } else {
+                            b.feed_to(to, req.settings.plunge)?;
+                        }
                     }
                     let mut prev_r = start_r;
                     let is_bottom = (z - req.depth).abs() <= 1e-6;
@@ -435,7 +443,12 @@ fn bore_one(
         for (li, z) in levels.iter().copied().enumerate() {
             if li > 0 {
                 b.feed(crate::geom::P3::at(hole.centre, levels[li - 1]))?;
-                b.feed_to(crate::geom::P3::at(hole.centre, z), req.settings.plunge)?;
+                let to = crate::geom::P3::at(hole.centre, z);
+                if req.fast_return && req.tool.is_flat() {
+                    b.air_reenter_to(to)?;
+                } else {
+                    b.feed_to(to, req.settings.plunge)?;
+                }
             }
             cut_ring(b, hole.centre, wall_r, z, clockwise)?;
             report.pass(*sense, std::f64::consts::TAU * wall_r);
@@ -538,6 +551,18 @@ mod tests {
             .filter(|p| (p[2] - upto_z).abs() < 1e-6)
             .map(|p| P2::new(p[0], p[1]).dist(centre))
             .fold(0.0_f64, f64::max)
+    }
+
+    #[test]
+    fn wave11_bore_reenters_the_exact_pilot_column() {
+        let tool = mill();
+        let holes = holes(12.);
+        let mut req = BoreRequest::new("bore", &tool, Settings::default(), &holes, -3.);
+        req.incoming = Some(holes[1].centre);
+        let op = plan(&req).unwrap();
+        assert!(op.segments[0].to()[0] > 20.);
+        assert!(op.segments.windows(2).any(|w|matches!(w[1],Segment::Feed{air_reentry:true,feed,..}
+            if feed>req.settings.plunge && w[0].to()[..2]==w[1].to()[..2] && w[1].to()[2]<w[0].to()[2])));
     }
 
     #[test]

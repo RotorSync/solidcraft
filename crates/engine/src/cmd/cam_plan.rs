@@ -1261,6 +1261,7 @@ fn adapt_pocket(job: &CamJob, op: &mut PlanOp) -> Option<f64> {
 fn planned_op(kind: &str) -> CamOperation {
     CamOperation {
         op: kind.to_owned(),
+        efficient_links: true,
         corner_feed: matches!(kind, "contour" | "pocket" | "rest"),
         smart_seam: kind == "contour",
         ..CamOperation::default()
@@ -1857,6 +1858,13 @@ fn bad(cmd: &'static str, msg: impl Into<String>) -> EngineError {
 fn plan_state(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "cam.plan";
     let q: CamPlanParams = parse(CMD, p)?;
+    if !matches!(q.strategy.as_deref(), None | Some("auto" | "offset" | "raster" | "adaptive")) {
+        return Err(bad(CMD, "strategy must be auto, offset, raster or adaptive"));
+    }
+    crate::cmd::cam::entry_word(CMD, q.entry.as_deref())?;
+    if q.ramp_angle.is_some_and(|v| !v.is_finite() || v <= 0. || v >= 90.) {
+        return Err(bad(CMD, "ramp_angle must be between zero and 90 degrees"));
+    }
     ensure_cam(s)?;
     // **A body whose own tessellation is broken is not planned on**, and refusing before the cache
     // is consulted means a proposal computed yesterday is never served under today's verdict: every
@@ -4722,7 +4730,6 @@ fn countersink_rows(
         let id = format!("plan-{}-chamfer", ops.len() + 1);
         let spec = CamOperation {
             id: id.clone(),
-            op: "drill".to_string(),
             tool: Some(tool.number),
             // **The mouth this row owns, named by its loop.** `cam.plan.accept` plans the row
             // again through `cam.toolpath.add`'s arm, and that arm picks its holes by
@@ -4734,7 +4741,7 @@ fn countersink_rows(
             hole_diameter: Some((2.0 * mouth_r * 1000.0).round() / 1000.0),
             depth: Some(stock_depth),
             setup: site,
-            ..CamOperation::default()
+            ..planned_op("drill")
         };
         // **The laps, in the words the operator checks them by** — the mouth's own ladder, read
         // from the same function the arm that posts the row reads it from.
@@ -5021,11 +5028,10 @@ fn engrave_grooves(
         let id = format!("plan-{}-engrave", ops.len() + 1);
         let spec = CamOperation {
             id: id.clone(),
-            op: "engrave".to_string(),
             tool: Some(cone.number),
             region: Some(CamRegion { loops: vec![ordinal], polygon: Vec::new(), sketch: None, column: false, silhouette: false }),
             width: Some(width),
-            ..CamOperation::default()
+            ..planned_op("engrave")
         };
         match measure(job, &spec, Some(&*stock), part_map, cmd) {
             Ok(m) => {
@@ -5315,11 +5321,10 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                 let id = format!("plan-{}-face", ops.len() + 1);
                 let mut spec = CamOperation {
                     id,
-                    op: "face".to_string(),
                     tool: Some(tool.number),
                     skim: Some(skim),
                     setup: site,
-                    ..CamOperation::default()
+                    ..planned_op("face")
                 };
                 let required_depth = (-bar_top + skim).abs();
                 // `job` inside `attempt()` is ALREADY the setup-local view from `plan_view_of`!
@@ -5555,6 +5560,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
         before,
         site,
         face_clamped_above_face,
+        q,
         cmd,
     );
 
@@ -5976,7 +5982,6 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                 let stated = index.is_none();
                 let probe = CamOperation {
                     id: format!("plan-{}-bore", ops.len() + 1),
-                    op: "bore".to_string(),
                     tool: Some(mill.number),
                     hole_diameter: if stated { None } else { Some((hole.diameter * 1000.0).round() / 1000.0) },
                     holes: if stated {
@@ -5989,7 +5994,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                     },
                     depth: Some(depth),
                     setup: site,
-                    ..CamOperation::default()
+                    ..planned_op("bore")
                 };
                 match measure(job, &probe, Some(&stock), part_map.as_ref(), cmd) {
                     Ok(m) => {
@@ -6092,7 +6097,6 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
         let id = format!("plan-{}-{}", ops.len() + 1, group.op);
         let mut spec = CamOperation {
             id: id.clone(),
-            op: group.op.to_string(),
             tool: Some(group.slot),
             // The size the operation filters by, to the micron: the hole is measured off a
             // triangulated arc and 2.4999999999999 in a proposal reads like a bug. A row that
@@ -6119,7 +6123,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                 Vec::new()
             },
             setup: site,
-            ..CamOperation::default()
+            ..planned_op(group.op)
         };
         let source = match pinned(job, &spec) {
             Some(slot) => {
@@ -6247,11 +6251,10 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
         // plan does not make the next plan ask for another bit for the same hole.
         let drill_spec = CamOperation {
             id: format!("plan-{}-drill", ops.len() + 1),
-            op: "drill".to_string(),
             hole_diameter: Some((hole.diameter * 1000.0).round() / 1000.0),
             depth: Some(through_depth(job.stock_envelope()[2], floor.depth, floor.through)),
             setup: site,
-            ..CamOperation::default()
+            ..planned_op("drill")
         };
         if state_of(job, &drill_spec) != "proposed" {
             continue;
@@ -6666,7 +6669,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                 break;
             }
             let spec = CamOperation { tool: Some(tool.number), ..probe.clone() };
-            match measure(job, &spec, Some(&stock), part_map.as_ref(), cmd) {
+            match measure(job, &rough_probe(q, tool, &spec), Some(&stock), part_map.as_ref(), cmd) {
                 Ok(m) => {
                     chosen = Some((tool.clone(), m));
                     break;
@@ -6848,7 +6851,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
         // (`stock_to_leave = None`, no finish row) instead of pairing positive allowance with
         // incompatible zero-allowance motion!
         let (stage, leave, finish, note, m) = if leave > 1e-9 {
-            match measure(job, &spec, Some(&stock), part_map.as_ref(), cmd) {
+            match measure(job, &rough_probe(q, &tool, &spec), Some(&stock), part_map.as_ref(), cmd) {
                 Ok(rough_m) => (stage, leave, finish, note, rough_m),
                 Err(why) => {
                     spec.cut.stock_to_leave = None;
@@ -7541,7 +7544,92 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
     // refuses would be a proposal nobody can post; this holds every row to the same model, and says
     // what the reduction cost (see [`hold_power`]).
     hold_power(job, &mut ops, &mut warnings);
-
+    let strategy = q.strategy.as_deref().unwrap_or("auto");
+    let explicit = strategy != "auto" || q.entry.is_some() || q.ramp_angle.is_some();
+    let heavy = |op: &PlanOp| {
+        !job.is_rotary()
+            && op.tool_source != "operator"
+            && job.tool_for(op.spec.tool).is_some_and(|t| !t.settings.pin_feed && t.auto_rates)
+            && op.spec.cut_typed.is_empty()
+            && op.spec.thermal_cut.is_none()
+            && op.passes >= 4
+            && op.area >= 8. * op.tool_diameter.powi(2)
+            && op.passes as f64 * op.stepdown >= 2. * op.tool_diameter
+    };
+    let candidate = |op: &PlanOp| {
+        op.state == "proposed" && op.spec.op == "pocket" && (if op.stage == "finish" { op.spec.after.is_some() } else { explicit || heavy(op) })
+    };
+    if let Some(last) = ops.iter().rposition(candidate) {
+        let mut live = held_stock.clone();
+        let mut preview = job.clone();
+        for op in &mut ops[..=last] {
+            if op.state != "proposed" {
+                continue;
+            }
+            if candidate(op) {
+                let finish = op.stage == "finish";
+                let mut trial = op.spec.clone();
+                if !finish {
+                    if let Some(entry) = &q.entry {
+                        trial.entry = entry.trim().to_ascii_lowercase();
+                    }
+                    trial.ramp_angle = q.ramp_angle.or(trial.ramp_angle);
+                    trial.raster = strategy == "raster";
+                }
+                // Price the conventional path from the same stock as the
+                // adaptive trial, including typed entries and estimated rows.
+                if finish || strategy != "adaptive" && (explicit || op.estimated) {
+                    let m = measure_on(s, &preview, &trial, Some(&live), site, cmd)?;
+                    install_measurement(op, trial.clone(), m);
+                }
+                if !finish && (strategy == "adaptive" || strategy == "auto" && heavy(op)) {
+                    trial.op = "adaptive".into();
+                    trial.corner_feed = true;
+                    let d = op.tool_diameter;
+                    let Some(tool) = job.tool_for(trial.tool) else { return Err(bad(cmd, "missing adaptive cutter")) };
+                    let rack = job.setup.tools.iter().find(|t| t.number == tool.number).unwrap_or(&job.setup.tool);
+                    let pinned = |field: &str| {
+                        job.setup.cut_typed.iter().any(|k| k == field)
+                            || rack.step_pins.as_ref().map_or(rack.cut.is_some(), |pins| pins.iter().any(|k| k == field))
+                    };
+                    let width = (d * cam_core::ops::adaptive::ENGAGEMENT_FRACTION).min(op.stepover).min(tool.settings.stepover);
+                    trial.cut.stepover = Some(width);
+                    // Use the verifier's power model at the compensated
+                    // feed. A pinned, thermally limited or unpriced cut
+                    // keeps its conventional material removal budget.
+                    let feed = cam_core::ops::engagement_feed(op.feed, width / d, &job.material).max(op.feed);
+                    let old_budget = op.stepdown * op.stepover * op.feed / (width * feed);
+                    let mut cap = old_budget;
+                    if heavy(op)
+                        && let Some(power) = cam_verify::power_of(&job.material, "adaptive", d, op.stepdown, width, feed, Some(job.machine.spindle.power_w))
+                    {
+                        cap = power.deepest_pass() * cam_verify::POWER_WARN_SHARE;
+                    }
+                    // Only an unpinned preset can be repriced for a deeper adaptive pass.
+                    let limit = if pinned("stepdown") {
+                        op.stepdown.min(tool.settings.stepdown)
+                    } else {
+                        cam_core::ops::adaptive::AXIAL_DEPTH_FACTOR * d
+                    };
+                    trial.cut.stepdown = Some(trial.cut.stepdown.unwrap_or(limit).min(limit).min(cap).min(job.stock.size[2]));
+                    match measure_on(s, &preview, &trial, Some(&live), site, cmd) {
+                        Ok(m) => {
+                            let good = m.coverage.as_ref().is_some_and(|a| a.keeps_its_claim() && a.fine_keeps_claim);
+                            if strategy == "adaptive" || good && m.seconds < op.est_seconds {
+                                install_measurement(op, trial, m);
+                            }
+                        }
+                        Err(err) if strategy == "adaptive" => return Err(err),
+                        Err(_) => {}
+                    }
+                }
+            }
+            take_target(&mut live, job, part_body, &op.target, &op.motion, op.tool_diameter, op.spec.tool);
+            if op.leave > 0. {
+                preview.setup.operations.push(CamOperation { setup: site, ..op.spec.clone() });
+            }
+        }
+    }
     Ok(Attempt { ops, skipped, levels, wants, warnings, stock_size, stock_from, base_stock, held_stock })
 }
 
@@ -7718,9 +7806,8 @@ fn propose_auto_deburr(
     let near_field = work_stock.near_surface_field();
     let near_cell = near_field.cell_size()[0].max(1e-6);
     let lookup = CamOperation {
-        op: "deburr".to_string(),
         setup: site,
-        ..CamOperation::default()
+        ..planned_op("deburr")
     };
     let elsewhere = crate::cmd::cam::plan::face_area_of(s, job, &lookup, cmd)?;
     let found = crate::cmd::cam::plan::auto_deburr_edges(
@@ -7905,11 +7992,10 @@ fn propose_auto_deburr(
 
     let mut spec = CamOperation {
         id: spec_id,
-        op: "deburr".to_string(),
         tool: Some(tool.number),
         width: Some(cfg.width),
         setup: site,
-        ..CamOperation::default()
+        ..planned_op("deburr")
     };
 
     let mut supported = Vec::with_capacity(candidates.len());
@@ -9768,7 +9854,7 @@ fn level_finish_row(
 fn stepped_mouth(ops: &[PlanOp], ring: &[P2]) -> bool {
     let mouth = Region::new(vec![ring.to_vec()]);
     ops.iter().any(|op| {
-        if op.spec.member_faces.is_empty() || op.spec.op != "pocket" {
+        if op.spec.member_faces.is_empty() || !matches!(op.spec.op.as_str(), "pocket" | "adaptive") {
             return false;
         }
         let Target::Level { planned, .. } = &op.target else { return false };
@@ -9893,6 +9979,7 @@ fn blank_levels(
     before: char,
     site: u8,
     include_job_face: bool,
+    q: &CamPlanParams,
     cmd: &'static str,
 ) {
     let state = s.world_state().ok();
@@ -10549,10 +10636,11 @@ fn blank_levels(
             let mut spec = CamOperation { tool: Some(tool.number), ..probe.clone() };
             spec.cut.stepover = step;
             let t_measure = std::time::Instant::now();
+            let trial = rough_probe(q, tool, &spec);
             let measured = if stepped {
-                measure_level(job, &spec, stock, face, &level_cleared, part.as_ref(), cmd)
+                measure_level(job, &trial, stock, face, &level_cleared, part.as_ref(), cmd)
             } else {
-                measure_on(s, job, &spec, Some(stock), site, cmd)
+                measure_on(s, job, &trial, Some(stock), site, cmd)
             };
             measure_ms += t_measure.elapsed().as_secs_f64() * 1000.0;
             measures += 1;
@@ -11182,14 +11270,13 @@ fn level_holes(
                 for mill in bore_candidates(job, hole.diameter) {
                     let probe = CamOperation {
                         id: format!("plan-{}-bore", ops.len() + wanted.len() + 1),
-                        op: "bore".to_string(),
                         face: Some(face.index as u64),
                         tool: Some(mill.number),
                         depth: Some(depth),
                         hole_diameter: Some((hole.diameter * 1000.0).round() / 1000.0),
                         // The setup, so the face resolves on the body this setup machines.
                         setup: site,
-                        ..CamOperation::default()
+                        ..planned_op("bore")
                     };
                     match measure_on(s, job, &probe, Some(stock), site, cmd) {
                         Ok(m) => {
@@ -11361,6 +11448,16 @@ pub(crate) fn deeper_cut_region(job_stock: [f64; 3], region: &Region, part: &cam
 ///
 /// `None` is "nothing to report": the region stands above the floor somewhere, or cannot be read.
 pub(crate) fn stock_open_below(_job_stock: [f64; 3], region: &Region, stock: &StockModel, floor_mm: f64) -> Option<Region> {
+    stock_open_at(region, stock, floor_mm, crate::cmd::cam_waste::AIR_TOL_MM)
+}
+
+/// A wall-only finish omits the floor entirely. The waste audit's air
+/// tolerance would discard a real finishing allowance on that floor.
+pub(crate) fn stock_open_for_finish(region: &Region, stock: &StockModel, floor_mm: f64) -> Option<Region> {
+    stock_open_at(region, stock, floor_mm, crate::cmd::cam_stock::GONE_MM)
+}
+
+fn stock_open_at(region: &Region, stock: &StockModel, floor_mm: f64, tolerance: f64) -> Option<Region> {
     if !floor_mm.is_finite() || floor_mm <= 0.0 {
         return None;
     }
@@ -11388,9 +11485,7 @@ pub(crate) fn stock_open_below(_job_stock: [f64; 3], region: &Region, stock: &St
     if j1 <= j0 {
         j1 = (j0 + 1).min(ny);
     }
-    // The tolerance is the audit's own "already removed": ground standing within a twentieth of a
-    // millimetre of the floor is the floor, and a pass over it removes nothing.
-    let floor = floor_mm - crate::cmd::cam_waste::AIR_TOL_MM;
+    let floor = floor_mm - tolerance;
     let inside = crate::cmd::cam::region_cell_mask(region, field, i0, i1, j0, j1);
     let mut mask = vec![false; nx * ny];
     let mut any = false;
@@ -12614,6 +12709,40 @@ fn measure(job: &CamJob, spec: &CamOperation, stock: Option<&StockModel>, part: 
     let (operation, placement) = plan_proposed(job, spec, stock, part, cmd)?;
     let tool = spec.tool.and_then(|n| job.tools.iter().find(|t| t.number == n));
     Ok(numbers_of(job, &operation, &placement, tool, map_cell_of(stock)))
+}
+
+/// Fit the requested entry and strategy during tool discovery too. A
+/// conventional pocket can fail to ramp onto a tiny offset even when an
+/// adaptive front reaches it directly. Keep the initial trial within the
+/// tool's ordinary depth limit until the final power and coverage pass.
+fn rough_probe(q: &CamPlanParams, tool: &JobTool, base: &CamOperation) -> CamOperation {
+    let mut trial = base.clone();
+    if let Some(entry) = &q.entry {
+        trial.entry = entry.trim().to_ascii_lowercase();
+    }
+    trial.ramp_angle = q.ramp_angle.or(trial.ramp_angle);
+    trial.raster = q.strategy.as_deref() == Some("raster");
+    if q.strategy.as_deref() == Some("adaptive") {
+        trial.op = "adaptive".into();
+        let width = cam_core::ops::adaptive::default_engagement(&tool.tool);
+        trial.cut.stepover = Some(width.min(base.cut.stepover.unwrap_or(tool.settings.stepover)));
+        trial.cut.stepdown = Some(base.cut.stepdown.unwrap_or(tool.settings.stepdown).min(base.depth.unwrap_or(f64::INFINITY)));
+    }
+    trial
+}
+
+fn install_measurement(op: &mut PlanOp, spec: CamOperation, m: Measured) {
+    op.spec = spec;
+    op.motion = m.motion;
+    op.coverage = m.coverage;
+    op.passes = m.levels;
+    op.estimated = false;
+    op.est_seconds = m.seconds;
+    op.stepover = m.settings.stepover;
+    op.stepdown = m.settings.stepdown;
+    op.feed = m.settings.feed;
+    op.plunge = m.settings.plunge;
+    op.rpm = m.settings.rpm.unwrap_or(op.rpm);
 }
 
 /// **The cell the plan's own map is drawn at, mm.** The claim a row is judged against is a region

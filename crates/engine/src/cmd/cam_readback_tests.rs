@@ -1073,3 +1073,26 @@ fn wave9_tool_change_dwell_cannot_satisfy_spindle_stop() {
     let trip = cam_readback::round_trip(&posted(&doc, false), &rb);
     assert!(trip.faults.iter().any(|f| f.contains("spindle timeline expected M5")), "{:?}", trip.faults);
 }
+
+#[test]
+fn wave11_probe_drop_invalidates_hand_loaded_first_cutter() {
+    let mut doc = document(false);
+    doc.rotary = Some(Default::default());
+    doc.operations[0].a = Some(0.);
+    let probe = cam_post::CarveraPost::default()
+        .with_probe(cam_post::ProbeStyle::InFile, cam_post::ProbeConfig::default());
+    let atc = probe.render(&doc).unwrap();
+    assert!(atc.contains("M6 T-1"));
+    doc.tools[0].hand_loaded = true;
+    assert!(probe.render(&doc).is_err());
+    let post = posted(&doc, false);
+    let normal = cam_readback::read(&posted_text(&doc, false));
+    assert!(cam_readback::round_trip(&post, &normal).ok());
+    // Reproduce the old file and a bare probe drop without registration.
+    for text in [atc.replacen("M6 T1", "", 1), format!("M6 T-1\n{}", posted_text(&doc, false))] {
+        let rb = cam_readback::read(&text);
+        assert!(rb.faults().iter().any(|f| f.what.contains("cutter load")));
+        let trip = cam_readback::round_trip(&post, &rb);
+        assert!(trip.faults.iter().any(|f| f.contains("hand-loaded")));
+    }
+}
