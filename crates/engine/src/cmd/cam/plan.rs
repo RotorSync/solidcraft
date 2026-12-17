@@ -1265,9 +1265,20 @@ fn deburr_rims(
                 }
                 ok
             };
-            if !fallback_ok && can_trim
-                && let Some(partial) = trim_measured_rim(job, spec, &e, tool, stock, width_mm, min_clear, is_hole)
-            {
+            let partial = if !fallback_ok && can_trim && e.closed && e.reachable {
+                let measured = material_left(&e.rim, is_hole);
+                let faces = elsewhere.into_iter().map(|a| (&a.loops, a.z))
+                    .chain((spec.setup == 0).then_some((&job.loops, job.face_z)));
+                let sources = faces.filter(|(_, z)| (*z - e.above).abs() <= 0.05)
+                    .flat_map(|(loops, _)| (0..loops.len()).filter_map(move |i| Some((loops.loop_at(i)?, loops.is_hole(i)))));
+                match matching_cad_run(&measured, sources, snap_tol) {
+                    Err(()) => None, // ambiguous parent or exhausted matching budget
+                    Ok(cad) => cad.and_then(|run| trim_cad_backed_rim(
+                        job, spec, &e, tool, stock, width_mm, min_clear, &measured, run, snap_tol,
+                    )).or_else(|| trim_measured_rim(job, spec, &e, tool, stock, width_mm, min_clear, is_hole)),
+                }
+            } else { None };
+            if let Some(partial) = partial {
                 trimmed.push((refined.len(), partial));
             } else if !fallback_ok {
                 let why = if snap_collapsed {
@@ -1710,7 +1721,7 @@ mod rim_cut_index_tests {
         field.depth[(field.ny / 2) * field.nx + field.nx / 2 + 16] = 0.0;
         let stock = StockModel::from_field(field);
         for z in [-1.2, -1.4, -1.675] {
-            let mut clear = span_clearance(&stock, &tool, &tabs, -1.0, z, 0.15);
+            let mut clear = span_clearance(&stock, &tool, &tabs, -1.0, z, 0.15, None);
             let mut check = |x| clear(P2::new(x, 0.0), 0.025, P2::new(x, 0.65), P2::new(0.0, -1.0));
             assert!(!check(0.0));
             assert!(!check(4.0));
@@ -1728,7 +1739,7 @@ mod rim_cut_index_tests {
             stock.cut_along(&pass(y), 0.45, 2.0);
         }
         let clear = |stock: &StockModel| {
-            span_clearance(stock, &tool, &[], 0.0, -0.675, 0.15)(
+            span_clearance(stock, &tool, &[], 0.0, -0.675, 0.15, None)(
                 P2::new(0.0, 0.35), 0.025, P2::new(0.0, 1.0), P2::new(0.0, -1.0),
             )
         };
@@ -1737,6 +1748,42 @@ mod rim_cut_index_tests {
         assert!(!clear(&stock));
         stock.cut_along(&pass(0.0), 0.25, 2.0);
         assert!(clear(&stock));
+    }
+
+    #[test]
+    fn cad_span_dense_circle_has_contiguous_offset_and_no_false_returns() {
+        let rim: Vec<_> = (0..1024).map(|i| P2::polar(5.5, -std::f64::consts::TAU * i as f64 / 1024.)).collect();
+        for i in 0..rim.len() {
+            let (a, b) = cad_chord(&rim, i, 0.65);
+            let (next, _) = cad_chord(&rim, (i + 1) % rim.len(), 0.65);
+            assert!(b.dist(next) < 1e-9);
+            assert!((a.norm() - 4.85).abs() < 0.0001);
+            assert!(cad_wall_clear(&rim, i, a.lerp(b, 0.5), 0.95));
+        }
+    }
+
+    #[test]
+    fn cad_span_rejects_competing_walls() {
+        let wall = [(-8., 1.), (8., 1.), (8., -1.), (-8., -1.)].map(P2::from);
+        let other = wall.map(|p| p + P2::new(0., 0.15));
+        let candidates = [(wall.as_slice(), true), (other.as_slice(), true)];
+        assert!(matching_cad_run(&wall, candidates.into_iter(), 0.375).is_err());
+    }
+
+    #[test]
+    fn cad_span_crest_cell_requires_swept_air_and_preserves_web() {
+        let mut stock = StockModel::blank([10., 10., 5.]);
+        let wall = Region::rect(cam_core::geom::Bounds::new(P2::new(-4., -2.), P2::new(4., 0.85)));
+        let pass = |y| [P2::new(-4., y), P2::new(4., y)];
+        let clear = |s: &StockModel, j: usize| s.cad_air_clear(j * 20 + 10, &wall, true, 0., 0.825);
+        assert!(!clear(&stock, 11));
+        stock.cut_along(&pass(0.4), 0.45, 2.);
+        assert!(clear(&stock, 11));
+        // A second trace leaves 0.10 mm of uncut stock below the first.
+        stock.cut_along(&pass(-0.6), 0.45, 2.);
+        assert!(!clear(&stock, 9));
+        stock.cut_along(&pass(-0.1), 0.25, 2.);
+        assert!(clear(&stock, 9));
     }
 
     #[test]
@@ -2543,9 +2590,221 @@ fn certified_span(
     true
 }
 
+// Traverse both boundaries with the material on the left. The inside of a C-shaped
+// face can correspond to a pocket even though the parent itself is an outer loop.
+fn material_left(rim: &[P2], hole: bool) -> Vec<P2> {
+    let mut pts = rim.to_vec();
+    if (rim_area(rim) > 0.0) == hole {
+        pts.reverse();
+    }
+    pts
+}
+
+fn rim_pairs(rim: &[P2]) -> impl Iterator<Item = (P2, P2)> + '_ {
+    rim.iter().copied().zip(rim.iter().copied().cycle().skip(1))
+}
+
+// Staircase edges may be 45 degrees off the wall. This is only an identity
+// test. Physical contact is always proved separately on the CAD coordinates.
+fn corresponds(p: P2, dir: P2, other: &[P2], tol: f64) -> bool {
+    rim_pairs(other).any(|(a, b)| point_to_seg_dist_2d(p, a, b) <= tol && dir.dot((b - a).unit()) >= 0.5)
+}
+
+// Length weighted in both directions. Exclude the long unmatched return round
+// the back of a C, but count short missing notches as skipped boundary.
+fn matched_lengths(src: &[P2], dst: &[P2], tol: f64, budget: &mut usize) -> Option<(f64, f64)> {
+    let (mut total, mut matched, mut gap, mut longest, mut first) = (0., 0., 0_f64, 0_f64, None);
+    for (a, b) in rim_pairs(src) {
+        let len = a.dist(b);
+        let n = (len / 0.1).ceil() as usize;
+        *budget = budget.checked_sub(n.checked_mul(dst.len())?)?;
+        for k in 0..n {
+            let ds = len / n as f64;
+            total += ds;
+            if corresponds(a.lerp(b, (k as f64 + 0.5) / n as f64), (b - a).unit(), dst, tol) {
+                matched += ds;
+                first.get_or_insert(gap);
+                longest = longest.max(gap);
+                gap = 0.;
+            } else {
+                gap += ds;
+            }
+        }
+    }
+    longest = longest.max(gap + first.unwrap_or(0.));
+    Some((matched, if longest > 2.0 { total - longest } else { total }))
+}
+
+struct CadRun {
+    rim: Vec<P2>,
+    hole: bool,
+    length: f64,
+}
+
+fn matching_cad_run<'a>(measured: &[P2], sources: impl Iterator<Item = (&'a [P2], bool)>, tol: f64) -> std::result::Result<Option<CadRun>, ()> {
+    let mut budget = 20_000_000;
+    let mut found: Option<CadRun> = None;
+    for (src, hole) in sources {
+        if src.len() < 3 {
+            continue;
+        }
+        if src.len() > budget {
+            return Err(());
+        }
+        let rim = material_left(src, hole);
+        let (back, _) = matched_lengths(measured, &rim, tol, &mut budget).ok_or(())?;
+        if back < rim_length(measured) * 0.60 {
+            continue;
+        }
+        let (forward, length) = matched_lengths(&rim, measured, tol, &mut budget).ok_or(())?;
+        if forward < length * 0.75 || forward < 2.0 {
+            continue;
+        }
+        if let Some(old) = &found {
+            // Only identical cyclic walks (including the named job face
+            // returned again by the setup resolver) describe one source.
+            if old.hole != hole
+                || old.rim.len() != rim.len()
+                || !old
+                    .rim
+                    .iter()
+                    .position(|p| p.dist(rim[0]) < 1e-6)
+                    .is_some_and(|start| old.rim.iter().cycle().skip(start).zip(&rim).all(|(a, b)| a.dist(*b) < 1e-6))
+            {
+                return Err(());
+            }
+        } else {
+            found = Some(CadRun { rim, hole, length });
+        }
+    }
+    Ok(found)
+}
+
+// Smooth offset joins intersect the two parallel supporting lines. Pair every
+// vertex with its original contact, so an arc never jumps to another branch.
+// A sharp vertex ends the local wall and never gets a connecting corner fan.
+fn cad_chord(rim: &[P2], i: usize, offset: f64) -> (P2, P2) {
+    let n = rim.len();
+    let a = rim[i];
+    let b = rim[(i + 1) % n];
+    let normal = -(b - a).unit().perp();
+    let join = |other: P2| {
+        let dot = normal.dot(other);
+        if dot >= 0.995 { (normal + other) * (offset / (1. + dot)) } else { normal * offset }
+    };
+    (a + join(-(a - rim[(i + n - 1) % n]).unit().perp()), b + join(-(rim[(i + 2) % n] - b).unit().perp()))
+}
+
+// Ignore only adjacent, smoothly continuing facets of this same wall.
+// The first sharp return or reversal and all nonlocal segments stay obstacles.
+fn cad_wall_clear(rim: &[P2], i: usize, p: P2, reach: f64) -> bool {
+    let n = rim.len();
+    let dir = |j: usize| (rim[(j + 1) % n] - rim[j]).unit();
+    let local = |step: usize| {
+        let mut j = i;
+        for count in 1..n {
+            let k = (j + step) % n;
+            if dir(j).dot(dir(k)) < 0.995 || dir(i).dot(dir(k)) < 0.90 {
+                return count - 1;
+            }
+            j = k;
+        }
+        n - 1
+    };
+    let before = local(n - 1);
+    let after = local(1);
+    (after + 1..n - before).all(|d| {
+        let j = (i + d) % n;
+        point_to_seg_dist_2d(p, rim[j], rim[(j + 1) % n]) >= reach
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trim_cad_backed_rim(
+    job: &CamJob,
+    spec: &solidcraft_doc::cam::CamOperation,
+    e: &crate::cmd::cam_edges::CutEdge,
+    tool: &cam_core::Tool,
+    stock: &StockModel,
+    width: f64,
+    clearance: f64,
+    measured: &[P2],
+    cad: CadRun,
+    tol: f64,
+) -> Option<TrimmedRim> {
+    const SUPPORT_MM: f64 = 0.08;
+    let rim = &cad.rim;
+    let prepared = cam_core::ops::deburr::offset_rims_for(tool, width, None, None, rim, cad.hole);
+    let [(_, depth, air_drop)] = prepared.as_slice() else { return None };
+    let margin = tool.half_width_at(*depth)? + clearance;
+    let offset = if tool.is_cone() { (margin - clearance - width * 0.5).max(0.) } else { 0. };
+    let z = e.above - depth;
+    if e.min_wall_mm < depth + clearance || z - clearance < e.max_floor_z {
+        return None;
+    }
+    let (gap, scale) = rim_support(job, spec.setup, rim, e.above, (depth + clearance).max(0.1), SUPPORT_MM)?;
+    let tabs = prior_tab_keepouts(job, spec);
+    let parent = Region::new(vec![rim.clone()]);
+    let mut clear = span_clearance(stock, tool, &tabs, e.above, z, clearance, Some((&parent, cad.hole)));
+    let mut runs = Vec::new();
+    let mut run = Vec::<(P2, P2)>::new();
+    let mut budget = 20_000_000usize / (rim.len() + measured.len());
+    let mut evaluated = 0;
+    for (i, (l, r)) in rim_pairs(rim).enumerate() {
+        let (a, b) = cad_chord(rim, i, offset);
+        // A reversed offset indicates a local cusp. Never shortcut it.
+        if (b - a).dot(r - l) <= 0.0 {
+            if !run.is_empty() {
+                runs.push(std::mem::take(&mut run));
+            }
+            continue;
+        }
+        let n = (a.dist(b).max(l.dist(r)) / 0.05).ceil() as usize;
+        budget = budget.checked_sub(n)?;
+        let dir = (r - l).unit();
+        for k in 0..n {
+            let pair = |j: usize| (a.lerp(b, j as f64 / n as f64), l.lerp(r, j as f64 / n as f64));
+            let (u, s) = pair(k);
+            let (v, t) = pair(k + 1);
+            let mid = u.lerp(v, 0.5);
+            let q = s.lerp(t, 0.5);
+            let h = u.dist(v) * 0.5;
+            let backing = q + dir.perp() * SUPPORT_MM;
+            let ok = (v - u).dot(dir) > 1e-9
+                && corresponds(q, dir, measured, tol)
+                && cad_wall_clear(rim, i, mid, margin + h)
+                && certified_span(&gap, scale, SUPPORT_MM, s, t, &mut evaluated)
+                // A sweep deep inside a void also has zero gap.
+                && stock.cad_backing_at(backing, -e.above)
+                && clear(mid, h, q, -dir.perp());
+            if evaluated > 2_000_000 {
+                return None;
+            }
+            if run.last().is_some_and(|(prev, contact)| !ok || prev.dist(u) > 1e-7 || contact.dist(s) > 1e-7) {
+                runs.push(std::mem::take(&mut run));
+            }
+            if ok {
+                if run.is_empty() {
+                    run.push((u, s));
+                }
+                run.push((v, t));
+            }
+        }
+    }
+    if !run.is_empty() {
+        runs.push(run);
+    }
+    let (paths, coverage) = trim_runs(runs, margin);
+    if paths.is_empty() {
+        return None;
+    }
+    Some(TrimmedRim { coverage, cad: Some(cad), motion: cam_core::ops::deburr::OpenSpans { depth: *depth, air_drop: *air_drop, paths } })
+}
+
 /// A closed edge retains its identity. Only these open portions of the arris
 /// are intended to receive a bevel. Centre paths are consumed by cam-core.
 struct TrimmedRim {
+    cad: Option<CadRun>,
     coverage: Vec<Vec<P2>>,
     motion: cam_core::ops::deburr::OpenSpans,
 }
@@ -2571,7 +2830,7 @@ fn trim_measured_rim(
     let z = e.above - depth;
     let (gap, scale) = rim_support(job, spec.setup, &e.rim, e.above, (depth + clearance).max(0.1), 0.08)?;
     let tabs = prior_tab_keepouts(job, spec);
-    let mut clear = span_clearance(stock, tool, &tabs, e.above, z, clearance);
+    let mut clear = span_clearance(stock, tool, &tabs, e.above, z, clearance, None);
     // Walk the actual offset polygon. Project short chords back onto their
     // source wall, rejecting corner fans or shortcuts with no unique contact.
     let rim = &e.rim;
@@ -2649,7 +2908,7 @@ fn trim_measured_rim(
     if paths.is_empty() {
         return None;
     }
-    Some(TrimmedRim { coverage, motion: OpenSpans { depth: *depth, air_drop: *air_drop, paths } })
+    Some(TrimmedRim { cad: None, coverage, motion: OpenSpans { depth: *depth, air_drop: *air_drop, paths } })
 }
 
 fn span_clearance<'a>(
@@ -2659,6 +2918,7 @@ fn span_clearance<'a>(
     above: f64,
     z: f64,
     clearance: f64,
+    cad: Option<(&'a Region, bool)>,
 ) -> impl FnMut(P2, f64, P2, P2) -> bool + 'a {
     use cam_core::ops::deburr::point_blocked_by_tab;
     let field = stock.field();
@@ -2691,7 +2951,11 @@ fn span_clearance<'a>(
                 // Allow the intended crest on the material side only. The
                 // parent wall and the prior sweep bound the sub-cell cut.
                 let behind = (q.x - contact.x) * air.x + (q.y - contact.y) * air.y;
-                if top > above + 1e-5 || behind > 1e-6 {
+                if let Some((parent, hole)) = cad {
+                    if *occupied.entry(idx).or_insert_with(|| !stock.cad_air_clear(idx, parent, hole, -above, clearance-z)) {
+                        return false;
+                    }
+                } else if top > above + 1e-5 || behind > 1e-6 {
                     if field.non_disc_intervals.contains_key(&idx) {
                         // Centre hits alone can hide a standing web between two traces.
                         // Credit only swept regions proven to cover the whole cell.
@@ -7579,9 +7843,10 @@ pub(crate) fn plan_or_empty_rest(
                     let cut: f64 = partial.coverage.iter().flat_map(|path| path.windows(2)).map(|w| w[0].dist(w[1])).sum();
                     notes.push(format!(
                         "{} — partial deburr, {} supported span{}, {cut:.1} mm cut, {:.1} mm skipped around unsupported sections",
-                        edge.id, partial.coverage.len(), if partial.coverage.len() == 1 { "" } else { "s" }, (edge.length - cut).max(0.0)
+                        edge.id, partial.coverage.len(), if partial.coverage.len() == 1 { "" } else { "s" }, (partial.cad.as_ref().map_or(edge.length, |c| c.length) - cut).max(0.0)
                     ));
                     deburr_coverage.insert(edge.id.clone(), crate::cmd::cam_edges::DeburrCoverage {
+                        cad_parent: partial.cad.map(|c| (c.rim, !c.hole)),
                         spans: partial.coverage,
                         depth: partial.motion.depth,
                     });

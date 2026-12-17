@@ -1541,6 +1541,137 @@ impl StockModel {
         (holes, caps)
     }
 
+    /// A conservative interval is only a possible survivor. For a bevel's
+    /// backing point, also rule out each physical cut, including subcell cuts.
+    pub(crate) fn cad_backing_at(&self, p: P2, crest: f64) -> bool {
+        use crate::cmd::cam_field::{CutPtClass, SweptCut};
+        let f = &self.field;
+        let depth = crest + 0.01; // just under the top, off the facing plane
+        if !(p.x.abs() < f.width * 0.5 && p.y.abs() < f.height * 0.5 && depth.is_finite())
+            || f.blank_section.is_some_and(|section| !section.contains_yz(p.y, depth))
+        {
+            return false;
+        }
+        let mut solid = false;
+        self.for_each_non_disc_cell_interval(self.cell(p.x, p.y), |lo, hi| solid |= lo < depth && depth < hi);
+        if !solid {
+            return false;
+        }
+        let survives = |c: &SweptCut, y: f64, d: f64| {
+            c.classify_3d_pt(p.x, y, d) == CutPtClass::Survives
+                || c.clip_idx.is_some_and(|i| f.clip_regions.get(i).is_some_and(|r| !region_contains_closed(r, P2::new(p.x, y))))
+        };
+        let source = |axis: f64, cos: f64, sin: f64| {
+            (p.y * cos + (depth - axis) * sin, axis + (depth - axis) * cos - p.y * sin)
+        };
+        !f.subcell_holes.iter().any(|&([x, y], r, lo, hi)| lo <= depth && depth <= hi && (p.x - x).hypot(p.y - y) <= r)
+            && !f.subcell_regions.iter().any(|(r, lo, hi)| *lo <= depth && depth <= *hi && region_contains_closed(r, p))
+            && f.subcell_capsules.iter().all(|c| survives(c, p.y, depth))
+            && f.oblique_cuts.iter().all(|o| {
+                let (y, d) = source(o.axis_depth, o.cos_d, o.sin_d);
+                survives(&o.cut, y, d)
+            })
+            && !f.oblique_regions.iter().any(|o| {
+                let (y, d) = source(o.axis_depth, o.cos_d, o.sin_d);
+                o.d_lo <= d && d <= o.d_hi && region_contains_closed(&o.region, P2::new(p.x, y))
+            })
+    }
+
+    /// Certify a superset of the cutter footprint in this cell. A cell which
+    /// straddles the crest need only be empty on its air side, but stock above
+    /// the crest is always an obstruction. Never infer clearance from centres.
+    pub(crate) fn cad_air_clear(&self, idx: usize, parent: &Region, hole: bool, crest: f64, depth: f64) -> bool {
+        let f = &self.field;
+        let [w, h] = f.cell_size();
+        let lo = P2::new((idx % f.nx) as f64 * w - f.width * 0.5, (idx / f.nx) as f64 * h - f.height * 0.5);
+        let hi = lo + P2::new(w, h);
+        let cell = Region::rect(cam_core::geom::Bounds::new(lo, hi));
+        if self.conservative_depth_at_cell(idx) < crest - 1e-5 && self.has_material_in_depth_range(&cell, 0., crest) {
+            return false;
+        }
+        let mut spans = Vec::new();
+        self.for_each_non_disc_cell_interval(idx, |a, b| {
+            if b.min(depth) > a + 1e-6 {
+                spans.push((a, b.min(depth)));
+            }
+        });
+        if spans.is_empty() {
+            return true;
+        }
+        let (holes, mut caps) = self.region_candidate_obstacles(&cell);
+        caps.extend(holes.into_iter().map(|(p, r, a, b)| (p, p, r, a, b, None)));
+        caps.retain(|&(_, _, _, a, b, _)| spans.iter().any(|&(u, v)| a < v && b > u));
+        let mut stack = vec![(lo, hi, 0)];
+        let mut work = 5_000_000usize;
+        let mut cuts = Vec::new();
+        while let Some((l, r, level)) = stack.pop() {
+            let Some(left) = work.checked_sub(caps.len() + 1) else { return false };
+            work = left;
+            let m = l.lerp(r, 0.5);
+            let half = m.dist(l);
+            let signed = parent.clearance(m) * if parent.contains(m) == hole { 1. } else { -1. };
+            if signed + half <= 0. {
+                continue;
+            }
+            let corners = [l, r, P2::new(l.x, r.y), P2::new(r.x, l.y)];
+            cuts.clear();
+            for &(a, b, rad, start, end, clip) in &caps {
+                if corners.iter().all(|&p| Self::point_seg_dist(p, a, b) <= rad)
+                    && clip.is_none_or(|i| f.clip_regions.get(i).is_some_and(|reg| region_strictly_covers_box_exact(reg, l.x, l.y, r.x, r.y)))
+                {
+                    cuts.push((start, end));
+                    if spans.iter().all(|&(u, v)| start <= u && end >= v) {
+                        break;
+                    }
+                }
+            }
+            let mut standing = false;
+            for &(a, b) in &spans {
+                Self::subtract_depth_cuts(a, b, &cuts, |_, _| standing = true);
+            }
+            if !standing {
+                continue;
+            }
+            if level == 7 {
+                // The physical crest can differ from the CAD chord by two
+                // sagittas (arc subdivision + guaranteed_cyl contraction).
+                // Require a single adjacent full-depth sweep including its
+                // clip, not just proximity to the drawing or a centre hit.
+                const CREST_MM: f64 = 0.015;
+                if signed + half > CREST_MM {
+                    return false;
+                }
+                let witnessed = caps.iter().any(|&(a, b, rad, start, end, clip)| {
+                    if start > crest + 1e-6 || end < depth {
+                        return false;
+                    }
+                    let a0 = P2::new(a[0], a[1]);
+                    let delta = P2::new(b[0], b[1]) - a0;
+                    let foot = a0 + delta * ((m - a0).dot(delta) / delta.dot(delta).max(1e-18)).clamp(0., 1.);
+                    let shift = (foot - m).unit() * CREST_MM;
+                    parent.contains(m + shift) == hole
+                        && corners.iter().all(|&p| Self::point_seg_dist(p + shift, a, b) <= rad)
+                        && clip.is_none_or(|i| {
+                            f.clip_regions
+                                .get(i)
+                                .is_some_and(|reg| region_strictly_covers_box_exact(reg, l.x + shift.x, l.y + shift.y, r.x + shift.x, r.y + shift.y))
+                        })
+                });
+                if !witnessed {
+                    return false;
+                }
+                continue;
+            }
+            stack.extend([
+                (l, m, level + 1),
+                (m, r, level + 1),
+                (P2::new(l.x, m.y), P2::new(m.x, r.y), level + 1),
+                (P2::new(m.x, l.y), P2::new(r.x, m.y), level + 1),
+            ]);
+        }
+        true
+    }
+
     /// R16-P0-04 & R17-P0-05: Conservative per-cell `(remaining_thickness, deepest_surviving_depth,
     /// overlaps_depth_range)` for cell `(i, j)` intersected with `region`.
     ///

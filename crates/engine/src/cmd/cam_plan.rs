@@ -16036,17 +16036,6 @@ mod cam_wave3 {
     // The swept tool history is the only evidence of both gaps.
     fn notched_slot() -> Session {
         let mut s = block();
-        s.execute("cam.job.create", &json!({"material":"cpvc","face_allowance":0.0,"stock":[40,20,8]})).unwrap();
-        s.execute(
-            "cam.tools.set",
-            &json!({"tools":[
-                {"number":1,"diameter":1.0,"shank":3.175,"flute_length":6.0,"overall_length":40.0,
-                 "rpm":14000,"feed":250,"plunge":80,"stepdown":1,"stepover":0.4},
-                {"number":2,"kind":"chamfer","diameter":3.0,"shank":3.175,"tip_angle":90,"tip_diameter":0.0,
-                 "flute_length":10,"overall_length":40,"rpm":14000,"feed":250,"plunge":80,"stepdown":0.08,"stepover":0.3}
-            ]}),
-        )
-        .unwrap();
         let points = [
             [-9.5, -0.5],
             [9.5, -0.5],
@@ -16060,9 +16049,148 @@ mod cam_wave3 {
             [-9.5, 0.5],
             [-9.5, -0.5],
         ];
+        cut_slot(&mut s, &points, 0.0);
+        s
+    }
+
+    fn cut_slot(s: &mut Session, points: &[[f64; 2]], tip: f64) {
+        s.execute("cam.job.create", &json!({"material":"cpvc","face_allowance":0.0,"stock":[40,20,8]})).unwrap();
+        s.execute(
+            "cam.tools.set",
+            &json!({"tools":[
+                {"number":1,"diameter":1.0,"shank":3.175,"flute_length":6.0,"overall_length":40.0,
+                 "rpm":14000,"feed":250,"plunge":80,"stepdown":1,"stepover":0.4},
+                {"number":2,"kind":"chamfer","diameter":3.0,"shank":3.175,"tip_angle":90,"tip_diameter":tip,
+                 "flute_length":10,"overall_length":40,"rpm":14000,"feed":250,"plunge":80,"stepdown":0.08,"stepover":0.3}
+            ]}),
+        )
+        .unwrap();
         let path: Vec<_> = points.windows(2).map(|w| json!({"kind":"line","from":w[0],"to":w[1]})).collect();
         s.execute("cam.toolpath.add", &json!({"op":"trace","id":"slot","tool":1,"depth":3,"side":"on","path":path})).unwrap();
+    }
+
+    fn cad_channel() -> Session {
+        channel_with_trace(0.65)
+    }
+
+    fn channel_with_trace(y: f64) -> Session {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
+        s.execute(
+            "sketch.line",
+            &json!({"points":[
+                [-15,-8],[15,-8],[15,8],[-15,8],[-15,1.15],[-2,1.15],[-2,1.6],[-1,1.6],[-1,1.15],
+                [10,1.15],[10,-1.15],[-1,-1.15],[-1,-1.6],[-2,-1.6],[-2,-1.15],[-15,-1.15],[-15,-8]
+            ]}),
+        )
+        .unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"distance":8,"body_name":"Channel"})).unwrap();
+        s.selection = vec![crate::Sel::Body { name: "Channel".into() }];
+        let points = [[-14., -0.65], [9.5, -0.65], [9.5, 0.], [-14., 0.], [-14., y], [9.5, y]];
+        cut_slot(&mut s, &points, 0.2);
         s
+    }
+
+    #[test]
+    fn cad_span_channel_leaves_both_uncut_notches() {
+        let mut s = cad_channel();
+        let (id, _) = plan_slot(&mut s);
+        s.execute("cam.plan.accept", &json!({})).unwrap();
+        let place = &s.cam.as_ref().unwrap().placement[&id];
+        let coverage = &place.deburr_coverage[&place.edges[0].id];
+        assert!(coverage.cad_parent.as_ref().unwrap().1);
+        assert_eq!(coverage.spans.len(), 4);
+        for span in &coverage.spans {
+            assert!(span.iter().all(|p| (p.y.abs() - 1.15).abs() < 1e-6));
+            assert!(span.iter().all(|p| p.x < -2.) || span.iter().all(|p| p.x > -1.));
+        }
+    }
+
+    #[test]
+    fn cad_span_accept_cache_and_reopen_match_preview() {
+        for cached in [true, false] {
+            let mut s = cad_channel();
+            let (id, motion) = plan_slot(&mut s);
+            let plan = s.cam_plan.as_mut().unwrap();
+            assert!(plan.prefix.is_some());
+            if !cached {
+                plan.prefix = None;
+            }
+            s.execute("cam.plan.accept", &json!({})).unwrap();
+            let job = s.cam.as_ref().unwrap();
+            let reopened = crate::cmd::cam::job::plan_setup(&s, &job.setup, None, "doc.open").unwrap();
+            for built in [job, &reopened] {
+                assert_eq!(motion, built.operations.iter().find(|o| o.id == id).unwrap().segments);
+                assert!(built.placement[&id].deburr_coverage.values().any(|c| c.cad_parent.is_some()));
+            }
+        }
+    }
+
+    #[test]
+    fn cad_span_rejects_crest_inside_cleared_void() {
+        // The Ø1 cutter reached Y=1.35, 0.20 beyond the upper CAD wall.
+        // Only the two spans along the intact lower wall may survive.
+        let mut s = channel_with_trace(0.85);
+        let (id, _) = plan_slot(&mut s);
+        s.execute("cam.plan.accept", &json!({})).unwrap();
+        let place = &s.cam.as_ref().unwrap().placement[&id];
+        let coverage = &place.deburr_coverage[&place.edges[0].id];
+        assert!(coverage.cad_parent.is_some());
+        assert_eq!(coverage.spans.len(), 2);
+        assert!(coverage.spans.iter().flatten().all(|p| (p.y + 1.15).abs() < 1e-6));
+    }
+
+    #[test]
+    fn cad_span_skipped_notch_silhouette_flank_gouge() {
+        use cam_core::model::Segment;
+        let mut s = cad_channel();
+        let (id, _) = plan_slot(&mut s);
+        s.execute("cam.plan.accept", &json!({})).unwrap();
+        let verify = |s: &mut Session| s.execute("cam.verify", &json!({"cell_mm":0.1})).unwrap();
+        assert_eq!(verify(&mut s)["checked"]["gouge_cells"], 0);
+
+        // At the Y=1.60 notch wall, the first solid centre is Y=1.65.
+        // A 90° cone with a 0.10 tip radius cuts 0.25-(0.25-0.10)=0.10
+        // there, zero at Y=1.75. Its axis stays in the opening.
+        let op = s.cam.as_mut().unwrap().operations.iter_mut().find(|op| op.id == id).unwrap();
+        op.segments.extend([
+            Segment::Rapid { to: [-1.6, 1.4, 5.0] },
+            Segment::Feed { to: [-1.6, 1.4, -0.25], feed: 80.0, air_reentry: false },
+            Segment::Feed { to: [-1.4, 1.4, -0.25], feed: 250.0, air_reentry: false },
+            Segment::Rapid { to: [-1.4, 1.4, 5.0] },
+        ]);
+        let bad = verify(&mut s);
+        assert!(bad["checked"]["gouge_cells"].as_u64().unwrap() > 0, "{bad}");
+    }
+
+    #[test]
+    fn cad_span_feed_crossing_skipped_notch_is_a_gouge() {
+        use cam_core::model::Segment;
+        let mut s = cad_channel();
+        let (id, _) = plan_slot(&mut s);
+        s.execute("cam.plan.accept", &json!({})).unwrap();
+        let verify = |s: &mut Session| s.execute("cam.verify", &json!({"cell_mm":0.1})).unwrap();
+        let clean = verify(&mut s);
+        assert_eq!(clean["checked"]["gouge_cells"], 0);
+        let place = &s.cam.as_ref().unwrap().placement[&id];
+        let edge = &place.edges[0];
+        let top = [[[-20., -10., 0.], [20., -10., 0.], [20., 10., 0.]], [[-20., -10., 0.], [20., 10., 0.], [-20., 10., 0.]]];
+        let (mut target, _) = cam_verify::Target::build(&top, [40., 20., 8.], 0.1).unwrap();
+        target.intend_bevel(0, Some(&place.deburr_coverage[&edge.id]), &edge.rim, false, 0., 0.15, 0.15,
+            cam_verify::Profile::Cone { tip_r: 0.1, cot: 1., radius: 1.5 });
+        assert!(target.intended_at(0, 4., 1.24).is_finite());
+        assert_eq!(target.intended_at(0, -1.5, 1.64), f64::NEG_INFINITY);
+        // The axis is in air over the notch, but the flank bites both shoulders.
+        let op = s.cam.as_mut().unwrap().operations.iter_mut().find(|o| o.id == id).unwrap();
+        op.segments.extend([
+            Segment::Rapid { to: [-2.3, 1.15, 5.] },
+            Segment::Feed { to: [-2.3, 1.15, -0.7], feed: 80., air_reentry: false },
+            Segment::Feed { to: [-0.7, 1.15, -0.7], feed: 250., air_reentry: false },
+            Segment::Rapid { to: [-0.7, 1.15, 5.] },
+        ]);
+        let bad = verify(&mut s);
+        assert!(bad["checked"]["gouge_cells"].as_u64().unwrap() > clean["checked"]["gouge_cells"].as_u64().unwrap());
     }
 
     fn plan_slot(s: &mut Session) -> (String, Vec<cam_core::model::Segment>) {
@@ -16147,6 +16275,7 @@ mod cam_wave3 {
         // endpoint cap. Its radius at the top is 0.80 mm. At y = 1.05,
         // x = 0.15 is under the flank while x = 0.55 remains untouched.
         let cap = crate::cmd::cam_edges::DeburrCoverage {
+            cad_parent: None,
             spans: vec![vec![P2::new(-2.0, 1.0), P2::new(0.0, 1.0)]],
             depth: 0.7,
         };

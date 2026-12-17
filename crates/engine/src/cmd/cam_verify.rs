@@ -20,7 +20,8 @@
 //!   (`through`): the pocket that went clean through the plate. That is not a gouge (the tool is
 //!   under the part, not in it) and not clearance either (the floor was meant to stay).
 //!
-//!   A gouge is claimed only where the cutter's **own axis** is over part material, a cell clear of
+//!   Except for CAD-backed partial bevels (checked also for unauthorized flank contact),
+//!   a gouge is claimed only where the cutter's **own axis** is over part material, a cell clear of
 //!   the part's silhouette. Where the part's wall stands the map places it to a cell at best, and a
 //!   contour passes within a cell of it on purpose: a tool clearing a part's outside would otherwise
 //!   be reported as 1.5 mm inside its wall at every move, which is a false alarm on the most common
@@ -1185,6 +1186,8 @@ pub struct Target {
     /// groove, a carve or a break leaves, cell by cell ([`Intent`]). Empty is a target nobody
     /// taught, and then every cut is judged against the part's own surface exactly as before.
     intent: Vec<Intent>,
+    /// A CAD-backed bevel has a known wall even when its axis runs in air.
+    cad_bevels: Vec<usize>,
 }
 
 impl Target {
@@ -1266,7 +1269,7 @@ impl Target {
         mark(&down, w, h, nx, ny, cw, ch, &mut present);
         enclose(&mut present, nx, ny);
         let cell = cw.max(ch);
-        Ok((Target { nx, ny, width: w, height: h, cw, ch, top, bottom, up_faces: up.len(), down_faces: down.len(), cell_mm: cell, plan_cell_mm: None, present, intent: Vec::new() }, note))
+        Ok((Target { nx, ny, width: w, height: h, cw, ch, top, bottom, up_faces: up.len(), down_faces: down.len(), cell_mm: cell, plan_cell_mm: None, present, intent: Vec::new(), cad_bevels: Vec::new() }, note))
     }
 
     /// State the cell the program being judged was **planned** against, mm: see
@@ -1594,6 +1597,12 @@ impl Target {
         wall_leg: f64,
         profile: Profile,
     ) {
+        if coverage.is_some_and(|c| c.cad_parent.is_some()) && !self.cad_bevels.contains(&op) {
+            self.cad_bevels.push(op);
+        }
+        // The measured identity may be a pocket on the inside of an outer C.
+        let (rim, material_inside) = coverage.and_then(|c| c.cad_parent.as_ref())
+            .map_or((rim, material_inside), |(parent, inside)| (parent.as_slice(), *inside));
         if rim.len() < 3 || !(top_leg.is_finite() && top_leg > 0.0) || !(wall_leg.is_finite() && wall_leg > 0.0) || !above.is_finite() {
             return;
         }
@@ -4956,6 +4965,7 @@ fn verify_with_sweep(
         // A cell is judged only where the disc covers it clear of its rim; see the module docs.
         let cover = (r - half).max(0.0);
         let cover2 = cover * cover;
+        let cad_bevel = target.is_some_and(|t| t.cad_bevels.contains(&m.op));
         let shank_r = tool.map_or(r, |t| t.shank_radius.max(r));
         let flute = tool.and_then(|t| t.flute_length);
         let (from, to) = (m.from, m.to);
@@ -5238,7 +5248,12 @@ fn verify_with_sweep(
                             // is vertical, its position is known to a cell, and a contour passes
                             // within a cell of it by design. That case is said in the reply's
                             // limits, not claimed as a gouge.
-                            let over = target.at(px, py).is_finite() && !target.edge_here(px, py);
+                            // A partial CAD bevel intentionally puts the axis in the opening.
+                            // A skipped notch has no declared bevel, even in the first
+                            // material cell beside air. Keep the silhouette allowance
+                            // only inside the independently authorized footprint.
+                            let over = (target.at(px, py).is_finite() && !target.edge_here(px, py))
+                                || (cad_bevel && (!target.edge_here(cx, cy) || !target.intended_at(m.op, cx, cy).is_finite()));
                             if reach_z < bz - GOUGE_TOL_MM {
                                 // Below the part's own underside: the cutter is clear of it, which
                                 // is what a through cut does to free the part. Counted, not found —

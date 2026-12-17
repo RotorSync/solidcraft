@@ -101,6 +101,8 @@ impl Rim {
 /// Runtime-only. The verifier reconstructs the flank independently of the moves.
 #[derive(Clone, Debug)]
 pub struct DeburrCoverage {
+    /// Closed CAD boundary and whether its interior is material.
+    pub cad_parent: Option<(Vec<P2>, bool)>,
     pub spans: Vec<Vec<P2>>,
     pub depth: f64,
 }

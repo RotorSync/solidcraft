@@ -2444,7 +2444,13 @@ pub(super) fn deburr_measured(
             // explicit hole/outer classification.
             let is_hole = matches!(e.material, crate::cmd::cam_edges::Material::Outside);
             let eval_edges: Vec<_> = if let Some(paths) = place.deburr_coverage.get(&e.id) {
-                paths.spans.iter().map(|path| e.open_span(path)).collect()
+                paths.spans.iter().map(|path| {
+                    let mut span = e.open_span(path);
+                    if let Some((_, inside)) = &paths.cad_parent {
+                        span.material = if *inside { crate::cmd::cam_edges::Material::Inside } else { crate::cmd::cam_edges::Material::Outside };
+                    }
+                    span
+                }).collect()
             } else if e.prior_cutter_radius.is_some() {
                 let rims = cam_core::ops::deburr::filleted_rims_for(&e.rim, is_hole, e.prior_cutter_radius);
                 if rims.is_empty() {
