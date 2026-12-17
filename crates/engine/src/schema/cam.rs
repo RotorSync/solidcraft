@@ -3187,10 +3187,51 @@ pub struct CamAirCutView {
     /// number a too-small lift is refused with, and the default a dry run with no number uses.
     pub minimum_lift_mm: f64,
 }
+/// Runtime measurements, keyed by mounted tool number. Never persisted in a design.
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CamFlexTool {
+    pub tool: i64,
+    pub stickout_mm: Option<f64>,
+    pub substrate: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct CamFlexPeak {
+    pub op: String,
+    /// Zero-based operation and move indices in the checked program.
+    pub op_index: usize,
+    pub setup: u8,
+    pub r#move: usize,
+    pub at: [f64; 3],
+    pub tool: i64,
+    pub stickout_mm: f64,
+    pub measured_stickout: bool,
+    pub substrate: String,
+    pub force_n: f64,
+    pub ap_mm: f64,
+    pub ae_mm: f64,
+    pub feed_per_tooth_mm: f64,
+    pub tool_um: f64,
+    /// Unavailable for a severed or unresolved unsupported workpiece.
+    pub part_um: Option<f64>,
+    pub total_um: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct CamFlex {
+    pub target_um: f64,
+    pub max_um: f64,
+    pub operations: Vec<CamFlexPeak>,
+}
+
 /// The parameters of `cam.verify`: the grid the program is judged on.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CamVerifyParams {
+    /// Optional tip-to-collet distances and substrates ("carbide" or "hss").
+    #[serde(default)]
+    pub flex_tools: Vec<CamFlexTool>,
     /// The cell size of the height field the check sweeps, mm (default 0.15, the simulator's own
     /// default). A finer cell resolves a gouge nearer a wall and costs cells.
     pub cell_mm: Option<f64>,
@@ -3573,6 +3614,8 @@ pub struct CamVerifyCounts {
 /// What `cam.verify` returns: the program's verdict and what it found.
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct CamVerifyResult {
+    /// Estimated lateral bending at the worst engaged window per operation, independent of limit.
+    pub flex: CamFlex,
     /// The worst **failure**, upper-cased: `GOUGE`, `MISSED_MATERIAL`, `COLLISION`,
     /// `RAPID_INTO_MATERIAL`, `BELOW_TABLE`, `THROUGH`, `EXCEEDS_FLUTE`, `SPINDLE`,
     /// `SPINDLE_SPEED`, `FEED_CEILING` — or

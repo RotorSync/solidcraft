@@ -154,6 +154,9 @@ use crate::cmd::cam_keepout::{self, Part, Section};
 use crate::cmd::cam_mesh::CellRect;
 use crate::machine::Holder;
 
+mod flex;
+pub(crate) use flex::FlexSetup;
+
 /// How far, mm, below the part's own surface a cut has to go before it is a gouge. Two hundredths
 /// of a millimetre is a tenth of the coarsest cell the check runs at, and well under the 0.05 mm
 /// a machine repeats to: a cut within it is on the surface, not in it.
@@ -2684,6 +2687,7 @@ impl Finding {
 /// What the check walked and what it found.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
+    pub flex: Vec<crate::schema::cam::CamFlexPeak>,
     /// Worst first: failures by kind then depth, then the warnings.
     pub findings: Vec<Finding>,
     /// Findings beyond the limit the caller asked for.
@@ -5161,6 +5165,53 @@ fn verify_with_sweep(
     declined: &[DeclinedLevel],
     sweep: VerificationSweep,
 ) -> Report {
+    verify_inner(level, program, stock, cell_mm, target, limit, bench, uncut, start, declined, sweep, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_flex(
+    program: &Program,
+    stock: [f64; 3],
+    cell_mm: f64,
+    target: Option<&Target>,
+    limit: usize,
+    bench: &Bench,
+    uncut: bool,
+    start: Option<&Field>,
+    declined: &[DeclinedLevel],
+    config: FlexSetup<'_>,
+) -> Report {
+    verify_inner(
+        Level::new(),
+        program,
+        stock,
+        cell_mm,
+        target,
+        limit,
+        bench,
+        uncut,
+        start,
+        declined,
+        verification_sweep(program, start),
+        Some(config),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_inner(
+    level: Level,
+    program: &Program,
+    stock: [f64; 3],
+    cell_mm: f64,
+    target: Option<&Target>,
+    limit: usize,
+    bench: &Bench,
+    uncut: bool,
+    start: Option<&Field>,
+    declined: &[DeclinedLevel],
+    sweep: VerificationSweep,
+    config: Option<FlexSetup<'_>>,
+) -> Report {
     let t0 = Instant::now();
     let mut field = match start {
         Some(s) => s.clone(),
@@ -5222,6 +5273,7 @@ fn verify_with_sweep(
     // that lands with the cutter still in the work is the other half of check 1.
     let mut prev_cut = false;
     let mut prev_cut_op = 0usize;
+    let mut monitor = config.and_then(|cfg| flex::Monitor::new(program, bench, &field, cfg));
 
     for m in &program.moves {
         if sweep != VerificationSweep::DepthOnly {
@@ -5656,9 +5708,9 @@ fn verify_with_sweep(
             }
         }
         let rpm = if spindle_words.is_some() { spindle_rpm } else { program.ops.get(m.op).map_or(0., |o| o.rpm) };
+        let rate = m.feed.or_else(|| program.ops.get(m.op).map(|o| if entering { o.plunge } else { o.feed }));
         if let Some(row) = walk.get_mut(m.op) {
             let mut hot = None;
-            let rate = m.feed.or_else(|| program.ops.get(m.op).map(|o| if entering { o.plunge } else { o.feed }));
             if let Some(rate) = rate.filter(|f| f.is_finite() && *f > 0.) {
                 let sample = RateSample { rate, rpm, mover: m.index, line: m.line, at: to };
                 let per_rev = rate / rpm;
@@ -5915,11 +5967,21 @@ fn verify_with_sweep(
                 fix: "run this operation before the one that leaves the tabs, or keep its depth above the tab's top".to_string(),
             });
         }
-        let changed = match sweep {
-            VerificationSweep::DepthOnly => field.sweep_at_level::<true>(level, from, to, r, tip, 0.0, 1.0),
-            VerificationSweep::Full => field.sweep_at_level::<false>(level, from, to, r, tip, 0.0, 1.0),
-            #[cfg(test)]
-            VerificationSweep::Reference => field.sweep_reference(from, to, r, tip),
+        let changed = if let Some(observer) = monitor.as_mut()
+            && observer.begin(m, rpm, rate.unwrap_or_default(), engaged)
+        {
+            if sweep == VerificationSweep::DepthOnly {
+                field.sweep_observed::<true>(level, from, to, r, tip, observer)
+            } else {
+                field.sweep_observed::<false>(level, from, to, r, tip, observer)
+            }
+        } else {
+            match sweep {
+                VerificationSweep::DepthOnly => field.sweep_at_level::<true>(level, from, to, r, tip, 0.0, 1.0),
+                VerificationSweep::Full => field.sweep_at_level::<false>(level, from, to, r, tip, 0.0, 1.0),
+                #[cfg(test)]
+                VerificationSweep::Reference => field.sweep_reference(from, to, r, tip),
+            }
         };
         if let Some(rect) = changed {
             op_cut = Some(op_cut.map_or(rect, |c| c.union(rect)));
@@ -6578,6 +6640,7 @@ fn verify_with_sweep(
         }
     }
 
+    let flex = monitor.map_or_else(Vec::new, |observer| observer.finish(&mut findings));
     // **Failures first, then the worst of each kind.** The list is cut to `limit` right after this
     // sort and the verdict is read off what the cut left, so the order decides what the check can
     // say: a warning that outranked a failure would take the failure's place in the list and the
@@ -6610,6 +6673,7 @@ fn verify_with_sweep(
     #[allow(clippy::cast_precision_loss)]
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     Report {
+        flex,
         findings,
         more,
         warnings,

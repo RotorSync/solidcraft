@@ -1470,6 +1470,18 @@ fn lane_bits<S: Simd>(mask: S::mask64s) -> u64 {
     bits
 }
 
+/// Static dispatch leaves no callbacks in non-verification sweeps.
+pub(super) trait Removal {
+    #[inline]
+    fn removed(&mut self, cell: usize, lo: f64, hi: f64) {
+        self.removed_bands(cell, std::iter::once((lo, hi)));
+    }
+    /// One callback per cell so simultaneous flute contact across gaps adds up.
+    fn removed_bands(&mut self, _cell: usize, _bands: impl Iterator<Item = (f64, f64)> + Clone) {}
+    fn advanced(&mut self, _from: [f64; 3], _to: [f64; 3]) {}
+}
+impl Removal for () {}
+
 impl Segment {
     #[inline]
     pub(super) fn project(&self, cx: f64, cy: f64) -> Projection<f64> {
@@ -2388,7 +2400,7 @@ impl Field {
         snapshot_cell: impl FnMut(&Field, usize) -> Vec<(f64, f64)>,
     ) -> Option<CellRect> {
         dispatch!(level, simd => self.cut_piece_simd::<DEPTH_ONLY, FAST, _>(
-            simd, from, to, phys_radius, raster_pad, tip, chord_err, snapshot_cell
+            simd, from, to, phys_radius, raster_pad, tip, chord_err, snapshot_cell, &mut ()
         ))
     }
 
@@ -2396,7 +2408,7 @@ impl Field {
     // so an equal depth or coverage within tolerance retains its old bits.
     #[inline(always)]
     fn cut_chunk<const DEPTH_ONLY: bool, S: Simd>(
-        &mut self, simd: S, start: usize, inside: S::mask64s, raw: S::f64s,
+        &mut self, simd: S, start: usize, inside: S::mask64s, raw: S::f64s, removal: &mut impl Removal,
     ) -> S::mask64s {
         let cells = start..start + S::f64s::N;
         let taken = self.end.as_ref().map_or(raw, |ends| {
@@ -2406,6 +2418,13 @@ impl Field {
         let old = S::f64s::from_slice(simd, depth);
         let deeper = inside & taken.simd_gt(old);
         deeper.select(taken, old).store_slice(depth);
+        if !deeper.all_false() {
+            for k in 0..S::f64s::N {
+                if deeper[k] != 0 {
+                    removal.removed(start + k, old[k], taken[k]);
+                }
+            }
+        }
         if DEPTH_ONLY {
             return deeper;
         }
@@ -2427,6 +2446,7 @@ impl Field {
         tip: Tip,
         chord_err: f64,
         mut snapshot_cell: impl FnMut(&Field, usize) -> Vec<(f64, f64)>,
+        removal: &mut impl Removal,
     ) -> Option<CellRect> {
         // Leave room for rounding in from.z + dz * t near the surface.
         let z_guard = 8.0 * f64::EPSILON * (1.0 + from[2].abs() + to[2].abs());
@@ -2518,7 +2538,7 @@ impl Field {
                         } else {
                             (-p.z).min_precise(self.stock)
                         };
-                        self.cut_chunk::<true, _>(simd, start, inside & p.z.simd_lt(-1e-9), depth);
+                        self.cut_chunk::<true, _>(simd, start, inside & p.z.simd_lt(-1e-9), depth, removal);
                         // Only the rounding band needs the original hypot decision.
                         let rim = !(inside | outside);
                         if rim.all_false() {
@@ -2528,7 +2548,7 @@ impl Field {
                     } else if !DEPTH_ONLY && interior2 > 0.0 && !self.has_split_bands()
                         && (inside | outside).all_true()
                     {
-                        let dirty = self.cut_chunk::<false, _>(simd, start, inside, S::f64s::splat(simd, flat_depth));
+                        let dirty = self.cut_chunk::<false, _>(simd, start, inside, S::f64s::splat(simd, flat_depth), removal);
                         // No rim or split lane can invoke a snapshot here.
                         // Advance just the overrides, including interval-only edits.
                         let mut bits = lane_bits::<S>(dirty);
@@ -2552,7 +2572,7 @@ impl Field {
                         let raw = (-tip.z_chunk(simd, off, p.z)).max_precise(0.0).min_precise(self.stock);
                         let active = !outside & !(off.simd_gt(r) | p.z.simd_ge(-1e-9));
                         if DEPTH_ONLY {
-                            self.cut_chunk::<true, _>(simd, start, active & raw.simd_gt(0.0), raw);
+                            self.cut_chunk::<true, _>(simd, start, active & raw.simd_gt(0.0), raw, removal);
                             continue;
                         }
                         pending = lane_bits::<S>(active);
@@ -2576,6 +2596,7 @@ impl Field {
                         let deeper = taken > self.depth[cell_idx];
                         let covered = 1.0 > self.cover[cell_idx] + 1e-9;
                         if deeper {
+                            removal.removed(cell_idx, self.depth[cell_idx], taken);
                             self.depth[cell_idx] = taken;
                         }
                         if covered {
@@ -2613,6 +2634,7 @@ impl Field {
                     if DEPTH_ONLY {
                         let taken = raw_taken.min(self.end_at(cell_idx));
                         if raw_taken > 0.0 && taken > self.depth[cell_idx] {
+                            removal.removed(cell_idx, self.depth[cell_idx], taken);
                             self.depth[cell_idx] = taken;
                         }
                         continue;
@@ -2673,6 +2695,9 @@ impl Field {
                                 .split_bands
                                 .get(&cell_idx)
                                 .map(|spans| {
+                                    removal.removed_bands(cell_idx, spans.iter().filter_map(|&(lo, hi)| {
+                                        (raw_taken > lo).then_some((lo, hi.min(raw_taken)))
+                                    }));
                                     spans
                                         .iter()
                                         .filter_map(|&(lo, hi)| {
@@ -2712,6 +2737,7 @@ impl Field {
                             let taken = raw_taken.min(self.end_at(cell_idx));
                             let cell = &mut self.depth[cell_idx];
                             if taken > *cell {
+                                removal.removed(cell_idx, *cell, taken);
                                 *cell = taken;
                                 cell_dirty = true;
                             }
@@ -2757,6 +2783,29 @@ impl Field {
     /// Returns the box of the cells whose depth changed, exactly as [`Field::cut`] does.
     pub fn sweep_between(&mut self, from: [f64; 3], to: [f64; 3], radius: f64, tip: Tip, f0: f64, f1: f64) -> Option<CellRect> {
         self.sweep_at_level::<false>(Level::new(), from, to, radius, tip, f0, f1)
+    }
+
+    /// Same raster walk, including SIMD and split bands. Report only newly removed material.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sweep_observed<const DEPTH_ONLY: bool>(
+        &mut self,
+        level: Level,
+        from: [f64; 3],
+        to: [f64; 3],
+        radius: f64,
+        tip: Tip,
+        removal: &mut impl Removal,
+    ) -> Option<CellRect> {
+        debug_assert!(!DEPTH_ONLY || !self.has_split_bands());
+        let mut changed = None;
+        Self::sweep_pieces(from, to, radius, 0.0, 1.0, |a, b| {
+            let rect = dispatch!(level, simd => self.cut_piece_simd::<DEPTH_ONLY, true, _>(
+                simd, a, b, radius, 0.0, tip, 0.0, Self::snapshot_cell, removal
+            ));
+            merge(&mut changed, rect);
+            removal.advanced(a, b);
+        });
+        changed
     }
 
     /// Depth-only is valid only for a verifier without tabs or split bands.

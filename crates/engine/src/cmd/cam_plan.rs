@@ -3357,6 +3357,7 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
     // The first pass is the planner this workspace had before a plan could propose a cutter: it
     // names no tool the rack does not hold. What it adds is `wants` — the features the mounted
     // cutters cannot cut, or cut far slower than a cutter the library holds.
+    let mut widened_rack = None;
     let first_unstamped = attempt(s, q, job, setup_body.as_ref(), site, cmd)?;
     let mut pass = stamped(first_unstamped.clone(), site, job);
     warnings.append(&mut pass.warnings);
@@ -3387,6 +3388,7 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
                             // stamping once!
                             let second = stamped(keep_mounted(&first_unstamped, second, &wants), site, job);
                             loading = settle(loads, &second, &mut warnings);
+                            widened_rack = Some(widened);
                             pass = second;
                         }
                         Err(e) => warnings.push(format!(
@@ -3473,6 +3475,8 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
         ));
     }
     order.pinned = pinned;
+    let planned_job = widened_rack.as_ref().unwrap_or(&plan);
+    mitigate_finishes(s, planned_job, setup_body.as_ref(), &mut pass.ops, &pass.held_stock, &mut warnings, cmd);
     let mut prefix = None;
     'deburr: {
         let Some(input) = &q.deburr else { break 'deburr };
@@ -3653,7 +3657,7 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
         min_area_mm2: q.hold.as_ref().and_then(|h| h.min_area_mm2).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(defaults.min_area_mm2),
     };
     let hold_target = part_under(s, job, site, None, cmd);
-    let hold = hold_pass(s, &plan, setup_body.as_ref(), hold_target.as_ref(), site, &pass.ops, limits, &mut warnings, cmd).unwrap_or_else(|| {
+    let hold = hold_pass(s, planned_job, setup_body.as_ref(), hold_target.as_ref(), site, &pass.ops, limits, &mut warnings, cmd).unwrap_or_else(|| {
         crate::schema::cam_plan::CamPlanHoldView {
             min_bridge_mm: limits.min_bridge_mm,
             min_area_mm2: limits.min_area_mm2,
@@ -3707,11 +3711,11 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
 /// is rebuilt whenever a row changes. A millimetre still resolves a 2 mm bridge (the smallest the
 /// default minimum allows) into two cells and a released part into none.
 const HOLD_CELL_MM: f64 = 1.0;
-const FLEX_LIMIT_MM: f64 = 0.03;
+use crate::cmd::cam_hold::FLEX_LIMIT_MM;
 
 // Approximate room-temperature axial moduli in N/mm² for screening only.
 // Prefer the matching document material card (Pa), assuming stock X is material X.
-fn axial_modulus(s: &Session, material: &str) -> Option<f64> {
+pub(crate) fn axial_modulus(s: &Session, material: &str) -> Option<f64> {
     if let Some(card) = s.doc.user_material(material.trim()).and_then(|m| m.physical_card.as_ref())
         && let Ok(value) = card.card().directional_modulus([1., 0., 0.])
     {
@@ -3747,11 +3751,105 @@ fn milling_force(job: &CamJob, op: &PlanOp) -> Option<f64> {
         Target::Face { skim, .. } => skim,
         _ => op.spec.depth.map_or(op.stepdown, |d| d.abs() + op.surface),
     };
-    let watts = cam_verify::cut_power(op.stepdown.min(depth), ae, op.feed, kc);
+
     // An omitted operation RPM inherits the mounted cutter's speed.
     let rpm = if op.rpm > 0. { op.rpm } else { job.tool_for(op.spec.tool)?.tool.rpm };
-    let speed = std::f64::consts::PI * op.tool_diameter * rpm / 60_000.;
-    (watts > 0. && speed > 0.).then(|| watts / speed)
+    crate::cmd::cam_hold::milling_load(kc, op.stepdown.min(depth), ae, op.feed, op.tool_diameter, rpm)
+}
+
+fn tool_beam(tool: &JobTool) -> Option<crate::cmd::cam_hold::ToolBeam> {
+    crate::cmd::cam_hold::ToolBeam::new(tool.tool.diameter, tool.shank, tool.tool.flute_length, tool.overall_length, None, false)
+}
+
+/// Only change a fresh, unpinned finish. Run after ordering and before deburr staging
+/// so attachment, edge certification and acceptance all consume the measured path.
+fn mitigate_finishes(
+    s: &Session,
+    job: &CamJob,
+    body: Option<&solidcraft_doc::ModelBody>,
+    ops: &mut [PlanOp],
+    held: &StockModel,
+    warnings: &mut Vec<String>,
+    cmd: &'static str,
+) {
+    use crate::cmd::cam_hold::Sections;
+    let modulus = cantilever_job(job).then(|| axial_modulus(s, &job.material)).flatten();
+    let estimate = |op: &PlanOp| {
+        if op.state != "proposed"
+            || op.estimated
+            || op.tool_source == "operator"
+            || op.leave > 0.
+            || !(op.stage == "finish" || is_finish_spec(&op.spec) || matches!(op.target, Target::Outline { .. }))
+            || op.spec.cut.stepdown.is_some()
+            || op.spec.cut.feed.is_some()
+            || op.spec.cut_typed.iter().chain(&job.setup.cut_typed).any(|k| matches!(k.as_str(), "stepdown" | "feed"))
+        {
+            return None;
+        }
+        let tool = job.tool_for(op.spec.tool)?;
+        let rack = job.setup.tools.iter().find(|t| t.number == tool.number).unwrap_or(&job.setup.tool);
+        if !tool.auto_rates || tool.settings.pin_feed || rack.step_pins.as_ref().map_or(rack.cut.is_some(), |p| p.iter().any(|k| k == "stepdown")) {
+            return None;
+        }
+        let force = milling_force(job, op)?;
+        Some((force, force * tool_beam(tool)?.compliance))
+    };
+    let Some(end) = ops.iter().rposition(|op| estimate(op).is_some_and(|(_, d)| modulus.is_some() || d > FLEX_LIMIT_MM)) else { return };
+    let mut stock = held.clone();
+    for op in &mut ops[..=end] {
+        if op.state != "proposed" {
+            continue;
+        }
+        let apply = |stock: &mut StockModel, row: &PlanOp| {
+            take_target(stock, job, body, &row.target, &row.motion, row.tool_diameter, row.spec.tool);
+        };
+        if let Some((force, tool)) = estimate(op) {
+            let part = modulus
+                .and_then(|e| {
+                    let before = Sections::read(&stock);
+                    let mut trial = stock.clone();
+                    apply(&mut trial, op);
+                    let i = before.last_cut(&Sections::read(&trial))?;
+                    Some(before.flex(i, force, e)?.1)
+                })
+                .unwrap_or_default();
+            let flex = tool + part;
+            if flex > FLEX_LIMIT_MM {
+                let mut candidate = op.clone();
+                let mut notes = Vec::new();
+                let depth = op.spec.depth.map_or(op.stepdown, |d| d.abs() + op.surface);
+                // Round down to a micron so the displayed limit is also safe to re-enter.
+                let limit = op.stepdown.min(depth) * FLEX_LIMIT_MM / flex;
+                candidate.stepdown = ((limit * 1000.).floor() / 1000.).max(0.05).min(op.stepdown);
+                candidate.spec.cut.stepdown = Some(candidate.stepdown);
+                hold_power(job, std::slice::from_mut(&mut candidate), &mut notes);
+                if candidate.stepdown < op.stepdown
+                    && candidate.feed == op.feed
+                    && let Ok(m) = measure_on(s, job, &candidate.spec, Some(&stock), candidate.spec.setup, cmd)
+                    && !m.motion.is_empty()
+                    && m.settings.stepdown < op.stepdown
+                    && m.settings.feed == op.feed
+                {
+                    candidate.stepdown = m.settings.stepdown;
+                    candidate.est_seconds = m.seconds;
+                    candidate.passes = m.levels;
+                    candidate.motion = m.motion;
+                    candidate.coverage = m.coverage;
+                    candidate.area = m.area;
+                    warnings.extend(notes);
+                    warnings.push(format!(
+                        "{} — estimated finish flex {:.1} µm, reduced stepdown from {:.3} to {:.3} mm at unchanged feed.",
+                        op.spec.id,
+                        flex * 1000.,
+                        op.stepdown,
+                        candidate.stepdown
+                    ));
+                    *op = candidate;
+                }
+            }
+        }
+        apply(&mut stock, op);
+    }
 }
 
 fn cantilever_job(job: &CamJob) -> bool {
@@ -3827,6 +3925,8 @@ fn hold_pass(
             continue;
         }
         take_target(&mut stock, job, setup_body, &op.target, &op.motion, op.tool_diameter, op.spec.tool);
+        let force = milling_force(job, op);
+        let mut flex_um = force.and_then(|f| tool_beam(job.tool_for(op.spec.tool)?).map(|b| 1000.*f*b.compliance));
         if let Some(before) = sections.as_mut() {
             let after = Sections::read(&stock);
             if let Some(index) = before.last_cut(&after) {
@@ -3834,11 +3934,13 @@ fn hold_pass(
                 let bulk = matches!(op.spec.op.as_str(), "face" | "pocket" | "drill" | "bore" | "adaptive") && op.stage != "finish";
                 cross |= (bulk && neck.is_none() && prior_neck.is_some_and(|i| i < index)) || (later_bulk && neck.is_some() && op.spec.op != "face");
                 if let Some(e) = modulus
-                    && let Some(force) = milling_force(job, op)
+                    && let Some(force) = force
                     && let Some((l, delta)) = before.flex(index, force, e)
-                    && worst_flex.is_none_or(|(_, _, d)| delta > d)
                 {
-                    worst_flex = Some((&op.spec.id, l, delta));
+                    flex_um = flex_um.map(|v| v + 1000.*delta);
+                    if worst_flex.is_none_or(|(_, _, d)| delta > d) {
+                        worst_flex = Some((&op.spec.id, l, delta));
+                    }
                 }
             }
             *before = after;
@@ -3861,6 +3963,7 @@ fn hold_pass(
             first_unheld = Some(op.spec.id.clone());
         }
         rows.push(crate::schema::cam_plan::CamPlanHoldRowView {
+            flex_um,
             operation: op.spec.id.clone(),
             connected: reading.connected,
             bridge_mm: reading.width_mm,
@@ -16645,6 +16748,74 @@ mod cam_wave3 {
                 assert!(row.motion.iter().any(|seg| (seg.to()[2] + row.stepdown).abs() < 1e-6));
             }
         }
+    }
+
+    #[test]
+    fn wave10_default_flute_limits_stickout() {
+        let mut s = block();
+        s.execute("cam.job.create", &json!({"material":"CPVC","stock":[54.,34.,8.],"tools":[{"number":1,"diameter":3.175}]})).unwrap();
+        let tool = &s.cam.as_ref().unwrap().tools[0];
+        assert!(tool.flute_length.is_none());
+        assert_eq!(tool.tool.flute_length, 12.);
+        let err = s.execute("cam.verify", &json!({"flex_tools":[{"tool":1,"stickout_mm":5.}]})).unwrap_err();
+        assert!(err.to_string().contains("stickout"), "{err}");
+    }
+
+    #[test]
+    fn wave10_auto_loaded_rougher_reports_flex() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":60,"width":60,"height":10,"body_name":"Plate"})).unwrap();
+        s.execute("solid.box", &json!({"length":24,"width":24,"height":6,"corner":[18,18,5],"body_name":"Pocket"})).unwrap();
+        s.execute("solid.combine", &json!({"target":"Plate","tools":["Pocket"],"operation":"cut"})).unwrap();
+        s.selection = vec![crate::Sel::Body { name: "Plate".into() }];
+        s.execute("cam.job.create", &json!({
+            "material":"aluminum_6061","stock":[60.,60.,10.],"loadable":["o-flute-bits/spiral-o-6-32mm-bright"],
+            "tools":[{"number":1,"diameter":3.175,"flute_length":14.,"rpm":12000.,"feed":400.,"plunge":150.,"stepdown":1.5,"stepover":1.2}]
+        })).unwrap();
+        let plan = s.execute("cam.plan", &json!({"auto_load":true})).unwrap();
+        let load = &plan["needs_loading"][0];
+        assert_eq!(load["slot"], 2);
+        let row = plan["hold"]["rows"].as_array().unwrap().iter().find(|r| r["operation"] == load["cuts"][0]).unwrap();
+        assert!(row["flex_um"].as_f64().is_some_and(|um| um > 0.));
+    }
+
+    #[test]
+    fn wave10_finish_remeasured_unless_pinned() {
+        let mut s = block();
+        s.execute(
+            "cam.job.create",
+            &json!({"material":"aluminum_6061","stock":[54.,34.,8.],
+            "tools":[{"number":1,"diameter":2.,"shank":3.175,"flute_length":14.}]}),
+        )
+        .unwrap();
+        let plan = |s: &mut Session| {
+            s.execute("cam.plan", &json!({"auto_load":false})).unwrap();
+            s.cam_plan.as_ref().unwrap().ops.iter().find(|op| matches!(op.target, Target::Outline { .. })).unwrap().clone()
+        };
+        s.cam.as_mut().unwrap().tools[0].settings.pin_feed = true;
+        let pinned = plan(&mut s);
+        s.cam.as_mut().unwrap().tools[0].settings.pin_feed = false;
+        // Direct test-only changes to the mount bypass the command's cache invalidation.
+        s.cam_plan = None;
+        let light = plan(&mut s);
+        assert!(light.stepdown < pinned.stepdown, "stepdown {}, pinned {}", light.stepdown, pinned.stepdown);
+        // Unpinning restores the contour planner's own feed adjustment. Compare
+        // the lightened path with that same unpinned contour at its original depth.
+        let job = s.cam.as_ref().unwrap();
+        let mount = &job.tools[0].settings;
+        assert_eq!((pinned.feed, pinned.stepdown), (mount.feed, mount.stepdown));
+        let stock = plan_start_stock(&s, job, 0, "cam.plan").unwrap();
+        let original = measure_on(&s, job, &pinned.spec, Some(&stock), 0, "cam.plan").unwrap();
+        assert_eq!(light.feed, original.settings.feed);
+        assert_eq!(light.spec.cut.stepdown, Some(light.stepdown));
+        assert!(light.passes > pinned.passes && light.motion.len() > pinned.motion.len());
+        s.execute("cam.plan.accept", &json!({})).unwrap();
+        let verify = |s: &mut Session, params: Value| s.execute("cam.verify", &params).unwrap()["flex"]["max_um"].as_f64().unwrap();
+        let default = verify(&mut s, json!({}));
+        assert!(default > 0. && default <= 30.);
+        let hss = verify(&mut s, json!({"flex_tools":[{"tool":1,"substrate":"hss"}]}));
+        assert!((hss / default - 600. / 210.).abs() < 1e-8);
+        assert_eq!(default, verify(&mut s, json!({})));
     }
 
     #[test]

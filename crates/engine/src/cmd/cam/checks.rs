@@ -38,7 +38,19 @@ pub(super) fn verify_state(s: &mut Session, p: &Value) -> Result<Value> {
     // as that setup sees it (the body turned over, for side B).
     let count = s.cam.as_ref().map_or(1, |j| j.setup.setup_count());
     let setup = setup_choice(q.setup.as_deref(), count, CMD)?;
-    let mut result = run_verify(s, cell, stock, limit, setup, 0.0)?;
+    let mut seen = std::collections::HashSet::new();
+    for v in &q.flex_tools {
+        let Some(t) = s.cam.as_ref().and_then(|j| j.tool_for(Some(v.tool))) else {
+            return Err(bad(CMD, format!("unknown flex tool T{}", v.tool)));
+        };
+        if !seen.insert(v.tool) || v.substrate.as_deref().is_some_and(|x| !matches!(x, "carbide" | "hss"))
+            || v.stickout_mm.is_some_and(|x| !x.is_finite() || x <= 0. || t.overall_length.is_some_and(|l| x > l)
+                || x < t.tool.flute_length)
+        {
+            return Err(bad(CMD, format!("T{} needs one flex entry, carbide or hss, and stickout between flute and overall length", v.tool)));
+        }
+    }
+    let mut result = verify_configured(s, cell, stock, limit, setup, 0.0, true, &q.flex_tools)?;
     if let Some(wanted) = coarsened_from {
         result.limits.push(format!(
             "checked at {cell:.3} mm rather than the default {wanted:.3} mm so the {:.1} x {:.1} mm stock fits the \
@@ -138,7 +150,9 @@ fn rotary_verification_field(stock: &StockModel, cell_mm: f64) -> crate::cmd::ca
 /// the moves back to A0, and each setup is judged against the face that setup is actually cutting.
 /// The findings' operation and move indices are mapped back onto the whole job, so the report
 /// names the operation the operator would name.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn rotary_report(
+    inputs: &[crate::schema::cam::CamFlexTool],
     s: &Session,
     job: &CamJob,
     stock: [f64; 3],
@@ -166,6 +180,7 @@ pub(super) fn rotary_report(
             .to_string(),
     );
     let mut merged = cam_verify::Report {
+        flex: Vec::new(),
         findings: Vec::new(),
         more: 0,
         warnings: 0,
@@ -257,13 +272,20 @@ pub(super) fn rotary_report(
             keepouts,
             fixtures,
         };
-        let start = carry.then(|| rotary_verification_field(&StockModel::carried_from_rotary(job, &prior, a, setup), cell_mm));
-        let mut report = cam_verify::verify_on_from(&program, stock, cell_mm, Some(&target), limit, &bench, false, start.as_ref());
+        let physical = carry.then(|| StockModel::carried_from_rotary(job, &prior, a, setup));
+        let start = physical.as_ref().map(|stock| rotary_verification_field(stock, cell_mm));
+        let cfg = cam_verify::FlexSetup {
+            setup, tools: inputs, stock: physical.as_ref(),
+            cantilever: job.setup.rotary.as_ref().is_some_and(|r| !r.tailstock),
+            modulus: crate::cmd::cam_plan::axial_modulus(s, &job.material),
+        };
+        let mut report = cam_verify::verify_flex(&program, stock, cell_mm, Some(&target), limit, &bench, false, start.as_ref(), &[], cfg);
         let map: Vec<usize> = program.ops.iter().map(|o| job.operations.iter().position(|g| g.id == o.id).unwrap_or(0)).collect();
         for f in &mut report.findings {
             f.op = map.get(f.op).copied().unwrap_or(0);
             f.mover += base_moves;
         }
+        merged.append_flex(&mut report, base_moves, |i| map.get(i).copied().unwrap_or(i));
         base_moves += program.moves.len();
         merged.findings.extend(report.findings);
         merged.more += report.more;
@@ -574,6 +596,7 @@ mod report_tally_tests {
     /// A report with an empty list and no tally, ready to be filled through its own doors.
     fn report() -> Report {
         Report {
+            flex: Vec::new(),
             findings: Vec::new(),
             more: 0,
             warnings: 0,
@@ -891,6 +914,12 @@ pub(crate) fn run_verify(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, lim
 }
 
 pub(crate) fn run_verify_ex(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: usize, setup: Option<u8>, lift: f64, measure_deburr: bool) -> Result<CamVerifyResult> {
+    verify_configured(s, cell_mm, stock, limit, setup, lift, measure_deburr, &[])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: usize, setup: Option<u8>,
+    lift: f64, measure_deburr: bool, inputs: &[crate::schema::cam::CamFlexTool]) -> Result<CamVerifyResult> {
     const CMD: &str = "cam.verify";
     let started = std::time::Instant::now();
     let Some(job) = s.cam.as_ref() else {
@@ -916,7 +945,7 @@ pub(crate) fn run_verify_ex(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, 
         lift_bits: lift.to_bits(),
         measure_deburr,
     };
-    if let Ok(cache) = job.verify_cache.lock()
+    if inputs.is_empty() && let Ok(cache) = job.verify_cache.lock()
         && let Some((_, hit)) = cache.iter().find(|(k, _)| *k == cache_key)
     {
         return Ok(hit.clone());
@@ -946,7 +975,7 @@ pub(crate) fn run_verify_ex(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, 
              against the other side's map are phantom gouges rather than defects. Each setup is judged against the part as that side sees it \
              (the blank turned over, for side B) on the stock that setup starts from, and this verdict is the worst of them"
         ));
-        let merged = verify_every_setup(s, job, stock, cell_mm, limit, lift, &mut unknown, &mut limits)?;
+        let merged = verify_every_setup(inputs, s, job, stock, cell_mm, limit, lift, &mut unknown, &mut limits)?;
         op_ids = merged.op_ids;
         tools = merged.tools;
         have_spindle = merged.spindle;
@@ -1001,7 +1030,7 @@ pub(crate) fn run_verify_ex(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, 
             // One field per index, the part turned to meet it: a 2.5D field cannot hold a wall, and a
             // face cut at A90 is a wall in the part's own frame. `setup: Some(i)` is the post gate
             // checking just the program it is about to write; `None` is the whole job.
-            match rotary_report(s, job, stock, cell_mm, limit, &mut limits, setup, lift) {
+            match rotary_report(inputs, s, job, stock, cell_mm, limit, &mut limits, setup, lift) {
                 Ok(report) => report,
                 Err(why) => {
                     unknown.push(why);
@@ -1030,7 +1059,8 @@ pub(crate) fn run_verify_ex(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, 
             // its skip names (see `DeclinedLevel`).
             let declined: Vec<cam_verify::DeclinedLevel> =
                 job.setup.skipped.iter().chain(job.rebuild_declines.iter()).flat_map(declined_levels).collect();
-            cam_verify::verify_on_from_declining(&program, stock, cell_mm, target.as_ref(), limit, &bench, lift <= 0.0, start.as_ref(), &declined)
+            cam_verify::verify_flex(&program, stock, cell_mm, target.as_ref(), limit, &bench, lift <= 0.0, start.as_ref(), &declined,
+                cam_verify::FlexSetup { setup: setup.unwrap_or(0), tools: inputs, stock: None, cantilever: false, modulus: None })
         };
         // **What the map could not place.** A shaped flank inside a cell of ground the raster cannot
         // resolve is the plan's own resolution, and the check counts it apart from the gouges rather
@@ -1381,7 +1411,15 @@ pub(crate) fn run_verify_ex(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, 
     );
     #[allow(clippy::cast_precision_loss)]
     let ms = started.elapsed().as_secs_f64() * 1000.0;
+    if !report.flex.is_empty() {
+        limits.push("Flex is an average milling load estimate using an equivalent 80% core. Unless supplied, projection assumes flute length plus 3 mm (bounded by overall length) and carbide. Axial thrust and vibration are excluded.".into());
+    }
     let result = CamVerifyResult {
+        flex: crate::schema::cam::CamFlex {
+            target_um: crate::cmd::cam_hold::FLEX_LIMIT_MM * 1000.,
+            max_um: report.flex.iter().map(|p| p.total_um).fold(0., f64::max),
+            operations: report.flex,
+        },
         verdict: verdict.to_string(),
         findings,
         more: u64::try_from(report.more).unwrap_or(u64::MAX),
@@ -1410,7 +1448,7 @@ pub(crate) fn run_verify_ex(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, 
         limits,
         unknown,
     };
-    if let Ok(mut cache) = job.verify_cache.lock() {
+    if inputs.is_empty() && let Ok(mut cache) = job.verify_cache.lock() {
         if cache.len() >= 8 {
             cache.remove(0);
         }
@@ -1455,6 +1493,7 @@ struct Merged {
 
 #[allow(clippy::too_many_arguments)]
 fn verify_every_setup(
+    inputs: &[crate::schema::cam::CamFlexTool],
     s: &Session,
     job: &CamJob,
     stock: [f64; 3],
@@ -1467,6 +1506,7 @@ fn verify_every_setup(
     const CMD: &str = "cam.verify";
     let count = job.setup.setup_count();
     let mut merged = cam_verify::Report {
+        flex: Vec::new(),
         findings: Vec::new(),
         more: 0,
         warnings: 0,
@@ -1550,7 +1590,8 @@ fn verify_every_setup(
                 .filter(|k| usize::try_from(k.setup).unwrap_or(0) == index)
                 .flat_map(|k| declined_levels(k))
                 .collect();
-            cam_verify::verify_on_from_declining(&program, stock, cell_mm, target.as_ref(), limit, &bench, lift <= 0.0, start.as_ref(), &declined)
+            cam_verify::verify_flex(&program, stock, cell_mm, target.as_ref(), limit, &bench, lift <= 0.0, start.as_ref(), &declined,
+                cam_verify::FlexSetup { setup: side, tools: inputs, stock: None, cantilever: false, modulus: None })
         };
         if report.granular_cells > 0 {
             limits.push(format!(
@@ -1585,6 +1626,7 @@ fn verify_every_setup(
             f.op += base_op;
             f.mover += base_moves;
         }
+        merged.append_flex(&mut report, base_moves, |i| base_op + i);
         base_moves += program.moves.len();
         merged.findings.extend(report.findings);
         merged.more += report.more;

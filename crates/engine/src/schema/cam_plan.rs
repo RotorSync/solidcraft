@@ -874,6 +874,9 @@ pub struct CamPlanHoldView {
 /// One row of [`CamPlanHoldView`]: what the part hung by once that row had run.
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct CamPlanHoldRowView {
+    /// Nominal combined tool and workpiece flex in micrometres.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flex_um: Option<f64>,
     /// The operation (`plan-4-contour`).
     pub operation: String,
     /// Whether any material still joined the part to the blank.

@@ -613,37 +613,16 @@ pub(crate) struct Sections {
 impl Sections {
     pub(crate) fn read(stock: &StockModel) -> Self {
         let field = stock.field();
-        let [dx, dy] = field.cell_size();
-        let (nx, ny) = stock.grid();
+        let [dx, _] = field.cell_size();
+        let (nx, _) = stock.grid();
         let mut area = Vec::with_capacity(nx);
         let mut inertia = Vec::with_capacity(nx);
         let mut compliance = Vec::with_capacity(nx);
         let mut sums = [0.0; 3];
         for i in 0..nx {
-            let (mut a, mut sy, mut sz, mut yy, mut zz, mut yz) = (0., 0., 0., 0., 0., 0.);
-            for j in 0..ny {
-                let y = field.cell_centre(i, j)[1];
-                stock.for_each_cell_interval(j * nx + i, |lo, hi| {
-                    let h = hi - lo;
-                    let z = -0.5 * (lo + hi);
-                    let da = dy * h;
-                    a += da;
-                    sy += da * y;
-                    sz += da * z;
-                    yy += da * (y * y + dy * dy / 12.);
-                    zz += da * (z * z + h * h / 12.);
-                    yz += da * y * z;
-                });
-            }
-            let moment = if a > 0.0 {
-                let iy = zz - sz * sz / a;
-                let iz = yy - sy * sy / a;
-                let iyz = yz - sy * sz / a;
-                0.5 * (iy + iz - (iy - iz).hypot(2. * iyz))
-            } else {
-                0.0
-            };
-            area.push(a);
+            let slice = Moments::read(stock, i);
+            let moment = slice.minimum();
+            area.push(slice.area);
             inertia.push(moment);
             // Integrate 1, x and x² over each constant-section slice exactly.
             // Stop at a severed section. Attachment is judged independently.
@@ -691,6 +670,67 @@ mod rotary_beam_tests {
     use super::*;
 
     #[test]
+    fn wave10_uniform_carbide() {
+        let beam = ToolBeam::new(2.5, 2., 10., Some(30.), None, false).unwrap();
+        let inertia = std::f64::consts::PI * 2_f64.powi(4) / 64.;
+        assert!((beam.compliance - 13_f64.powi(3) / (3. * 600000. * inertia)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn wave10_stepped_beam() {
+        let beam = ToolBeam::new(2.5, 4., 10., None, Some(22.), true).unwrap();
+        let i = std::f64::consts::PI * 2_f64.powi(4) / 64.;
+        let expected = (1000. / i + (22_f64.powi(3) - 1000.) / (16. * i)) / (3. * 210000.);
+        assert!((beam.compliance - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn wave10_incremental_matches_full_section_scan() {
+        let stock = StockModel::blank([60., 12., 8.]);
+        let mut beam = DynamicSections::new(&stock, stock.field(), true);
+        let mut cut = stock.clone();
+        cut.cut_disc(cam_core::geom::P2::new(-15., 2.), 6., 5.);
+        let (nx, _) = cut.grid();
+        for (k, &depth) in cut.field().depth.iter().enumerate() {
+            if depth > 0. {
+                beam.remove(k, std::iter::once((0., depth)));
+            }
+        }
+        beam.refresh();
+        let after = Sections::read(&cut);
+        for i in 0..nx {
+            let (l, value) = after.flex(i, 5., 3500.).unwrap();
+            assert!((beam.flex_at_x(l - 30., 5., 3500.).unwrap() - value).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn wave10_mid_cut_neck_and_severance() {
+        let stock = StockModel::blank([60., 12., 8.]);
+        // A deliberately different grid straddles the physical slice boundaries.
+        let field = crate::cmd::cam_field::Field::at_cell([60., 12., 8.], 0.2);
+        let mut beam = DynamicSections::new(&stock, &field, true);
+        let neck = |beam: &mut DynamicSections, lo, hi| {
+            let mut volume = 0.;
+            for row in 0..field.ny {
+                for column in 50..75 {
+                    volume += beam.remove(row * field.nx + column, std::iter::once((lo, hi))).0;
+                }
+            }
+            assert!((volume - 5. * 12. * (hi - lo)).abs() < 1e-8);
+        };
+        let load = |beam: &DynamicSections| beam.flex_at_x(19.123, 5., 3500.);
+        let before = load(&beam).unwrap();
+        assert!((before - 5. * 49.123_f64.powi(3) / (3. * 3500. * 512.)).abs() < 1e-9);
+        neck(&mut beam, 0., 5.);
+        beam.refresh();
+        assert!(load(&beam).unwrap() > before);
+        neck(&mut beam, 5., 8.);
+        beam.refresh();
+        assert!(load(&beam).is_none());
+    }
+
+    #[test]
     fn rectangular_beam_and_neck() {
         let mut stock = StockModel::blank([60., 12., 8.]);
         let before = Sections::read(&stock);
@@ -702,5 +742,252 @@ mod rotary_beam_tests {
         let after = Sections::read(&stock);
         assert!(before.neck_after(&after).unwrap() < before.last_cut(&after).unwrap());
         assert!(after.flex(stock.grid().0 - 1, 5., 3500.).unwrap().1 > flex);
+    }
+}
+
+pub(crate) const FLEX_LIMIT_MM: f64 = 0.030;
+
+/// Mean transverse load proxy P/v. Kc in N/mm², feed in mm/min.
+pub(crate) fn milling_load(kc: f64, ap: f64, ae: f64, feed: f64, diameter: f64, rpm: f64) -> Option<f64> {
+    let f = kc * ap * ae * feed / (std::f64::consts::PI * diameter * rpm);
+    (rpm > 0. && diameter > 0. && f.is_finite() && f > 0.).then_some(f)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ToolBeam {
+    pub length: f64,
+    pub compliance: f64,
+    pub hss: bool,
+    pub measured: bool,
+}
+
+impl ToolBeam {
+    pub fn new(d: f64, shank: f64, flute: f64, overall: Option<f64>, measured: Option<f64>, hss: bool) -> Option<Self> {
+        let length = measured.unwrap_or_else(|| (flute + 3.).min(overall.unwrap_or(f64::INFINITY)));
+        if !(d > 0. && shank > 0. && flute > 0. && length > 0.) {
+            return None;
+        }
+        let fluted = flute.min(length).powi(3);
+        let e = if hss { 210_000. } else { 600_000. };
+        let compliance = 64. / (3. * e * std::f64::consts::PI) * (fluted / (0.8 * d).powi(4) + (length.powi(3) - fluted) / shank.powi(4));
+        (compliance.is_finite() && compliance > 0.).then_some(Self { length, compliance, hss, measured: measured.is_some() })
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Moments {
+    area: f64,
+    sy: f64,
+    sz: f64,
+    yy: f64,
+    zz: f64,
+    yz: f64,
+}
+
+impl Moments {
+    fn read(stock: &StockModel, i: usize) -> Self {
+        let mut slice = Self::default();
+        let dy = stock.field().cell_size()[1];
+        let (nx, ny) = stock.grid();
+        for j in 0..ny {
+            let y = stock.field().cell_centre(i, j)[1];
+            stock.for_each_cell_interval(j * nx + i, |lo, hi| slice.add(y, dy, lo, hi, 1.));
+        }
+        slice
+    }
+
+    fn add(&mut self, y: f64, dy: f64, lo: f64, hi: f64, weight: f64) {
+        let h = hi - lo;
+        let z = -0.5 * (lo + hi);
+        let da = dy * h * weight;
+        self.area += da;
+        self.sy += da * y;
+        self.sz += da * z;
+        self.yy += da * (y * y + dy * dy / 12.);
+        self.zz += da * (z * z + h * h / 12.);
+        self.yz += da * y * z;
+    }
+
+    fn minimum(self) -> f64 {
+        if self.area <= 1e-9 {
+            return 0.;
+        }
+        let iy = self.zz - self.sz * self.sz / self.area;
+        let iz = self.yy - self.sy * self.sy / self.area;
+        let iyz = self.yz - self.sy * self.sz / self.area;
+        0.5 * (iy + iz - (iy - iz).hypot(2. * iyz))
+    }
+}
+
+/// Exact overlap of a verifier cell with a physical stock slice. The two grids
+/// never move within an index. Map each axis once instead of dividing, rounding
+/// and clipping again for every depth change, including tiny helical moves.
+struct Overlap {
+    index: usize,
+    centre: f64,
+    width: f64,
+}
+
+fn overlaps(count: usize, step: f64, source: usize, pitch: f64) -> Vec<Vec<Overlap>> {
+    (0..count)
+        .map(|k| {
+            let low = k as f64 * step;
+            let high = low + step;
+            let first = (low / pitch) as usize;
+            let end = source.min((high / pitch).ceil() as usize);
+            let mut pieces = Vec::with_capacity(end.saturating_sub(first));
+            for index in first..end {
+                let left = index as f64 * pitch;
+                let a = left.max(low);
+                let b = (left + pitch).min(high);
+                if b > a {
+                    pieces.push(Overlap { index, centre: (a + b - source as f64 * pitch) * 0.5, width: b - a });
+                }
+            }
+            pieces
+        })
+        .collect()
+}
+
+/// Fenwick sums integrate 1/I, x/I and x²/I from the negative-X jaw.
+/// Stock can only disappear, so the first severed slice moves towards the jaw.
+pub(crate) struct DynamicSections {
+    x: Vec<Vec<Overlap>>,
+    y: Vec<Vec<Overlap>>,
+    // Physical bands flattened by column. A verifier delta visits these without
+    // another split-band hash lookup or another scan of the source field.
+    columns: usize,
+    offsets: Vec<usize>,
+    bands: Vec<(f64, f64)>,
+    width: f64,
+    slices: Vec<Moments>,
+    inverse: Vec<f64>,
+    tree: Vec<[f64; 3]>,
+    dirty: Vec<bool>,
+    touched: Vec<usize>,
+    stop: usize,
+    dx: f64,
+}
+
+impl DynamicSections {
+    pub fn new(stock: &StockModel, field: &crate::cmd::cam_field::Field, bending: bool) -> Self {
+        let [dx, dy] = stock.field().cell_size();
+        let [cw, ch] = field.cell_size();
+        let (n, rows) = stock.grid();
+        // Clip-only indexes need no moment storage, updates or Fenwick sums.
+        let count = if bending { n } else { 0 };
+        let mut slices = vec![Moments::default(); count];
+        let mut offsets = Vec::with_capacity(n * rows + 1);
+        let mut bands = Vec::with_capacity(n * rows);
+        offsets.push(0);
+        for j in 0..rows {
+            let y = stock.field().cell_centre(0, j)[1];
+            for i in 0..n {
+                stock.for_each_cell_interval(j * n + i, |lo, hi| {
+                    if let Some(slice) = slices.get_mut(i) {
+                        slice.add(y, dy, lo, hi, 1.);
+                    }
+                    bands.push((lo, hi));
+                });
+                offsets.push(bands.len());
+            }
+        }
+        let mut beam = Self {
+            x: overlaps(field.nx, cw, n, dx),
+            y: overlaps(field.ny, ch, rows, dy),
+            width: stock.field().width,
+            offsets,
+            bands,
+            dx,
+            columns: n,
+            stop: count,
+            slices,
+            inverse: vec![0.; count],
+            tree: vec![[0.; 3]; count + 1],
+            dirty: vec![true; count],
+            touched: (0..count).collect(),
+        };
+        beam.refresh();
+        beam
+    }
+
+    /// Clip each verifier delta against the original physical bands. The
+    /// conservative collision field may include extra stock at cell boundaries.
+    /// Return physical volume and maximum axial engagement (excluding voids).
+    #[inline]
+    pub fn remove(&mut self, cell: usize, removed: impl Iterator<Item = (f64, f64)> + Clone) -> (f64, f64) {
+        let nx = self.x.len();
+        let mut volume = 0.;
+        let mut ap = 0_f64;
+        for x in &self.x[cell % nx] {
+            let i = x.index;
+            let weight = -x.width / self.dx;
+            for y in &self.y[cell / nx] {
+                let k = y.index * self.columns + i;
+                // Sum disjoint contact along Z, never across neighbouring XY columns.
+                let mut cell_ap = 0.;
+                for &(a, b) in &self.bands[self.offsets[k]..self.offsets[k + 1]] {
+                    for (lo, hi) in removed.clone() {
+                        let (l, r) = (a.max(lo), b.min(hi));
+                        if l < r {
+                            cell_ap += r - l;
+                            if let Some(slice) = self.slices.get_mut(i) {
+                                slice.add(y.centre, y.width, l, r, weight);
+                            }
+                        }
+                    }
+                }
+                if cell_ap > 0. {
+                    ap = ap.max(cell_ap);
+                    volume += x.width * y.width * cell_ap;
+                    if let Some(dirty) = self.dirty.get_mut(i) && !*dirty {
+                        *dirty = true;
+                        self.touched.push(i);
+                    }
+                }
+            }
+        }
+        (volume, ap)
+    }
+
+    pub fn refresh(&mut self) {
+        for i in self.touched.drain(..) {
+            self.dirty[i] = false;
+            let moment = self.slices[i].minimum();
+            if moment <= 1e-9 {
+                self.stop = self.stop.min(i);
+                continue;
+            }
+            let inv = moment.recip();
+            let w = (inv - self.inverse[i]) * self.dx;
+            self.inverse[i] = inv;
+            let x = (i as f64 + 0.5) * self.dx;
+            let mut k = i + 1;
+            while k < self.tree.len() {
+                let sums = &mut self.tree[k];
+                sums[0] += w;
+                sums[1] += x * w;
+                sums[2] += (x * x + self.dx * self.dx / 12.) * w;
+                k += k & k.wrapping_neg();
+            }
+        }
+    }
+
+    pub fn flex_at_x(&self, x: f64, force: f64, modulus: f64) -> Option<f64> {
+        let width = self.width;
+        let l = (x + width * 0.5).clamp(0., width);
+        if l > self.stop as f64 * self.dx + 1e-9 || modulus <= 0. {
+            return None;
+        }
+        let mut k = self.stop.min((l / self.dx) as usize);
+        let rem = l - k as f64 * self.dx;
+        let mut integral = self.inverse.get(k).copied().unwrap_or_default() * rem.powi(3) / 3.;
+        while k != 0 {
+            let [a, b, c] = self.tree[k];
+            integral += l * l * a - 2. * l * b + c;
+            k &= k - 1;
+        }
+        let delta = integral * force / modulus;
+        (delta.is_finite() && delta >= 0.).then_some(delta)
     }
 }

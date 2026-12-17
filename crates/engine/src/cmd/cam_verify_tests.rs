@@ -3936,3 +3936,185 @@ fn wave9_one_second_thermal_threshold_is_independent_of_segmentation() {
     assert_eq!(warnings(3, 2.), 1);
     assert_eq!(warnings(5, 1.), 0);
 }
+
+mod wave10_tests {
+    use super::*;
+    use crate::cmd::cam_stock::StockModel;
+    use crate::schema::cam::CamFlexTool;
+
+    fn slot(n: usize) -> Program {
+        let mut cutter = tool(Some(10.));
+        cutter.radius = 1.;
+        cutter.shank_radius = 1.5875;
+        cutter.overall_length = Some(38.);
+        cutter.flutes = None;
+        let mut ops = one_op(0.8, 2.);
+        ops[0].kind = "bore".into();
+        ops[0].rpm = 10000.;
+        ops[0].feed = 600.;
+        let at = |i: usize| [-10. + 20. * i as f64 / n as f64, 0., -0.8];
+        let moves = (0..n).map(|i| move_of(i, at(i), at(i + 1), false, 1.)).collect();
+        Program { tools: vec![cutter], ops, moves, spindle: None }
+    }
+
+    fn run(p: &Program, length: f64, setup: u8, free: bool, target: Option<&Target>) -> Report {
+        let stock = StockModel::blank(STOCK);
+        let tools = [CamFlexTool { tool: 1, stickout_mm: Some(length), substrate: None }];
+        verify_flex(
+            p,
+            STOCK,
+            0.1,
+            target,
+            50,
+            &bench(),
+            false,
+            None,
+            &[],
+            FlexSetup { setup, tools: &tools, stock: Some(&stock), cantilever: free, modulus: Some(3500.) },
+        )
+    }
+
+    #[test]
+    fn wave10_uphill_finishing_load() {
+        let mut p = slot(1);
+        p.ops[0].kind = "parallel".into();
+        p.moves[0].to[2] = -0.1;
+        let report = run(&p, 13., 0, false, None);
+        assert!(report.flex[0].force_n > 0.);
+        p.moves[0].to = [-10., 0., 1.];
+        assert!(run(&p, 13., 0, false, None).flex.is_empty());
+    }
+
+    #[test]
+    fn wave10_split_band_axial_sum() {
+        let mut p = slot(1);
+        p.moves[0].from[2] = -10.;
+        p.moves[0].to[2] = -10.;
+        let mut split = Field::at_cell(STOCK, 0.5);
+        split.end = Some(vec![4.; split.depth.len()]);
+        for cell in 0..split.depth.len() {
+            split.split_bands.insert(cell, vec![(0., 4.), (9., 10.)]);
+        }
+        let physical = StockModel::from_field(split.clone());
+        // Both a split verifier and a conservative solid envelope must account
+        // for all five mm of flute contact without charging the void.
+        for (start, stock) in [(Some(&split), None), (Some(&split), Some(&physical)), (None, Some(&physical))] {
+            let cfg = FlexSetup { setup: 0, tools: &[], stock, cantilever: stock.is_some(), modulus: Some(3500.) };
+            let r = verify_flex(&p, STOCK, 0.5, None, 50, &bench(), false, start, &[], cfg);
+            let peak = &r.flex[0];
+            assert_eq!(peak.ap_mm, 5.);
+            assert_eq!(peak.ae_mm, 2.);
+            let expected = crate::cmd::cam_hold::milling_load(power_for(&bench().material).unwrap().kc, 5., 2., 600., 2., 10000.).unwrap();
+            assert!((peak.force_n - expected).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn wave10_tailstock_clips_conservative_stock() {
+        let mut field = Field::at_cell(STOCK, 0.5);
+        field.depth.fill(0.6);
+        let stock = StockModel::from_field(field);
+        let p = slot(1);
+        for (cantilever, modulus) in [(false, Some(3500.)), (true, None)] {
+            let cfg = FlexSetup { setup: 0, tools: &[], stock: Some(&stock), cantilever, modulus };
+            let r = verify_flex(&p, STOCK, 0.1, None, 50, &bench(), false, None, &[], cfg);
+            let peak = &r.flex[0];
+            assert!((peak.ap_mm - 0.2).abs() < 1e-9);
+            assert_eq!(peak.part_um, (!cantilever).then_some(0.));
+            assert!(peak.tool_um > 0.);
+        }
+    }
+
+    #[test]
+    fn wave10_tailstock_retains_tool_compliance() {
+        let p = slot(1);
+        let free = run(&p, 13., 0, true, None);
+        let supported = run(&p, 13., 0, false, None);
+        assert!(free.flex[0].part_um.unwrap() > 0.);
+        assert_eq!(supported.flex[0].part_um, Some(0.));
+        assert_eq!(free.flex[0].tool_um, supported.flex[0].tool_um);
+    }
+
+    #[test]
+    fn wave10_spring_pass_no_load() {
+        let mut p = slot(1);
+        p.ops.push(p.ops[0].clone());
+        p.ops[1].id = "spring".into();
+        let mut back = move_of(1, p.moves[0].to, p.moves[0].from, false, 1.);
+        back.op = 1;
+        p.moves.push(back);
+        let r = run(&p, 25., 0, false, None);
+        assert_eq!(r.flex.len(), 1);
+        assert_eq!(r.flex[0].op, "pocket-1");
+    }
+
+    #[test]
+    fn wave10_non_library_single_flute() {
+        let r = run(&slot(1), 13., 0, false, None);
+        assert!((r.flex[0].feed_per_tooth_mm - 0.06).abs() < 1e-10);
+    }
+
+    #[test]
+    fn wave10_tiny_chords() {
+        let circle = |n| {
+            let mut program = slot(n);
+            let at = |i| {
+                let angle = std::f64::consts::TAU * i as f64 / n as f64;
+                [5. * angle.cos(), 5. * angle.sin(), -0.8]
+            };
+            for (i, m) in program.moves.iter_mut().enumerate() {
+                m.from = at(i);
+                m.to = at(i + 1);
+            }
+            run(&program, 13., 0, false, None)
+        };
+        let coarse = circle(64);
+        let fine = circle(2048);
+        assert!((coarse.flex[0].force_n - fine.flex[0].force_n).abs() < 1e-9);
+    }
+
+    #[test]
+    fn wave10_multiple_indices() {
+        let mut first = run(&slot(2), 13., 0, true, None);
+        let mut p = slot(1);
+        p.ops[0].id = "side-b".into();
+        let mut next = run(&p, 13., 1, true, None);
+        first.append_flex(&mut next, 2, |i| i + 1);
+        assert_eq!(first.flex[1].op_index, 1);
+        assert_eq!(first.flex[1].setup, 1);
+        assert_eq!(first.flex[1].op, "side-b");
+        assert_eq!(first.flex[1].r#move, 2);
+    }
+
+    #[test]
+    fn wave10_aluminum_bore_stickout() {
+        let p = slot(1);
+        let short = run(&p, 13., 0, false, None);
+        let long = run(&p, 25., 0, false, None);
+        assert!(short.flex[0].total_um < 30. && long.flex[0].total_um > 30.);
+        assert!(!short.findings.iter().any(|f| f.kind == "flex"));
+        assert_eq!(long.findings.iter().filter(|f| f.kind == "flex" && f.severity == "warning").count(), 1);
+        assert_eq!(short.failures, long.failures);
+    }
+
+    #[test]
+    fn wave10_identical_safety_findings() {
+        let p = slot(1);
+        let (map, _) = Target::build(&slab(-12., -12., 12., 12., -0.2), STOCK, 0.1).unwrap();
+        let mut b = bench();
+        b.keepouts.push(crate::cmd::cam_keepout::KeepOut {
+            name: "clamp".to_string(),
+            shape: crate::cmd::cam_keepout::Shape::Box { min: [-2., -2., -1.], max: [2., 2., 6.] },
+            role: crate::cmd::cam_keepout::Role::KeepOut,
+            plate_hole: String::new(),
+            margin: 1.,
+        });
+        let before = verify_on_with(&p, STOCK, 0.1, Some(&map), 50, &b, false);
+        let cfg = FlexSetup { setup: 0, tools: &[], stock: None, cantilever: false, modulus: None };
+        let after = verify_flex(&p, STOCK, 0.1, Some(&map), 50, &b, false, None, &[], cfg);
+        assert!(before.obstacle_moves > 0);
+        let counts = |r: &Report| (r.gouge_cells, r.clearance_cells, r.obstacle_moves, r.failures);
+        assert!(before.gouge_cells > 0);
+        assert_eq!(counts(&before), counts(&after));
+    }
+}
