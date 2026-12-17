@@ -1,6 +1,7 @@
 //! Split out of `cmd::cam` by a pure move; see `super` for the module's own docs.
 
 use super::*;
+use crate::cmd::cam_stock::RegionBands;
 
 /// Whether `cam.job.create`'s parameters describe a cutter of their own.
 ///
@@ -1687,18 +1688,21 @@ pub(crate) fn op_detaches_part_with_side(
     is_rotary: bool,
     resolved_side: Option<cam_core::ops::contour::Side>,
 ) -> bool {
-    op_detaches_part_with_side_ex(spec, op, stock_after, blank_z, face_z, is_rotary, resolved_side, false)
+    let mut targets = Vec::new();
+    contour_release_or_targets(spec, op, stock_after, blank_z, face_z, resolved_side, Some(&mut targets))
+        || contour_targets_detached(stock_after, &targets, is_rotary, None)
 }
 
-pub(crate) fn op_detaches_part_with_side_ex(
+/// Run the independent perimeter checks and collect the enclosed targets
+/// for one stock query across all active contours.
+fn contour_release_or_targets(
     spec: &solidcraft_doc::cam::CamOperation,
     op: &Operation,
     stock_after: &StockModel,
     blank_z: f64,
     face_z: f64,
-    is_rotary: bool,
     resolved_side: Option<cam_core::ops::contour::Side>,
-    skip_stock_spa: bool,
+    targets: Option<&mut Vec<Region>>,
 ) -> bool {
     if !spec.op.trim().eq_ignore_ascii_case("contour") {
         return false;
@@ -1870,7 +1874,7 @@ pub(crate) fn op_detaches_part_with_side_ex(
     }
     flush_loop(&mut cur_pts, &mut cur_max_d, &mut cur_walked, &mut cur_closed, &mut final_loops);
 
-    if !skip_stock_spa {
+    if let Some(targets) = targets {
         let stl = spec.cut.stock_to_leave.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
         for pts in final_loops {
             let kerf_r = pts.first().map_or(0.0, |p0| {
@@ -1903,9 +1907,7 @@ pub(crate) fn op_detaches_part_with_side_ex(
             } else {
                 raw_enclosed
             };
-            if matches!(stock_part_attachment(stock_after, &target_enclosed, false, false, is_rotary), Attachment::Detached) {
-                return true;
-            }
+            targets.push(target_enclosed);
         }
     }
     if has_tabs {
@@ -2023,21 +2025,52 @@ pub(crate) fn any_active_contour_detached_ex(
     is_rotary: bool,
     skip_stock_spa: bool,
 ) -> Option<String> {
-    for (c_spec, c_op) in active {
-        if op_detaches_part_with_side_ex(
-            c_spec,
-            c_op,
-            stock_after,
-            blank_z,
-            face_z,
-            is_rotary,
+    active_contour_release(active, stock_after, blank_z, face_z, is_rotary, skip_stock_spa, None)
+}
+
+fn active_contour_release(
+    active: &[(solidcraft_doc::cam::CamOperation, Operation)],
+    stock_after: &StockModel,
+    blank_z: f64,
+    face_z: f64,
+    is_rotary: bool,
+    skip_stock_spa: bool,
+    cache: Option<&mut PrefixCells>,
+) -> Option<String> {
+    let mut targets = Vec::new();
+    let mut groups = Vec::new();
+    let mut perimeter_release = None;
+    for (spec, op) in active {
+        let start = targets.len();
+        if contour_release_or_targets(
+            spec, op, stock_after, blank_z, face_z,
             Some(cam_core::ops::contour::Side::Outside),
-            skip_stock_spa,
+            (!skip_stock_spa).then_some(&mut targets),
         ) {
-            return Some(c_spec.id.clone());
+            perimeter_release = Some(spec.id.clone());
+            targets.truncate(start);
+            break;
+        }
+        if targets.len() > start {
+            groups.push((&spec.id, start..targets.len()));
         }
     }
-    None
+    let mut local = PrefixCells::default();
+    let mut shared = match cache {
+        Some(cells) => Some(cells),
+        None => (!is_rotary && targets.len() > 1).then_some(&mut local),
+    };
+    if contour_targets_detached(stock_after, &targets, is_rotary, shared.as_deref_mut()) {
+        // Only a failure needs per-operation attribution. Preserve the
+        // original first-offender ordering, including the perimeter test.
+        let single_group = groups.len() == 1;
+        for (id, range) in groups {
+            if single_group || contour_targets_detached(stock_after, &targets[range], is_rotary, shared.as_deref_mut()) {
+                return Some(id.clone());
+            }
+        }
+    }
+    perimeter_release
 }
 
 /// R10-P0-02: Fallible holding decision so missing geometry, target-build failures, or unsampled
@@ -2054,10 +2087,16 @@ impl Attachment {
         !matches!(self, Attachment::Held)
     }
 
-    pub(crate) fn detail(&self) -> Option<&str> {
-        match self {
-            Attachment::Held | Attachment::Detached => None,
-            Attachment::Indeterminate(why) => Some(why.as_str()),
+    fn followup_block(&self, after: &str, contour: impl FnOnce() -> Option<String>) -> Option<String> {
+        if !self.blocks_followup() {
+            return contour().map(|id| {
+                format!("the part is detached at contour `{id}` after `{after}`")
+            });
+        }
+        if let Self::Indeterminate(why) = self {
+            Some(format!("attachment indeterminate after `{after}` ({why})"))
+        } else {
+            Some(format!("the part is detached from the blank after `{after}`"))
         }
     }
 }
@@ -5085,6 +5124,11 @@ fn hole_enclosed_by_outer(hole: &[P2], hole_abs_area: f64, outer: &[P2], outer_a
 /// thin annuli or malformed inputs).
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn try_split_region_components(reg: &Region) -> std::result::Result<Vec<Region>, ()> {
+    // Single normalized exterior loops already carry their bounds and
+    // winding. Avoid rebuilding these for every raw and eroded slab.
+    if let [lp] = reg.loops() && loop_signed_area(lp) > RAW_AREA_EPS {
+        return Ok(vec![reg.clone()]);
+    }
     let mut outers: Vec<(Vec<P2>, f64)> = Vec::new();
     let mut holes: Vec<(Vec<P2>, f64)> = Vec::new();
     for lp in reg.loops() {
@@ -5097,9 +5141,6 @@ pub(crate) fn try_split_region_components(reg: &Region) -> std::result::Result<V
     }
     if outers.is_empty() {
         return if holes.is_empty() { Ok(Vec::new()) } else { Err(()) };
-    }
-    if outers.len() == 1 && holes.is_empty() {
-        return Ok(vec![Region::new(vec![outers.into_iter().next().map(|(o, _)| o).unwrap_or_default()])]);
     }
     let mut comps: Vec<(Vec<Vec<P2>>, f64)> = outers.into_iter().map(|(o, a)| (vec![o], a)).collect();
     for (h, ha) in holes {
@@ -5858,6 +5899,7 @@ enum TargetQuery<'a> {
     FlatComponent {
         cells: Vec<usize>,
         region: &'a Region,
+        bands: RegionBands,
         blank_thick: f64,
     },
     RotaryWitnessed {
@@ -6541,6 +6583,329 @@ pub(crate) fn test_oblique_cut_line_chords(
     Ok(out)
 }
 
+/// Preserve physical slab edges when the intersection is known without a
+/// Boolean. In particular, a rotated blank can touch a rectangular target
+/// along one edge and have non-micron Y endpoints on the other two.
+fn unrounded_flat_intersection(work: &Region, cad: &Region) -> Option<Region> {
+    if poly_covered_by_region_f64(work, cad) {
+        return Some(work.clone());
+    }
+    // Bounds intersection is only an upper bound until BOTH operands cover
+    // it. Limit this second check to quadrilaterals (no holes or islands).
+    if !matches!(work.loops(), [lp] if lp.len() == 4)
+        || !matches!(cad.loops(), [lp] if lp.len() == 4)
+    {
+        return None;
+    }
+    let (a, b) = (work.bounds()?, cad.bounds()?);
+    let (x0, x1) = (a.min.x.max(b.min.x), a.max.x.min(b.max.x));
+    let (y0, y1) = (a.min.y.max(b.min.y), a.max.y.min(b.max.y));
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    let overlap = rect_region_poly(x0, y0, x1, y1);
+    (poly_covered_by_region_f64(&overlap, work) && poly_covered_by_region_f64(&overlap, cad))
+        .then_some(overlap)
+}
+
+/// Cover the actual intersection in the input coordinate system. Between
+/// consecutive vertex Xs, even-odd spans of either polygon are trapezoids
+/// (including holes). Intersect each pair by taking max(lower), min(upper).
+/// Break at line crossings for tightness. On each substrip even a misplaced
+/// crossing can only enlarge the cover: either lower line is a lower bound,
+/// and either upper line an upper bound throughout. Never discard a piece
+/// because Region::new normalized away a tiny loop.
+fn certify_flat_overlap(work: &Region, cad: &Region, mut prove: impl FnMut(&Region) -> bool) -> bool {
+    let (Some(a), Some(b)) = (work.bounds(), cad.bounds()) else { return false };
+    let left = a.min.x.max(b.min.x);
+    let right = a.max.x.min(b.max.x);
+    if left >= right {
+        return false;
+    }
+    let mut xs = vec![left, right];
+    let mut edges = [Vec::new(), Vec::new()];
+    for (list, reg) in edges.iter_mut().zip([work, cad]) {
+        for lp in reg.loops() {
+            for (&p, &q) in lp.iter().zip(lp.iter().cycle().skip(1)) {
+                if !p.x.is_finite() || !p.y.is_finite() {
+                    return false;
+                }
+                if left < p.x && p.x < right {
+                    xs.push(p.x);
+                }
+                let (l, r) = if p.x < q.x { (p, q) } else { (q, p) };
+                if l.x < r.x && r.x > left && l.x < right {
+                    list.push((l, r));
+                }
+            }
+        }
+    }
+    xs.sort_by(f64::total_cmp);
+    xs.dedup();
+    if xs.len() > 4096 {
+        return false;
+    }
+    let mut certified = 0;
+    let mut spans: [Vec<[f64; 2]>; 2] = [Vec::new(), Vec::new()];
+    for strip in xs.windows(2) {
+        let (x0, x1) = (strip[0], strip[1]);
+        for (lines, list) in spans.iter_mut().zip(&edges) {
+            lines.clear();
+            for &(p, q) in list {
+                if p.x <= x0 && q.x >= x1 {
+                    let y = |x: f64| p.y + (q.y - p.y) * ((x - p.x) / (q.x - p.x));
+                    lines.push([y(x0), y(x1)]);
+                }
+            }
+            lines.sort_by(|u, v| (u[0] + u[1]).total_cmp(&(v[0] + v[1])));
+            if lines.len() % 2 != 0 || lines.windows(2).any(|w| w[0][0] > w[1][0] + 1e-10 || w[0][1] > w[1][1] + 1e-10) {
+                return false;
+            }
+        }
+        for wa in spans[0].chunks_exact(2) {
+            for ca in spans[1].chunks_exact(2) {
+                let lines = [wa[0], ca[0], wa[1], ca[1]];
+                let mut cuts = vec![0.0, 1.0];
+                for i in 0..4 {
+                    for j in 0..i {
+                        let d = lines[i][0] - lines[j][0];
+                        let e = lines[i][1] - lines[j][1];
+                        if (d < 0.0 && e > 0.0) || (d > 0.0 && e < 0.0) {
+                            cuts.push(d / (d - e));
+                        }
+                    }
+                }
+                cuts.sort_by(f64::total_cmp);
+                cuts.dedup();
+                for interval in cuts.windows(2) {
+                    let (s, t) = (interval[0], interval[1]);
+                    let m = (s + t) * 0.5;
+                    let y = |i: usize, u: f64| lines[i][0] + u * (lines[i][1] - lines[i][0]);
+                    let lo = if y(0, m) > y(1, m) { 0 } else { 1 };
+                    let hi = if y(2, m) < y(3, m) { 2 } else { 3 };
+                    let pad = 1e-10 + 32.0 * f64::EPSILON * lines.iter().flatten().fold(0.0_f64, |v, u| v.max(u.abs()));
+                    // Clip the interval against the (outward padded) linear
+                    // gap. A point contact at one end must not extend the
+                    // residual all the way to the opposite end of this strip.
+                    let gs = y(hi, s) - y(lo, s) + pad;
+                    let gt = y(hi, t) - y(lo, t) + pad;
+                    if gs < 0.0 && gt < 0.0 {
+                        continue;
+                    }
+                    let s = if gs < 0.0 { s + (t - s) * (gs / (gs - gt)) } else { s };
+                    let t = if gt < 0.0 { t - (t - s) * (gt / (gt - gs)) } else { t };
+                    let (l, r) = (x0 + (x1 - x0) * s, x0 + (x1 - x0) * t);
+                    let (ls, lt, hs, ht) = (y(lo, s), y(lo, t), y(hi, s), y(hi, t));
+                    // A nearly empty or vertical strip still needs a proof.
+                    let mut piece = Region::new(vec![vec![
+                        P2::new(l, ls - pad),
+                        P2::new(r, lt - pad),
+                        P2::new(r, ht.max(lt) + pad),
+                        P2::new(l, hs.max(ls) + pad),
+                    ]]);
+                    if piece.is_empty() || r <= l {
+                        // Leave enough area for Region::new even if the box
+                        // retry below retains just one quadrant at a corner.
+                        let p = 0.00005 + pad;
+                        piece = rect_region_poly(l - p, ls.min(lt) - p, r + p, hs.max(ht).max(ls).max(lt) + p);
+                    }
+                    if piece.is_empty() || certified >= 512 {
+                        return false;
+                    }
+                    if !prove(&piece) {
+                        // A padded triangle can have a closing edge too short to
+                        // represent its swept quad. Retry with a rectangular cover,
+                        // keeping the original input bounds at shared cell seams.
+                        // The true overlap is inside all three boxes independently.
+                        let Some(bb) = piece.bounds() else { return false };
+                        let (x0, x1) = (bb.min.x.max(left), bb.max.x.min(right));
+                        let (y0, y1) = (bb.min.y.max(a.min.y).max(b.min.y), bb.max.y.min(a.max.y).min(b.max.y));
+                        if x0 >= x1 || y0 >= y1 {
+                            return false;
+                        }
+                        let cover = rect_region_poly(x0, y0, x1, y1);
+                        if cover.is_empty() || cover.loops() == piece.loops() || !prove(&cover) {
+                            return false;
+                        }
+                    }
+                    certified += 1;
+                }
+            }
+        }
+    }
+    certified > 0
+}
+
+/// Every child must be certified and the original must be covered exactly.
+/// This fallback only operates on convex pieces from the flat intersection.
+fn certify_flat_piece(piece: &Region, mut prove: impl FnMut(&Region) -> bool) -> bool {
+    let mut stack = vec![(piece.clone(), 0)];
+    let mut remaining = 63;
+    while let Some((part, depth)) = stack.pop() {
+        if remaining == 0 {
+            return false;
+        }
+        remaining -= 1;
+        if prove(&part) {
+            continue;
+        }
+        let Some(b) = part.bounds() else { return false };
+        if depth >= 8 {
+            return false;
+        }
+        let x = b.max.x - b.min.x >= b.max.y - b.min.y;
+        let mid = if x { (b.min.x + b.max.x) * 0.5 } else { (b.min.y + b.max.y) * 0.5 };
+        let Some((u, v)) = split_single_loop_halfplane_f64(&part, x, mid) else { return false };
+        if u.is_empty() || v.is_empty() || !poly_covered_by_pair_f64(&part, &u, &v) {
+            return false;
+        }
+        stack.push((u, depth + 1));
+        stack.push((v, depth + 1));
+    }
+    true
+}
+
+fn region_exit_only(reg: &Region, bands: &RegionBands, bounds: cam_core::geom::Bounds, v: [f64; 2]) -> bool {
+    let y0 = bounds.min.y - 1e-8;
+    let y1 = bounds.max.y + 1e-8;
+    let mut exit = false;
+    let mut check = |(p, q): (P2, P2)| {
+        if p.x.max(q.x) < bounds.min.x - 1e-8 || p.x.min(q.x) > bounds.max.x + 1e-8
+            || p.y.max(q.y) < y0 || p.y.min(q.y) > y1
+        {
+            return true;
+        }
+        exit = true;
+        (q.x - p.x) * v[1] - (q.y - p.y) * v[0] < -1e-10
+    };
+    let all_exit = if let Some(mut edges) = bands.edges_over_y(y0, y1) {
+        edges.all(&mut check)
+    } else {
+        reg.loops().iter().all(|lp| {
+            lp.iter().copied().zip(lp.iter().copied().cycle().skip(1)).all(&mut check)
+        })
+    };
+    all_exit && exit
+}
+
+fn same_regions(a: &[Region], b: &[Region]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(p, q)| p.loops() == q.loops())
+}
+
+// A run is only a request for a stronger, full-span certificate. Preserve
+// individual nodes for witness sampling and for retrying failed certificates.
+fn extend_flat_run(
+    run: &mut std::ops::Range<usize>,
+    next: usize,
+    anchored: &[bool],
+    lo: &[f64],
+    hi: &[f64],
+    previous: &Region,
+    current: &Region,
+) -> bool {
+    if run.end != next || !anchored[run.start] || !anchored[next]
+        || hi[next - 1] != lo[next] || previous.loops() != current.loops()
+    {
+        return false;
+    }
+    run.end += 1;
+    true
+}
+
+// The polygons are XY-only. No depth-dependent decision is stored here.
+enum FlatAudit {
+    Complete,
+    Remainder(Region),
+    Whole,
+    Collapsed,
+}
+
+struct FlatCandidates {
+    parts: Vec<Region>,
+    audit: FlatAudit,
+}
+
+fn flat_candidates(work: &Region, cad: &Region, bands: Option<&RegionBands>) -> std::result::Result<FlatCandidates, &'static str> {
+    let uniform = work.bounds().and_then(|b| {
+        bands.and_then(|index| index.uniform([b.min.x, b.min.y, b.max.x, b.max.y]))
+    });
+    if uniform == Some(false) {
+        return Ok(FlatCandidates { parts: Vec::new(), audit: FlatAudit::Complete });
+    }
+    let exact = if uniform == Some(true) {
+        Some(work.clone())
+    } else {
+        unrounded_flat_intersection(work, cad)
+    };
+    let (inter, audit) = if let Some(inter) = exact {
+        (inter, FlatAudit::Complete)
+    } else {
+        let inter = work.intersection_unsimplified(cad)
+            .map_err(|_| "2D intersection failed during outer raw verification")?;
+        let audit = if inter.loops() == work.loops() {
+            FlatAudit::Complete
+        } else if inter.area().abs() <= RAW_AREA_EPS {
+            if region_overlaps_region_interior_f64(work, cad) { FlatAudit::Collapsed } else { FlatAudit::Complete }
+        } else {
+            // Both micron Booleans can drop material. Without a certified
+            // partition, the entire unrounded intersection needs a proof.
+            match work.difference_unsimplified(&inter) {
+                Ok(rem) if poly_covered_by_pair_f64(work, &inter, &rem) => {
+                    if region_overlaps_region_interior_f64(&rem, cad) {
+                        FlatAudit::Remainder(rem)
+                    } else {
+                        FlatAudit::Complete
+                    }
+                }
+                _ => FlatAudit::Whole,
+            }
+        };
+        (inter, audit)
+    };
+    let parts = if inter.area().abs() <= RAW_AREA_EPS {
+        Vec::new()
+    } else {
+        try_split_region_components(&inter).map_err(|_| "orphaned hole loop during outer CAD splitting")?
+    };
+    Ok(FlatCandidates { parts, audit })
+}
+
+fn outer_residual(shape: &Region, anchors: &[Region]) -> std::result::Result<Region, ()> {
+    if anchors.is_empty() {
+        return Ok(shape.clone());
+    }
+    let diff = shape.difference_many_unsimplified(anchors).map_err(|_| ())?;
+    let mut cover = Vec::with_capacity(anchors.len() + 1);
+    if diff.area().abs() > RAW_AREA_EPS {
+        cover.push(diff.clone());
+    }
+    cover.extend_from_slice(anchors);
+    // R40-P0-03. Never trust a micron subtraction that lost a wedge.
+    Ok(if poly_covered_by_union_f64(shape, &cover) { diff } else { shape.clone() })
+}
+
+/// Candidate slabs only. Callers retain their exact overlap predicate.
+/// Components of one slab may share identical endpoints.
+fn z_candidates(
+    lo: &[f64],
+    hi: &[f64],
+    start: usize,
+    end: usize,
+    sorted: bool,
+    min_hi: f64,
+    max_lo: f64,
+) -> std::ops::Range<usize> {
+    if !sorted || end.saturating_sub(start) < 16 {
+        return start..end;
+    }
+    let first = start + hi[start..end].partition_point(|&h| h < min_hi);
+    let last = start + lo[start..end].partition_point(|&l| l <= max_lo);
+    first..last.max(first)
+}
+
+const JOIN_MM: f64 = 0.25;
+const FLOOR_CLEARANCE_MM: f64 = JOIN_MM + 0.010 + 1e-9;
+
 fn stock_queries_attachment(
     stock_after: &StockModel,
     queries: &[TargetQuery<'_>],
@@ -6580,7 +6945,7 @@ fn stock_queries_attachment_ex(
             return Attachment::Indeterminate("intended part geometry produced no samples on the planning grid".to_string());
         }
     }
-    const JOIN_MM: f64 = 0.25;
+
     const MAT_MIN_MM: f64 = crate::cmd::cam_stock::GONE_MM;
 
     // R15-P0-01..R18-P1-02: Unified exact analytical obstacle engine (discs, sloping/ball/cone
@@ -6648,6 +7013,7 @@ fn stock_queries_attachment_ex(
         }
     }
     let has_obstacles = !obstacles.is_empty();
+    let top_down = !is_rotary && stock_after.top_down_floor().is_some();
 
     let pt_seg_dist = pt_seg_dist_f64;
     let seg_box_dist = |a: [f64; 2], b: [f64; 2], cx0: f64, cy0: f64, cx1: f64, cy1: f64| -> f64 {
@@ -7223,6 +7589,12 @@ fn stock_queries_attachment_ex(
             Ok(result)
         }
     }
+    #[derive(Clone, PartialEq)]
+    enum AirCut {
+        Rect([f64; 4]),
+        Corner([f64; 2]),
+        Rounded([f64; 4]),
+    }
     type PieceKey = (usize, bool, [u64; 10]);
     #[derive(Default)]
     struct SliceWork {
@@ -7230,9 +7602,12 @@ fn stock_queries_attachment_ex(
         coverage: std::collections::BTreeMap<(usize, [u64; 4]), bool>,
         windows: std::collections::BTreeMap<usize, Region>,
         pieces: std::collections::BTreeMap<PieceKey, (Vec<Region>, usize)>,
-        clip_components: std::collections::BTreeMap<usize, Vec<Region>>,
         component_windows: std::collections::BTreeMap<(usize, usize), Region>,
         difference_memo: BooleanMemo,
+        // SliceWork belongs to one cell and one immutable SlabCuts plan.
+        // Checkpoints end only at a completed subtraction batch.
+        base: Option<(SliceBound, [u64; 4], Vec<AirCut>)>,
+        checkpoints: Vec<(usize, Region)>,
     }
     let merge_slice_stats = |st_d: AttachmentStats| {
         diag_oblique_arcs.set(diag_oblique_arcs.get() + st_d.oblique_arc_obstacles_processed);
@@ -7246,6 +7621,96 @@ fn stock_queries_attachment_ex(
         diag_stationary_ball_obs_recovered
             .set(diag_stationary_ball_obs_recovered.get() + st_d.stationary_ball_obs_recovered);
     };
+    // These depend on the input polygons alone. Share them across cells,
+    // slabs and both survivor bounds. Invalid unused clips stay unevaluated.
+    let clip_bands: Vec<_> = field.clip_regions.iter().map(RegionBands::new).collect();
+    let region_bands: Vec<_> = field.subcell_regions.iter().map(|(r, _, _)| RegionBands::new(r)).collect();
+    let clip_components: Vec<_> = field.clip_regions.iter().map(|_| std::sync::OnceLock::new()).collect();
+    let region_components: Vec<_> = field.subcell_regions.iter().map(|_| std::sync::OnceLock::new()).collect();
+    // Adjacent cells and repeated slabs ask for identical capsule polygons.
+    // One bounded slot per obstacle and bound. The bit key also distinguishes
+    // clipped endpoints, variable radii and the two tessellation resolutions.
+    type CapSlot = std::sync::OnceLock<Box<([u64; 6], Region)>>;
+    let caps: Vec<[CapSlot; 3]> = (0..obstacles.len().min(8192)).map(|_| Default::default()).collect();
+    // Cull once per cell, retaining the original bins for all Z events,
+    // witness tests and neighborhood queries. A long diagonal's row span
+    // also includes the square corners outside the circular cutter ends.
+    let prepare_cuts = |ids: &[usize], [x0, y0, x1, y1]: [f64; 4], expansion: f64| {
+        let pad = expansion + CLIPPER_INFLATE_QUANT_EPS;
+        let mut last_clip = None;
+        let local = ids.iter().copied().filter(|&oi| {
+            let ObsEntry::Swept(c) = obstacles[oi] else { return true };
+            if seg_box_dist(c.a, c.b, x0, y0, x1, y1) >= c.radius + c.chord_err.max(0.0) + pad {
+                return false;
+            }
+            let Some(ci) = c.clip_idx else { return true };
+            if let Some((last, keep)) = last_clip && last == ci {
+                return keep;
+            }
+            let keep = clip_bands.get(ci).and_then(|bands| {
+                bands.uniform([x0 - pad, y0 - pad, x1 + pad, y1 + pad])
+            }) != Some(false);
+            last_clip = Some((ci, keep));
+            keep
+        }).collect();
+        SlabCuts::new(local, &obstacles, is_rotary || blank_sec.is_some())
+    };
+    // Each quadrant is an entire closed box, never a sample. A convex
+    // guaranteed cylinder containing its corners removes the whole box.
+    // The minimum certified depth across the four boxes clears the cell.
+    let cleared_slabs = |events: &[f64], obs: &[usize], rect: [f64; 4]| -> usize {
+        if is_rotary || events.len() < 2 || obs.is_empty() {
+            return 0;
+        }
+        let [x0, y0, x1, y1] = rect;
+        let padded = [x0 - 0.002, y0 - 0.002, x1 + 0.002, y1 + 0.002];
+        let [x0, y0, x1, y1] = padded;
+        let mut depths = [events[0]; 4];
+        let mut last_clip = None;
+        for &oi in obs {
+            if depths.iter().all(|&h| h >= events[events.len() - 1]) {
+                return events.len() - 1;
+            }
+            match obstacles[oi] {
+                ObsEntry::Swept(cut) => {
+                    let Some((r, lo, hi)) = cut.guaranteed_cyl() else { continue };
+                    if lo > events[0] || depths.iter().all(|&h| hi <= h) {
+                        continue;
+                    }
+                    if let Some(ci) = cut.clip_idx {
+                        let Some(cr) = field.clip_regions.get(ci) else { continue };
+                        if !matches!(last_clip, Some((prev, _)) if prev == ci) {
+                            let covers = clip_bands[ci].uniform(padded).unwrap_or_else(|| {
+                                crate::cmd::cam_stock::region_strictly_covers_box_exact(cr, x0, y0, x1, y1)
+                            });
+                            last_clip = Some((ci, covers));
+                        }
+                        if last_clip != Some((ci, true)) {
+                            continue;
+                        }
+                    }
+                    extend_cleared_depths(&mut depths, padded, cut.a, cut.b, r, hi);
+                }
+                ObsEntry::Region { idx, d_lo, d_hi } if d_lo <= events[0] && depths.iter().any(|&h| d_hi > h) => {
+                    if region_bands[idx].uniform(padded).unwrap_or_else(|| {
+                        crate::cmd::cam_stock::region_strictly_covers_box_exact(
+                            &field.subcell_regions[idx].0, x0, y0, x1, y1,
+                        )
+                    }) {
+                        for h in &mut depths {
+                            *h = h.max(d_hi);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let cleared = depths.into_iter().fold(f64::INFINITY, f64::min);
+        events.partition_point(|&z| z <= cleared).saturating_sub(1)
+    };
+    let attach_perf = std::env::var_os("SC_CAM_ATTACH_PERF").is_some();
+    let reused_sweeps = std::sync::atomic::AtomicUsize::new(0);
+    let subtractions = std::sync::atomic::AtomicUsize::new(0);
     let build_cell_raw_slice = |i: usize,
                                 j: usize,
                                 cell_x0: f64,
@@ -7254,11 +7719,12 @@ fn stock_queries_attachment_ex(
                                 cell_y1: f64,
                                 za: f64,
                                 zb: f64,
-                                obs_list: &[usize],
+                                plan: &SlabCuts,
                                 bound: SliceBound,
                                 work: &mut SliceWork|
      -> std::result::Result<Option<RawSlice>, ()> {
-        let SliceWork { diag: d, coverage, windows, pieces, clip_components, component_windows, difference_memo } = work;
+        let obs_list = &plan.ids;
+        let SliceWork { diag: d, coverage, windows, pieces, component_windows, difference_memo, base, checkpoints } = work;
         difference_memo.rewind();
         let half_req = match bound {
             SliceBound::Eroded => half_req,
@@ -7303,7 +7769,9 @@ fn stock_queries_attachment_ex(
             }
         }
 
-        let mut cut_polys: Vec<Region> = Vec::new();
+        // Defer even neighbor polygons until the analytical pre-scan
+        // succeeds. Preserve the original order for subtraction.
+        let mut air = Vec::new();
         if half_req > 1e-9 {
             // Trim non-anchor empty cardinal boundaries by `half_req`.
             let left_air = if i == 0 { false } else { !cell_has_mat_at(i - 1, j, zm) };
@@ -7363,16 +7831,16 @@ fn stock_queries_attachment_ex(
                             if nx0 <= rx0 + 1e-6 && nx1 >= rx1 - 1e-6 && ny0 <= ry0 + 1e-6 && ny1 >= ry1 - 1e-6 {
                                 return Ok(None);
                             }
-                            cut_polys.push(rect_region(nx0, ny0, nx1, ny1));
+                            air.push(AirCut::Rect([nx0, ny0, nx1, ny1]));
                         } else if di.abs() == 1 && dj.abs() == 1 {
                             // Adjacent diagonal empty neighbor: exact Euclidean intrusion into cell `(i, j)`
                             // is the disk `B(shared_corner, half_req)` (NOT an L_inf square of radius √2·half_req!).
                             let cx_pt = if di < 0 { cell_x0 } else { cell_x1 };
                             let cy_pt = if dj < 0 { cell_y0 } else { cell_y1 };
-                            cut_polys.push(capsule_region([cx_pt, cy_pt], [cx_pt, cy_pt], half_req, 8, false));
+                            air.push(AirCut::Corner([cx_pt, cy_pt]));
                         } else {
                             // Multi-cell diagonal neighbor on fine grids: exact Euclidean rounded inflation.
-                            cut_polys.push(rect_region(raw_nx0, raw_ny0, raw_nx1, raw_ny1).try_inflate(half_req).map_err(|_| ())?);
+                            air.push(AirCut::Rounded([raw_nx0, raw_ny0, raw_nx1, raw_ny1]));
                         }
                     }
                 }
@@ -7380,7 +7848,7 @@ fn stock_queries_attachment_ex(
         }
         }
 
-        if obs_list.is_empty() && cut_polys.is_empty() {
+        if obs_list.is_empty() && air.is_empty() {
             return Ok(Some(RawSlice::Rect([rx0, ry0, rx1, ry1])));
         }
 
@@ -7389,7 +7857,7 @@ fn stock_queries_attachment_ex(
         let win_y0 = cell_y0 - (reach_y as f64) * ch;
         let win_x1 = cell_x1 + (reach_x as f64) * cw;
         let win_y1 = cell_y1 + (reach_y as f64) * ch;
-        let win_reg = rect_region(win_x0, win_y0, win_x1, win_y1);
+        let win_reg = std::cell::LazyCell::new(|| rect_region(win_x0, win_y0, win_x1, win_y1));
         let mut pcs: Vec<([f64; 2], [f64; 2], f64)> = Vec::new();
         let mut tmp_chords: Vec<(f64, f64)> = Vec::new();
 
@@ -7422,23 +7890,41 @@ fn stock_queries_attachment_ex(
                 return answer;
             }
             let answer = field.clip_regions.get(ci).is_some_and(|cr| {
-                crate::cmd::cam_stock::region_strictly_covers_box_exact(
-                    cr,
-                    rect[0],
-                    rect[1],
-                    rect[2],
-                    rect[3],
-                )
+                clip_bands[ci].uniform(rect).unwrap_or_else(|| {
+                    crate::cmd::cam_stock::region_strictly_covers_box_exact(cr, rect[0], rect[1], rect[2], rect[3])
+                })
             });
             if coverage.len() < 4096 {
                 coverage.insert(key, answer);
             }
             answer
         };
+        // The cell and plan are fixed. The initial rectangle and every
+        // neighbor intrusion must also match before a batch can be reused.
+        let fixed = plan.fixed_prefix(za, zb);
+        let rect_key = [rx0, ry0, rx1, ry1].map(f64::to_bits);
+        if fixed == 0 {
+            checkpoints.clear();
+        } else if !matches!(base.as_ref(), Some((b, rect, cuts)) if *b == bound && *rect == rect_key && *cuts == air) {
+            checkpoints.clear();
+            *base = Some((bound, rect_key, air.clone()));
+        }
+        checkpoints.truncate(checkpoints.partition_point(|(end, _)| *end <= fixed));
+        let start = checkpoints.last().map_or(0, |(end, _)| *end);
+        if attach_perf && start > 0 {
+            reused_sweeps.fetch_add(start, std::sync::atomic::Ordering::Relaxed);
+        }
+        if start > 0 {
+            air.clear();
+            if checkpoints.last().is_some_and(|(_, s)| s.is_empty()) {
+                return Ok(None);
+            }
+        }
+        let candidates = plan.candidates(start, za);
         // Fast zero-allocation pre-scan: if any single active obstacle completely clears
         // `[rx0, rx1] × [ry0, ry1]` over `[za, zb]`, return `Ok(None)` immediately without
         // constructing any intermediate capsule polygons or calling Clipper2!
-        for &oi in obs_list {
+        for &oi in candidates.clone() {
             match obstacles[oi] {
                 ObsEntry::Swept(cut) => {
                     let (d_lo, d_hi) = cut.depth_envelope();
@@ -7476,13 +7962,11 @@ fn stock_queries_attachment_ex(
                     if z_active {
                         let reg = &field.subcell_regions[idx].0;
                         let margin = if outer_survivor { 0.0025 } else { 0.0 };
-                        if crate::cmd::cam_stock::region_strictly_covers_box_exact(
-                            reg,
-                            rx0 - margin,
-                            ry0 - margin,
-                            rx1 + margin,
-                            ry1 + margin,
-                        ) {
+                        if region_bands[idx].uniform([rx0 - margin, ry0 - margin, rx1 + margin, ry1 + margin])
+                            .unwrap_or_else(|| crate::cmd::cam_stock::region_strictly_covers_box_exact(
+                                reg, rx0 - margin, ry0 - margin, rx1 + margin, ry1 + margin,
+                            ))
+                        {
                             return Ok(None);
                         }
                     }
@@ -7490,16 +7974,34 @@ fn stock_queries_attachment_ex(
                 _ => {}
             }
         }
+        let mut cut_polys = Vec::new();
+        for intrusion in air {
+            cut_polys.push(match intrusion {
+                AirCut::Rect([x0, y0, x1, y1]) => rect_region(x0, y0, x1, y1),
+                AirCut::Corner(p) => capsule_region(p, p, half_req, 8, false),
+                AirCut::Rounded([x0, y0, x1, y1]) => rect_region(x0, y0, x1, y1).try_inflate(half_req).map_err(|_| ())?,
+            });
+        }
         let mut subtract_chunk = |subject: &Region, chunk: &[Region]| -> std::result::Result<Region, ()> {
-            let compute = || subject.difference_many_unsimplified(chunk).map_err(|_| ());
-            if bound == SliceBound::Eroded {
+            let compute = || {
+                if attach_perf {
+                    subtractions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                subject.difference_many_unsimplified(chunk).map_err(|_| ())
+            };
+            if bound == SliceBound::Eroded || !plan.full_depths.is_empty() {
                 difference_memo.eval(subject, chunk, compute)
             } else {
                 compute()
             }
         };
-        let mut surv_acc: Option<Region> = None;
-        for &oi in obs_list {
+        let mut surv_acc = checkpoints.last().map(|(_, s)| s.clone());
+        let subject_box = |s: Option<&Region>| {
+            s.and_then(Region::bounds)
+                .map_or([rx0, ry0, rx1, ry1], |b| [b.min.x, b.min.y, b.max.x, b.max.y])
+        };
+        let mut remaining = subject_box(surv_acc.as_ref());
+        for (offset, &oi) in candidates.enumerate() {
             match obstacles[oi] {
                 ObsEntry::Swept(cut) => {
                     let (d_lo, d_hi) = cut.depth_envelope();
@@ -7523,6 +8025,25 @@ fn stock_queries_attachment_ex(
                         cut.try_slice_slab_pieces(za, zb, &mut pcs)?;
                     }
                     let cap_segs = if bound == SliceBound::Eroded { 16 } else { 24 };
+                    let cap = |p: [f64; 2], q: [f64; 2], radius: f64, segs: usize| {
+                        let build = || capsule_region(p, q, radius, segs, outer_survivor);
+                        if let Some(slots) = caps.get(oi) {
+                            let key = [p[0].to_bits(), p[1].to_bits(), q[0].to_bits(), q[1].to_bits(), radius.to_bits(), segs as u64];
+                            let saved = slots[bound as usize].get_or_init(|| Box::new((key, build())));
+                            if saved.0 == key {
+                                return saved.1.clone();
+                            }
+                        }
+                        build()
+                    };
+                    let direct_cap = |p, q, radius| {
+                        let poly = cap(p, q, radius, cap_segs);
+                        if plan.ids.len() >= 16 {
+                            local_capsule(&poly, remaining)
+                        } else {
+                            poly
+                        }
+                    };
                     let clip_reg = cut.clip_idx.and_then(|ci| field.clip_regions.get(ci));
                     let clip_covers_whole = cut.clip_idx.is_some_and(|ci| clip_covers_box(ci, cov_rect));
                     for &(p0, p1, r_eff) in &pcs {
@@ -7542,7 +8063,7 @@ fn stock_queries_attachment_ex(
                                 if rect_fully_inside_capsule(p0, p1, r_inf) {
                                     return Ok(None);
                                 }
-                                let cap_p = capsule_region(p0, p1, r_inf, cap_segs, outer_survivor);
+                                let cap_p = direct_cap(p0, p1, r_inf);
                                 if !cap_p.is_empty() {
                                     cut_polys.push(cap_p);
                                 }
@@ -7559,7 +8080,7 @@ fn stock_queries_attachment_ex(
                                 }
                                 let piece_start = cut_polys.len();
                                 let recovered_before = d.partial_obs_recovered;
-                                let cap_reg = capsule_region(p0, p1, r_eff, 24, outer_survivor);
+                                let cap_reg = cap(p0, p1, r_eff, 24);
                                 if cap_reg.is_empty() {
                                     if pieces.len() < 2048 {
                                         pieces.insert(piece_key, (Vec::new(), 0));
@@ -7593,12 +8114,8 @@ fn stock_queries_attachment_ex(
                                     let exp_x1 = rx1 + half_req;
                                     let exp_y1 = ry1 + half_req;
                                     let pad = half_req + CLIPPER_INFLATE_QUANT_EPS;
-                                    let comps: &[Region] = match clip_components.entry(ci) {
-                                        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                                        std::collections::btree_map::Entry::Vacant(e) => {
-                                            e.insert(try_split_region_components(cr)?)
-                                        }
-                                    };
+                                    let comps = clip_components[ci].get_or_init(|| try_split_region_components(cr))
+                                        .as_ref().map_err(|_| ())?;
                                     for (component_idx, cr_comp) in comps.iter().enumerate() {
                                         if crate::cmd::cam_stock::region_strictly_disjoint_from_box_exact(
                                             cr_comp, exp_x0, exp_y0, exp_x1, exp_y1,
@@ -7689,7 +8206,7 @@ fn stock_queries_attachment_ex(
                             if rect_fully_inside_capsule(p0, p1, r_inf) {
                                 return Ok(None);
                             }
-                            let cap_p = capsule_region(p0, p1, r_inf, cap_segs, outer_survivor);
+                            let cap_p = direct_cap(p0, p1, r_inf);
                             if !cap_p.is_empty() {
                                 cut_polys.push(cap_p);
                             }
@@ -7708,9 +8225,11 @@ fn stock_queries_attachment_ex(
                         let exp_y0 = ry0 - half_req;
                         let exp_x1 = rx1 + half_req;
                         let exp_y1 = ry1 + half_req;
-                        if crate::cmd::cam_stock::region_strictly_disjoint_from_box_exact(
-                            reg, exp_x0, exp_y0, exp_x1, exp_y1,
-                        ) {
+                        if region_bands[idx].uniform([exp_x0, exp_y0, exp_x1, exp_y1])
+                            .map_or_else(|| crate::cmd::cam_stock::region_strictly_disjoint_from_box_exact(
+                                reg, exp_x0, exp_y0, exp_x1, exp_y1,
+                            ), |inside| !inside)
+                        {
                             continue;
                         }
                         if crate::cmd::cam_stock::region_strictly_covers_box_exact(reg, rx0, ry0, rx1, ry1) {
@@ -7742,13 +8261,15 @@ fn stock_queries_attachment_ex(
                             // surviving second loop or broad body can NEVER suppress recovery of a
                             // collapsed sub-micron slit or thin appendage in the same `Region`!
                             let pad = half_req + CLIPPER_INFLATE_QUANT_EPS;
-                            for comp in try_split_region_components(reg)? {
+                            let comps = region_components[idx].get_or_init(|| try_split_region_components(reg))
+                                .as_ref().map_err(|_| ())?;
+                            for comp in comps {
                                 if crate::cmd::cam_stock::region_strictly_disjoint_from_box_exact(
-                                    &comp, exp_x0, exp_y0, exp_x1, exp_y1,
+                                    comp, exp_x0, exp_y0, exp_x1, exp_y1,
                                 ) {
                                     continue;
                                 }
-                                if crate::cmd::cam_stock::region_strictly_covers_box_exact(&comp, rx0, ry0, rx1, ry1) {
+                                if crate::cmd::cam_stock::region_strictly_covers_box_exact(comp, rx0, ry0, rx1, ry1) {
                                     return Ok(None);
                                 }
                                 let loc = comp.intersection(&win_reg).map_err(|_| ())?;
@@ -9276,14 +9797,22 @@ fn stock_queries_attachment_ex(
             // blowup when a helical bore or dense circular pocket puts hundreds of overlapping
             // capsules in one cell, and early-exits the moment the cell is completely cleared!
             if cut_polys.len() >= 16 {
+                let end = start + offset + 1;
                 let mut s = surv_acc.take().unwrap_or_else(make_base_rect);
                 for chunk in cut_polys.chunks(16) {
                     s = subtract_chunk(&s, chunk)?;
                     if s.is_empty() || s.area().abs() <= RAW_AREA_EPS {
+                        if end <= fixed && checkpoints.len() < 512 {
+                            checkpoints.push((end, Region::empty()));
+                        }
                         return Ok(None);
                     }
                 }
                 cut_polys.clear();
+                remaining = subject_box(Some(&s));
+                if end <= fixed && checkpoints.len() < 512 {
+                    checkpoints.push((end, s.clone()));
+                }
                 surv_acc = Some(s);
             }
         }
@@ -9322,14 +9851,15 @@ fn stock_queries_attachment_ex(
         let cx1 = grid_x(*ci + 1);
         let cy1 = grid_y(*cj + 1);
         let obs_k = cell_obs.get(*cj * nx + *ci).map(|v| v.as_slice()).unwrap_or(&[]);
+        let plan = prepare_cuts(obs_k, [cx0, cy0, cx1, cy1], half_req);
         let mut probe_work = SliceWork::default();
-        let s_eroded = build_cell_raw_slice(*ci, *cj, cx0, cy0, cx1, cy1, *za, *zb, obs_k, SliceBound::Eroded, &mut probe_work)
+        let s_eroded = build_cell_raw_slice(*ci, *cj, cx0, cy0, cx1, cy1, *za, *zb, &plan, SliceBound::Eroded, &mut probe_work)
             .ok()
             .and_then(raw_to_reg);
-        let s_inner = build_cell_raw_slice(*ci, *cj, cx0, cy0, cx1, cy1, *za, *zb, obs_k, SliceBound::InnerCertified, &mut probe_work)
+        let s_inner = build_cell_raw_slice(*ci, *cj, cx0, cy0, cx1, cy1, *za, *zb, &plan, SliceBound::InnerCertified, &mut probe_work)
             .ok()
             .and_then(raw_to_reg);
-        let s_outer = build_cell_raw_slice(*ci, *cj, cx0, cy0, cx1, cy1, *za, *zb, obs_k, SliceBound::OuterSurvivor, &mut probe_work)
+        let s_outer = build_cell_raw_slice(*ci, *cj, cx0, cy0, cx1, cy1, *za, *zb, &plan, SliceBound::OuterSurvivor, &mut probe_work)
             .ok()
             .and_then(raw_to_reg);
         merge_slice_stats(probe_work.diag);
@@ -9483,16 +10013,53 @@ fn stock_queries_attachment_ex(
         Ok(())
     }
 
-    let attach_perf = std::env::var_os("SC_CAM_ATTACH_PERF").is_some();
     let attach_t0 = std::time::Instant::now();
     if attach_perf {
-        eprintln!("[attach-perf] structural-start cells={n_cells} rotary={is_rotary} obs={has_obstacles}");
+        solidcraft_geom::note!(
+            "[attach-perf] structural-start cells={n_cells} rotary={is_rotary} obs={has_obstacles} sweeps={} regions={} max_bin={}",
+            field.subcell_capsules.len(), field.subcell_regions.len(), cell_obs.iter().map(Vec::len).max().unwrap_or(0)
+        );
+        if let Some((k, ids)) = cell_obs.iter().enumerate().max_by_key(|(_, ids)| ids.len())
+            && ids.len() >= 32
+        {
+            let (i, j) = (k % nx, k / nx);
+            let plan = prepare_cuts(ids, [grid_x(i), grid_y(j), grid_x(i + 1), grid_y(j + 1)], 0.0);
+            let mut ramps = 0usize;
+            let mut arcs = 0usize;
+            let mut clipped = 0usize;
+            for &oi in ids {
+                if let ObsEntry::Swept(c) = obstacles[oi] {
+                    ramps += usize::from(!c.is_exact_const());
+                    arcs += usize::from(c.arc.is_some());
+                    clipped += usize::from(c.clip_idx.is_some());
+                }
+            }
+            solidcraft_geom::note!(
+                "[attach-perf] densest cell=({i},{j}) ramps={ramps} arcs={arcs} clipped={clipped} raw_candidates={} flat_prefix={}",
+                plan.ids.len(), plan.full_depths.len()
+            );
+        }
+    }
+    let unchanged = prefix.as_ref().map(|p| p.unchanged(stock_after, &cell_obs, reach_x, reach_y)).unwrap_or_default();
+    if !is_rotary && unchanged.len() == n_cells && unchanged.iter().all(|&clean| clean)
+        && let Some(cache) = prefix.as_ref()
+        && let Some(prev) = &cache.prior
+        && let Some((targets, result)) = &cache.last
+        && prev.top_down_floor().is_some() == top_down
+        && prev.field().subcell_capsules.len() == field.subcell_capsules.len()
+        && prev.field().subcell_holes.len() == field.subcell_holes.len()
+        && prev.field().subcell_regions.len() == field.subcell_regions.len()
+        && targets.len() == queries.len()
+        && targets.iter().zip(queries).all(|(old, q)| {
+            matches!(q, TargetQuery::FlatComponent { region, .. } if old.loops() == region.loops())
+        })
+    {
+        return result.clone();
     }
     // R28-P2-01: Record actual Phase-1 3D stock graph construction (never hardcoded!).
     if let Some(st) = stats.as_deref_mut() {
         st.graph_builds += 1;
     }
-    let unchanged = prefix.as_ref().map(|p| p.unchanged(stock_after, &cell_obs, reach_x, reach_y)).unwrap_or_default();
     let mut next_cells = prefix.as_ref().map(|_| Vec::with_capacity(n_cells));
     let build_core = |k: usize| -> std::result::Result<(bool, Vec<(f64, f64, CompShape)>, AttachmentStats), Attachment> {
         if let Some(cell) = prefix.as_ref().and_then(|p| p.cells.get(k)).filter(|_| unchanged.get(k) == Some(&true)) {
@@ -9531,6 +10098,8 @@ fn stock_queries_attachment_ex(
             obs_idx_buf.sort_unstable();
             obs_idx_buf.dedup();
         }
+        let plan = prepare_cuts(&obs_idx_buf, [cell_x0, cell_y0, cell_x1, cell_y1], half_req);
+        let local_obs = plan.ids.as_slice();
         let need_3x3_base = !obs_idx_buf.is_empty() || reach_x > 1 || reach_y > 1;
         raw_slices.clear();
 
@@ -9615,6 +10184,8 @@ fn stock_queries_attachment_ex(
                 return;
             }
             finalize_z_breaks(&mut z_breaks, hi);
+            let skip = cleared_slabs(&z_breaks, local_obs, [cell_x0, cell_y0, cell_x1, cell_y1]);
+            let z_breaks = &z_breaks[skip..];
             let mut push_raw = |za: f64, zb: f64, raw: RawSlice| {
                 // Merge consecutive identical Rect raw slices before Z-erosion.
                 if let (Some(last), RawSlice::Rect(b_new)) = (raw_slices.last_mut(), &raw)
@@ -9630,8 +10201,9 @@ fn stock_queries_attachment_ex(
             #[cfg(not(target_arch = "wasm32"))]
             let use_par_slabs = !is_rotary
                 && z_breaks.len() > 64
-                && obs_idx_buf.len() >= 64
-                && obs_idx_buf
+                && plan.full_depths.len() < 32
+                && local_obs.len() >= 64
+                && local_obs
                     .iter()
                     .all(|&oi| matches!(obstacles[oi], ObsEntry::Swept(_) | ObsEntry::Region { .. }));
             #[cfg(target_arch = "wasm32")]
@@ -9666,7 +10238,7 @@ fn stock_queries_attachment_ex(
                                     cell_y1,
                                     za,
                                     zb,
-                                    &obs_idx_buf,
+                                    &plan,
                                     SliceBound::Eroded,
                                     &mut local,
                                 ) {
@@ -9699,7 +10271,7 @@ fn stock_queries_attachment_ex(
                     if zb - za <= 1e-6 {
                         continue;
                     }
-                    match build_cell_raw_slice(i, j, cell_x0, cell_y0, cell_x1, cell_y1, za, zb, &obs_idx_buf, SliceBound::Eroded, &mut work) {
+                    match build_cell_raw_slice(i, j, cell_x0, cell_y0, cell_x1, cell_y1, za, zb, &plan, SliceBound::Eroded, &mut work) {
                         Ok(Some(raw)) => push_raw(za, zb, raw),
                         Ok(None) => {}
                         Err(()) => {
@@ -9765,7 +10337,22 @@ fn stock_queries_attachment_ex(
                     if let Some(last) = e_breaks.last_mut() {
                         *last = ez_hi;
                     }
+                    // A run of identical input polygons can span hundreds
+                    // of neighboring ramp events. Skip repeats only AFTER
+                    // the actual Boolean has reached a fixed point.
+                    let mut same_until = vec![r1; r1 - r0];
+                    for k in (r0..(r1 - 1)).rev() {
+                        same_until[k - r0] = match (&raw_slices[k].2, &raw_slices[k + 1].2) {
+                            (RawSlice::Poly(a), RawSlice::Poly(b)) if a.loops() == b.loops() => same_until[k + 1 - r0],
+                            _ => k + 1,
+                        };
+                    }
                     let mut intersection_memo = BooleanMemo::default();
+                    // Within a run the windows advance monotonically. Retire
+                    // expired slabs once, preserving Boolean order and both
+                    // original strict overlap tests.
+                    let ordered = raw_slices[r0..r1].windows(2).all(|w| w[0].0 <= w[1].0);
+                    let mut first_live = r0;
                     for ew in e_breaks.windows(2) {
                         let (ea, eb) = (ew[0], ew[1]);
                         if eb - ea <= 1e-5 {
@@ -9777,7 +10364,17 @@ fn stock_queries_attachment_ex(
                         let whi = ezm + half_z;
                         let mut acc: Option<RawSlice> = None;
                         let mut first = true;
-                        for (sa, sb, sraw) in &raw_slices[r0..r1] {
+                        while first_live < r1 && raw_slices[first_live].1 <= wlo + 1e-6 {
+                            first_live += 1;
+                        }
+                        let mut idx = first_live;
+                        while idx < r1 {
+                            let (sa, sb, sraw) = &raw_slices[idx];
+                            let run_end = same_until[idx - r0];
+                            idx += 1;
+                            if ordered && *sa >= whi - 1e-6 {
+                                break;
+                            }
                             if *sb <= wlo + 1e-6 || *sa >= whi - 1e-6 {
                                 continue;
                             }
@@ -9790,6 +10387,12 @@ fn stock_queries_attachment_ex(
                             } else if let Some(cur) = acc.take() {
                                 match intersect_raw_slices(&cur, sraw, &mut intersection_memo) {
                                     Ok(next) => {
+                                        if idx < run_end
+                                            && let (RawSlice::Poly(a), Some(RawSlice::Poly(b))) = (&cur, &next)
+                                            && a.loops() == b.loops()
+                                        {
+                                            idx = run_end;
+                                        }
                                         acc = next;
                                         if acc.is_none() {
                                             break;
@@ -9860,9 +10463,25 @@ fn stock_queries_attachment_ex(
     ) {
         return err;
     }
-    if let (Some(cache), Some(cells)) = (prefix, next_cells) {
-        *cache = PrefixCells { prior: Some(stock_after.clone()), counts: cell_obs.iter().map(Vec::len).collect(), cells };
-    }
+    let mut shared_raw = Vec::<RawCell>::new();
+    let raw_cache = if let (Some(cache), Some(cells)) = (prefix, next_cells) {
+        cache.raw.resize_with(n_cells, Default::default);
+        for (k, row) in cache.raw.iter_mut().enumerate() {
+            if unchanged.get(k) != Some(&true) {
+                *row = Default::default();
+            }
+        }
+        cache.last = None;
+        cache.prior = Some(stock_after.clone());
+        cache.counts = cell_obs.iter().map(Vec::len).collect();
+        cache.cells = cells;
+        cache.raw.as_slice()
+    } else {
+        if queries.len() > 1 {
+            shared_raw.resize_with(n_cells, Default::default);
+        }
+        shared_raw.as_slice()
+    };
     cell_start[n_cells] = node_lo.len();
     let n_nodes = node_lo.len();
     if let Some(st) = stats.as_deref_mut() {
@@ -9877,6 +10496,14 @@ fn stock_queries_attachment_ex(
 
     // R21-P0-03 & R22-P0-02: Precompute exact same-cell vertical adjacency ONCE on the 3D-eroded
     // (`E_xy ⊗ E_z`) nodes — requires touching Z intervals AND actual 2D overlap of eroded-core shapes!
+    let sorted_core: Vec<_> = cell_start.windows(2).map(|w| {
+        let (s, e) = (w[0], w[1]);
+        e - s >= 16 && node_lo[s..e].windows(2).all(|z| z[0] <= z[1])
+            && node_hi[s..e].windows(2).all(|z| z[0] <= z[1])
+    }).collect();
+    let core_candidates = |k: usize, lo: f64, hi: f64| {
+        z_candidates(&node_lo, &node_hi, cell_start[k], cell_start[k + 1], sorted_core[k], lo, hi)
+    };
     let mut same_cell_adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
     for k in 0..n_cells {
         let s0 = cell_start[k];
@@ -9902,25 +10529,70 @@ fn stock_queries_attachment_ex(
 
     // R32-P1-01 & R33-P0-02: Shared three-way point classifier AND continuous 1D normal-segment
     // survival certifier (exact unquantized f64 intersection against all 4 obstacle types & blank_sec!).
-    let pt_class_in_cells = |cells: &[usize], px: f64, py: f64, zp: f64| -> crate::cmd::cam_field::CutPtClass {
+    let pt_class_for_obstacles = |ids: &[usize], px: f64, py: f64, zp: f64| -> crate::cmd::cam_field::CutPtClass {
         if !has_obstacles {
             return crate::cmd::cam_field::CutPtClass::Survives;
         }
         let mut any_unknown = false;
-        for &ck in cells {
-            for &oi in &cell_obs[ck] {
-                match obstacles[oi] {
-                    ObsEntry::Swept(cut) => {
-                        let cls = cut.classify_3d_pt(px, py, zp);
-                        if matches!(cls, crate::cmd::cam_field::CutPtClass::Survives) {
-                            continue;
-                        }
-                        if let Some(ci) = cut.clip_idx
-                            && let Some(cr) = field.clip_regions.get(ci)
-                            && !cr.contains(P2::new(px, py))
+        let mut last_clip = None;
+        for &oi in ids {
+            match obstacles[oi] {
+                ObsEntry::Swept(cut) => {
+                    // Preserve chord uncertainty and near-stationary padding.
+                    // Exact arcs use their own classifier, never a chord box.
+                    let (lo, hi) = cut.depth_envelope();
+                    if zp < lo - 1e-5 || zp > hi + 1e-5 {
+                        continue;
+                    }
+                    if cut.arc.is_none() {
+                        let r = cut.radius + cut.chord_err.max(0.0) + 1e-5;
+                        if px < cut.a[0].min(cut.b[0]) - r || px > cut.a[0].max(cut.b[0]) + r
+                            || py < cut.a[1].min(cut.b[1]) - r || py > cut.a[1].max(cut.b[1]) + r
                         {
                             continue;
                         }
+                    }
+                    let cls = cut.classify_3d_pt(px, py, zp);
+                    if matches!(cls, crate::cmd::cam_field::CutPtClass::Survives) {
+                        continue;
+                    }
+                    if let Some(ci) = cut.clip_idx
+                        && let Some(cr) = field.clip_regions.get(ci)
+                    {
+                        if !matches!(last_clip, Some((prev, _)) if prev == ci) {
+                            last_clip = Some((ci, cr.contains(P2::new(px, py))));
+                        }
+                        if last_clip == Some((ci, false)) {
+                            continue;
+                        }
+                    }
+                    match cls {
+                        crate::cmd::cam_field::CutPtClass::Removed => {
+                            return crate::cmd::cam_field::CutPtClass::Removed;
+                        }
+                        crate::cmd::cam_field::CutPtClass::Unknown => any_unknown = true,
+                        crate::cmd::cam_field::CutPtClass::Survives => {}
+                    }
+                }
+                ObsEntry::Region { idx, d_lo, d_hi } => {
+                    if zp >= d_lo + 1e-7
+                        && zp <= d_hi - 1e-7
+                        && field.subcell_regions[idx].0.contains(P2::new(px, py))
+                    {
+                        return crate::cmd::cam_field::CutPtClass::Removed;
+                    }
+                }
+                ObsEntry::Oblique(oc) => {
+                    let y_src = py * oc.cos_d + (zp - oc.axis_depth) * oc.sin_d;
+                    let d_src = oc.axis_depth + (zp - oc.axis_depth) * oc.cos_d - py * oc.sin_d;
+                    let cls = oc.cut.classify_3d_pt(px, y_src, d_src);
+                    if matches!(cls, crate::cmd::cam_field::CutPtClass::Survives) {
+                        continue;
+                    }
+                    let clip_ok = oc.cut.clip_idx.is_none_or(|ci| {
+                        field.clip_regions.get(ci).is_some_and(|cr| cr.contains(P2::new(px, y_src)))
+                    });
+                    if clip_ok {
                         match cls {
                             crate::cmd::cam_field::CutPtClass::Removed => {
                                 return crate::cmd::cam_field::CutPtClass::Removed;
@@ -9929,44 +10601,16 @@ fn stock_queries_attachment_ex(
                             crate::cmd::cam_field::CutPtClass::Survives => {}
                         }
                     }
-                    ObsEntry::Region { idx, d_lo, d_hi } => {
-                        if zp >= d_lo + 1e-7
-                            && zp <= d_hi - 1e-7
-                            && field.subcell_regions[idx].0.contains(P2::new(px, py))
-                        {
-                            return crate::cmd::cam_field::CutPtClass::Removed;
-                        }
-                    }
-                    ObsEntry::Oblique(oc) => {
-                        let y_src = py * oc.cos_d + (zp - oc.axis_depth) * oc.sin_d;
-                        let d_src = oc.axis_depth + (zp - oc.axis_depth) * oc.cos_d - py * oc.sin_d;
-                        let cls = oc.cut.classify_3d_pt(px, y_src, d_src);
-                        if matches!(cls, crate::cmd::cam_field::CutPtClass::Survives) {
-                            continue;
-                        }
-                        let clip_ok = oc.cut.clip_idx.is_none_or(|ci| {
-                            field.clip_regions.get(ci).is_some_and(|cr| cr.contains(P2::new(px, y_src)))
-                        });
-                        if clip_ok {
-                            match cls {
-                                crate::cmd::cam_field::CutPtClass::Removed => {
-                                    return crate::cmd::cam_field::CutPtClass::Removed;
-                                }
-                                crate::cmd::cam_field::CutPtClass::Unknown => any_unknown = true,
-                                crate::cmd::cam_field::CutPtClass::Survives => {}
-                            }
-                        }
-                    }
-                    ObsEntry::ObliqueRegion(idx) => {
-                        let oreg = &field.oblique_regions[idx];
-                        let y_src = py * oreg.cos_d + (zp - oreg.axis_depth) * oreg.sin_d;
-                        let d_src = oreg.axis_depth + (zp - oreg.axis_depth) * oreg.cos_d - py * oreg.sin_d;
-                        if d_src >= oreg.d_lo + 1e-7
-                            && d_src <= oreg.d_hi - 1e-7
-                            && oreg.region.contains(P2::new(px, y_src))
-                        {
-                            return crate::cmd::cam_field::CutPtClass::Removed;
-                        }
+                }
+                ObsEntry::ObliqueRegion(idx) => {
+                    let oreg = &field.oblique_regions[idx];
+                    let y_src = py * oreg.cos_d + (zp - oreg.axis_depth) * oreg.sin_d;
+                    let d_src = oreg.axis_depth + (zp - oreg.axis_depth) * oreg.cos_d - py * oreg.sin_d;
+                    if d_src >= oreg.d_lo + 1e-7
+                        && d_src <= oreg.d_hi - 1e-7
+                        && oreg.region.contains(P2::new(px, y_src))
+                    {
+                        return crate::cmd::cam_field::CutPtClass::Removed;
                     }
                 }
             }
@@ -10261,9 +10905,10 @@ fn stock_queries_attachment_ex(
     };
 
     if attach_perf {
-        eprintln!(
-            "[attach-perf] structural-done nodes={n_nodes} elapsed_ms={}",
-            attach_t0.elapsed().as_millis()
+        solidcraft_geom::note!(
+            "[attach-perf] structural-done nodes={n_nodes} elapsed_ms={} differences={} reused_sweeps={}",
+            attach_t0.elapsed().as_millis(), subtractions.load(std::sync::atomic::Ordering::Relaxed),
+            reused_sweeps.load(std::sync::atomic::Ordering::Relaxed)
         );
     }
     // R22-P0-01 & R32-P0-04: Backwards-BFS seeded ONLY from outer-cell components that possess an
@@ -10337,7 +10982,7 @@ fn stock_queries_attachment_ex(
             }
         }
         for &(nb, horiz) in &neighbors[..nc] {
-            for v in cell_start[nb]..cell_start[nb + 1] {
+            for v in core_candidates(nb, node_lo[u], node_hi[u]) {
                 if !node_anchored[v] && edges_structurally_connected(u, v, horiz) {
                     node_anchored[v] = true;
                     stack.push(v);
@@ -10348,6 +10993,9 @@ fn stock_queries_attachment_ex(
 
     // Phase 2 (R25-P1-03): Evaluate each independent target query against the single immutable
     // stock graph and anchor table constructed above (`Detached` > `Indeterminate` > `Held`)!
+    if attach_perf {
+        solidcraft_geom::note!("[attach-perf] structural-flood elapsed_ms={}", attach_t0.elapsed().as_millis());
+    }
     let dist_pt_to_shape = |sh: &CompShape, wx: f64, wy: f64| -> f64 {
         match sh {
             CompShape::Rect { box4: b, .. } => pt_box_dist([wx, wy], b[0], b[1], b[2], b[3]),
@@ -10374,8 +11022,16 @@ fn stock_queries_attachment_ex(
             CompShape::Poly { region, .. } => region.area().abs(),
         }
     };
-    let node_target_xy_overlap = |u: usize, t_xy: &Region| -> std::result::Result<(bool, f64, bool), ()> {
+    let node_target_xy_overlap = |u: usize, t_xy: &Region, bands: Option<&RegionBands>| -> std::result::Result<(bool, f64, bool), ()> {
+        let uniform = bands.and_then(|index| match &node_shape[u] {
+            CompShape::Rect { box4, .. } => index.uniform(*box4),
+            CompShape::Poly { region, .. } => region.bounds().and_then(|b| {
+                index.uniform([b.min.x, b.min.y, b.max.x, b.max.y])
+            }),
+        });
         let (area, exact_overlap) = match &node_shape[u] {
+            _ if uniform == Some(false) => (0.0, false),
+            _ if uniform == Some(true) => (shape_area(&node_shape[u]), true),
             CompShape::Rect { box4: b, .. } => {
                 if !crate::cmd::cam_stock::region_overlaps_box_interior(t_xy, b[0], b[1], b[2], b[3]) {
                     (0.0, false)
@@ -10444,6 +11100,10 @@ fn stock_queries_attachment_ex(
     let mut first_indeterminate: Option<String> = None;
 
     for query in queries {
+        let target_bands = match query {
+            TargetQuery::FlatComponent { bands, .. } => Some(bands),
+            _ => None,
+        };
         cur_gen = cur_gen.wrapping_add(1);
         if cur_gen == 0 {
             cell_t_gen.fill(0);
@@ -10455,7 +11115,7 @@ fn stock_queries_attachment_ex(
         t_comp_id.clear();
         t_witnesses.clear();
         let (target_xy, has_witnesses, rotary_mesh) = match query {
-            TargetQuery::FlatComponent { cells, region, blank_thick } => {
+            TargetQuery::FlatComponent { cells, region, blank_thick, .. } => {
                 if *blank_thick > 1e-4 {
                     for &k in cells {
                         let s0 = t_lo.len();
@@ -10636,7 +11296,7 @@ fn stock_queries_attachment_ex(
                 if let Some(t_xy) = target_xy {
                     for u in z_overlap_nodes {
                         if !node_in_comp[u] {
-                            let Ok((hit, area, collapsed_unanch)) = node_target_xy_overlap(u, t_xy) else {
+                            let Ok((hit, area, collapsed_unanch)) = node_target_xy_overlap(u, t_xy, target_bands) else {
                                 bool_err = true;
                                 break;
                             };
@@ -10797,6 +11457,9 @@ fn stock_queries_attachment_ex(
                 if total_anchored == 0 {
                     return true;
                 }
+                if total_anchored == nodes.len() {
+                    return false;
+                }
                 for &u in nodes {
                     node_in_comp[u] = true;
                 }
@@ -10848,7 +11511,7 @@ fn stock_queries_attachment_ex(
                             }
                         }
                         for &(nb, horiz) in &neighbors[..nc] {
-                            for v in cell_start[nb]..cell_start[nb + 1] {
+                            for v in core_candidates(nb, node_lo[u], node_hi[u]) {
                                 if node_in_comp[v]
                                     && !sub_vis[v]
                                     && edges_structurally_connected(u, v, horiz)
@@ -10943,6 +11606,24 @@ fn stock_queries_attachment_ex(
                 for &tu in &comp_nodes_buf {
                     let kc = t_cell[tu];
                     if !cell_has_raw_stock[kc] || inspect_set.contains(&kc) {
+                        continue;
+                    }
+                    // Local version of the floor certificate after breakthrough
+                    // elsewhere. Only a full, anchored rectangular core in the
+                    // terminal slab qualifies. Every survivor in this column can
+                    // descend to it. Never infer this from the outer graph.
+                    if top_down && target_xy.is_some() && has_obstacles
+                        && cell_obs[kc].iter().all(|&oi| match obstacles[oi] {
+                            ObsEntry::Swept(cut) => cut.depth_envelope().1 < field.stock - FLOOR_CLEARANCE_MM,
+                            ObsEntry::Region { d_hi, .. } => d_hi < field.stock - FLOOR_CLEARANCE_MM,
+                            _ => false,
+                        })
+                        && (cell_start[kc]..cell_start[kc + 1]).any(|u| {
+                            node_anchored[u] && full_node_area.contains_key(&u)
+                                && node_hi[u] >= field.stock - half_z
+                                && matches!(&node_shape[u], CompShape::Rect { box4, cell_box } if box4 == cell_box)
+                        })
+                    {
                         continue;
                     }
                     let cell_plain_xy = (!has_obstacles || cell_obs[kc].is_empty()) && blank_sec.is_none();
@@ -11056,23 +11737,6 @@ fn stock_queries_attachment_ex(
                         cell_start: Vec<usize>,
                         cell_z_sorted: Vec<bool>,
                     }
-                    let raw_z_candidates = |g_lo: &[f64],
-                                            g_hi: &[f64],
-                                            start: usize,
-                                            end: usize,
-                                            z_sorted: bool,
-                                            min_hi: f64,
-                                            max_lo: f64|
-                     -> std::ops::Range<usize> {
-                        if !z_sorted || end.saturating_sub(start) < 16 {
-                            return start..end;
-                        }
-                        let lo_slice = &g_lo[start..end];
-                        let hi_slice = &g_hi[start..end];
-                        let first = start + hi_slice.partition_point(|&h| h < min_hi);
-                        let last = start + lo_slice.partition_point(|&l| l <= max_lo);
-                        if first < last { first..last } else { first..first }
-                    };
                     let append_cells_to_graph = |g: &mut RawGraph, new_cells: &[usize], bound: SliceBound, count_stats: bool, st_opt: &mut Option<&mut AttachmentStats>| -> std::result::Result<(), ()> {
                         let RawGraph { lo: g_lo, hi: g_hi, cell: g_cell, shape: g_shape, anchored: g_anchored, cell_start: g_cell_start, cell_z_sorted: g_z_sorted } = g;
                         let mut r_anchor_c: Vec<(f64, f64)> = Vec::new();
@@ -11088,6 +11752,7 @@ fn stock_queries_attachment_ex(
                             let cell_x1 = grid_x(i + 1);
                             let cell_y1 = grid_y(j + 1);
                             let r_obs_buf: &[usize] = if has_obstacles { &cell_obs[kc] } else { &[] };
+                            let plan = prepare_cuts(r_obs_buf, [cell_x0, cell_y0, cell_x1, cell_y1], 0.0);
                             let mut cell_ivs: Vec<(f64, f64)> = Vec::new();
                             stock_after.for_each_non_disc_cell_interval(kc, |lo, hi| {
                                 if hi - lo > MAT_MIN_MM {
@@ -11103,12 +11768,13 @@ fn stock_queries_attachment_ex(
                                     collect_z_breaks_for(r_obs_buf, cell_x0, cell_x1, cell_y0, cell_y1, lo, hi, &mut r_z_breaks)?;
                                 }
                                 finalize_z_breaks(&mut r_z_breaks, hi);
-                                for zw in r_z_breaks.windows(2) {
+                                let skip = cleared_slabs(&r_z_breaks, &plan.ids, [cell_x0, cell_y0, cell_x1, cell_y1]);
+                                for zw in r_z_breaks[skip..].windows(2) {
                                     let (za, zb) = (zw[0], zw[1]);
                                     if zb - za <= 1e-6 {
                                         continue;
                                     }
-                                    let Some(raw_sl) = build_cell_raw_slice(i, j, cell_x0, cell_y0, cell_x1, cell_y1, za, zb, r_obs_buf, bound, work)? else {
+                                    let Some(raw_sl) = build_cell_raw_slice(i, j, cell_x0, cell_y0, cell_x1, cell_y1, za, zb, &plan, bound, work)? else {
                                         continue;
                                     };
                                     split_raw_to_comps(&raw_sl, cell_x0, cell_y0, cell_x1, cell_y1, &mut r_comps_buf)?;
@@ -11123,21 +11789,29 @@ fn stock_queries_attachment_ex(
                             Ok(())
                         };
                         let build_raw = |p: usize| {
+                            let kc = new_cells[p];
+                            let slot = raw_cache.get(kc).map(|pair| &pair[usize::from(bound == SliceBound::OuterSurvivor)]);
+                            if let Some(saved) = slot.and_then(|s| s.get()) {
+                                return (saved.0.clone(), saved.1, Ok(()), false);
+                            }
                             let mut work = SliceWork::default();
                             let mut rows = Vec::new();
-                            let status = fill(new_cells[p], &mut work, &mut rows);
-                            (rows, work.diag, status)
+                            let status = fill(kc, &mut work, &mut rows);
+                            if status.is_ok() && let Some(slot) = slot {
+                                let _ = slot.set(Box::new((rows.clone(), work.diag)));
+                            }
+                            (rows, work.diag, status, true)
                         };
-                        ordered_cells(new_cells.len(), build_raw, |p, (rows, diag, status)| {
+                        ordered_cells(new_cells.len(), build_raw, |p, (rows, diag, status, built)| {
                             let kc = new_cells[p];
                             let (i, j) = (kc % nx, kc / nx);
-                            if count_stats && let Some(st) = st_opt.as_deref_mut() {
+                            if built && count_stats && let Some(st) = st_opt.as_deref_mut() {
                                 st.raw_cells_reconstructed += 1;
                             }
                             merge_slice_stats(diag);
                             for (za, zb, sh) in rows {
                                 let mut seeded = false;
-                                for u in cell_start[kc]..cell_start[kc + 1] {
+                                for u in core_candidates(kc, za - half_z, zb + half_z) {
                                     if node_anchored[u]
                                         && (node_hi[u] + half_z).min(zb) > (node_lo[u] - half_z).max(za) + 1e-5
                                         && comp_shapes_overlap(&node_shape[u], &sh)
@@ -11179,13 +11853,16 @@ fn stock_queries_attachment_ex(
                     };
                     let flood_raw_graph = |g: &mut RawGraph, cells_map: &std::collections::HashMap<usize, usize>, bound: SliceBound| {
                         let RawGraph { lo: g_lo, hi: g_hi, cell: g_cell, shape: g_shape, anchored: g_anchored, cell_start: g_cell_start, cell_z_sorted: g_z_sorted } = g;
+                        if g_anchored.iter().all(|&seeded| seeded) {
+                            return;
+                        }
                         let mut r_stack: Vec<usize> = (0..g_lo.len()).filter(|&u| g_anchored[u]).collect();
                         let mut r_cu: Vec<(f64, f64)> = Vec::new();
                         let mut r_cv: Vec<(f64, f64)> = Vec::new();
                         while let Some(u) = r_stack.pop() {
                             let kc = g_cell[u];
                             let rci = cells_map[&kc];
-                            for v in raw_z_candidates(
+                            for v in z_candidates(
                                 g_lo,
                                 g_hi,
                                 g_cell_start[rci],
@@ -11218,7 +11895,7 @@ fn stock_queries_attachment_ex(
                                 if r_cu.is_empty() {
                                     continue;
                                 }
-                                for v in raw_z_candidates(
+                                for v in z_candidates(
                                     g_lo,
                                     g_hi,
                                     g_cell_start[nb_rci],
@@ -11532,6 +12209,31 @@ fn stock_queries_attachment_ex(
                         Ok(None)
                     };
 
+                    // Candidate order is immaterial to a positive removal proof.
+                    // Index only dense flat cells. Retain all original cuts for
+                    // point classification, including chord uncertainty bands.
+                    let removal_bins: Vec<std::sync::OnceLock<Vec<usize>>> =
+                        (0..raw_cells.len()).map(|_| Default::default()).collect();
+                    let end_depth = |oi: usize| match obstacles[oi] {
+                        ObsEntry::Swept(c) => c.depth_envelope().1,
+                        ObsEntry::Region { d_hi, .. } => d_hi,
+                        _ => f64::INFINITY,
+                    };
+                    let removal_candidates = |kc: usize, zb: f64| -> &[usize] {
+                        if !has_obstacles {
+                            return &[];
+                        }
+                        let ids = &cell_obs[kc];
+                        if ids.len() < 32 || !top_down {
+                            return ids;
+                        }
+                        let sorted = removal_bins[raw_cell_idx[&kc]].get_or_init(|| {
+                            let mut sorted = ids.clone();
+                            sorted.sort_by(|&i, &j| end_depth(j).total_cmp(&end_depth(i)));
+                            sorted
+                        });
+                        &sorted[..sorted.partition_point(|&oi| end_depth(oi) >= zb - 1e-6)]
+                    };
                     // Helper: exact 3D physical survival check at `(px, py, zp)` against `blank_sec`
                     // AND EVERY obstacle in `cell_obs[cell_k]` (`R30-P0-02`, `R30-P1-03`).
                     let pt_class_3d = |cell_k: usize, px: f64, py: f64, zp: f64| -> crate::cmd::cam_field::CutPtClass {
@@ -11540,9 +12242,12 @@ fn stock_queries_attachment_ex(
                         {
                             return crate::cmd::cam_field::CutPtClass::Removed;
                         }
-                        pt_class_in_cells(&[cell_k], px, py, zp)
+                        pt_class_for_obstacles(removal_candidates(cell_k, zp - 1e-5), px, py, zp)
                     };
 
+                    if attach_perf {
+                        solidcraft_geom::note!("[attach-perf] raw-start cells={} elapsed_ms={}", raw_cells.len(), attach_t0.elapsed().as_millis());
+                    }
                     // Step 1: Build certified inner graph `S_inner ⊆ S_true` and flood-fill!
                     let Ok(inner_g) = build_and_flood(&raw_cells, &raw_cell_idx, SliceBound::InnerCertified, true, &mut stats) else {
                         return Attachment::Indeterminate(
@@ -11551,6 +12256,14 @@ fn stock_queries_attachment_ex(
                     };
                     let mut r_pts_buf: Vec<[f64; 2]> = Vec::new();
 
+                    if attach_perf {
+                        solidcraft_geom::note!(
+                            "[attach-perf] inner-done nodes={} elapsed_ms={} total_differences={} total_reused_sweeps={}",
+                            inner_g.lo.len(), attach_t0.elapsed().as_millis(),
+                            subtractions.load(std::sync::atomic::Ordering::Relaxed),
+                            reused_sweeps.load(std::sync::atomic::Ordering::Relaxed)
+                        );
+                    }
                     // R30-P0-02 & R31-P1-04: Build `outer_g` whenever curved/oblique/blank bounds can
                     // differ OR when any unanchored `inner_g` node has an open portal leaving `raw_cells`
                     // (so narrow outside-CAD raw corridors are traced before ever claiming definite `Detached`!).
@@ -11600,10 +12313,15 @@ fn stock_queries_attachment_ex(
                         const MAX_OUTER_EXTRA: usize = 512;
                         let base_len = outer_cells.len();
                         let mut frontier: Vec<usize> = Vec::new();
+                        let mut frontier_seen = std::collections::HashSet::new();
+                        let mut first_new = 0;
                         let mut f_sc: Vec<(f64, f64)> = Vec::new();
                         loop {
                             frontier.clear();
-                            for u in 0..og.lo.len() {
+                            // Previously visited portals either led into the
+                            // graph already or were added on the previous pass.
+                            // Flooding can only *increase* the anchored set.
+                            for u in first_new..og.lo.len() {
                                 if og.anchored[u] {
                                     continue;
                                 }
@@ -11618,10 +12336,11 @@ fn stock_queries_attachment_ex(
                                 for (nb, side) in nbs.into_iter().flatten() {
                                     if !outer_cell_idx.contains_key(&nb)
                                         && cell_has_raw_stock[nb]
-                                        && !frontier.contains(&nb)
+                                        && !frontier_seen.contains(&nb)
                                     {
                                         side_contacts(&og.shape[u], side, &mut f_sc);
                                         if !f_sc.is_empty() {
+                                            frontier_seen.insert(nb);
                                             frontier.push(nb);
                                         }
                                     }
@@ -11634,6 +12353,7 @@ fn stock_queries_attachment_ex(
                                 outer_truncated = true;
                                 break;
                             }
+                            first_new = og.lo.len();
                             let prev_len = outer_cells.len();
                             for nb in frontier.drain(..) {
                                 let idx = outer_cells.len();
@@ -11645,6 +12365,14 @@ fn stock_queries_attachment_ex(
                                 break;
                             }
                             flood_raw_graph(&mut og, &outer_cell_idx, SliceBound::OuterSurvivor);
+                        }
+                        if attach_perf {
+                            solidcraft_geom::note!(
+                                "[attach-perf] outer-done nodes={} elapsed_ms={} total_differences={} total_reused_sweeps={}",
+                                og.lo.len(), attach_t0.elapsed().as_millis(),
+                                subtractions.load(std::sync::atomic::Ordering::Relaxed),
+                                reused_sweeps.load(std::sync::atomic::Ordering::Relaxed)
+                            );
                         }
                         Some(og)
                     } else {
@@ -11665,21 +12393,33 @@ fn stock_queries_attachment_ex(
                             if !has_obstacles {
                                 return Ok(false);
                             }
-                            for &oi in &cell_obs[kc] {
+                            let Some(bb) = cand.bounds() else { return Ok(false) };
+                            let mut clip_cover = None;
+                            for &oi in removal_candidates(kc, zb_c) {
                                 match obstacles[oi] {
                                     ObsEntry::Swept(cut) => {
                                         let (d_lo, d_hi) = cut.depth_envelope();
                                         if d_lo > za_c + 1e-6 || d_hi < zb_c - 1e-6 {
                                             continue;
                                         }
-                                        if let Some(ci) = cut.clip_idx {
-                                            let Some(cr) = field.clip_regions.get(ci) else { continue };
-                                            if !poly_covered_by_region_f64(cand, cr) {
-                                                continue;
-                                            }
+                                        // A single obstacle must contain the WHOLE candidate.
+                                        // Reject by its largest possible XY envelope before
+                                        // slicing. Check the clip only after capsule coverage.
+                                        let r = cut.radius + cut.chord_err.max(0.0) + 1e-5;
+                                        if bb.min.x < cut.a[0].min(cut.b[0]) - r
+                                            || bb.max.x > cut.a[0].max(cut.b[0]) + r
+                                            || bb.min.y < cut.a[1].min(cut.b[1]) - r
+                                            || bb.max.y > cut.a[1].max(cut.b[1]) + r
+                                        {
+                                            continue;
                                         }
                                         pcs_buf.clear();
                                         if cut.try_slice_slab_inner_pieces(za_c, zb_c, pcs_buf).is_err() {
+                                            if cut.clip_idx.is_some_and(|ci| !field.clip_regions.get(ci)
+                                                .is_some_and(|cr| poly_covered_by_region_f64(cand, cr)))
+                                            {
+                                                continue;
+                                            }
                                             return Err("inner swept slab subdivision exceeded budget");
                                         }
                                         for &(p0, p1, r_min) in pcs_buf.iter() {
@@ -11701,6 +12441,17 @@ fn stock_queries_attachment_ex(
                                                 }
                                             }
                                             if has_verts && all_inside {
+                                                if let Some(ci) = cut.clip_idx {
+                                                    let Some(cr) = field.clip_regions.get(ci) else { continue };
+                                                    if !matches!(clip_cover, Some((prev, _)) if prev == ci) {
+                                                        let covered = clip_bands[ci].uniform([bb.min.x, bb.min.y, bb.max.x, bb.max.y])
+                                                            .unwrap_or_else(|| poly_covered_by_region_f64(cand, cr));
+                                                        clip_cover = Some((ci, covered));
+                                                    }
+                                                    if clip_cover != Some((ci, true)) {
+                                                        continue;
+                                                    }
+                                                }
                                                 return Ok(true);
                                             }
                                         }
@@ -11708,7 +12459,8 @@ fn stock_queries_attachment_ex(
                                     ObsEntry::Region { idx, d_lo, d_hi } => {
                                         if d_lo <= za_c + 1e-6
                                             && d_hi >= zb_c - 1e-6
-                                            && poly_covered_by_region_f64(cand, &field.subcell_regions[idx].0)
+                                            && region_bands[idx].uniform([bb.min.x, bb.min.y, bb.max.x, bb.max.y])
+                                                .unwrap_or_else(|| poly_covered_by_region_f64(cand, &field.subcell_regions[idx].0))
                                         {
                                             return Ok(true);
                                         }
@@ -11851,7 +12603,7 @@ fn stock_queries_attachment_ex(
                                 if piece.area().abs() <= RAW_AREA_EPS {
                                     continue;
                                 }
-                                if certified_removed_by_single_obs(kc, za_c, zb_c, &piece, pcs_buf)? {
+                                if pops > 1 && certified_removed_by_single_obs(kc, za_c, zb_c, &piece, pcs_buf)? {
                                     continue;
                                 }
                                 if depth >= 5 {
@@ -12238,7 +12990,7 @@ fn stock_queries_attachment_ex(
                             let start = inner_g.cell_start[rci];
                             let end = inner_g.cell_start[rci + 1];
                             let mut z_pts: Vec<f64> = vec![z_lo, z_hi];
-                            let z_range = raw_z_candidates(
+                            let z_range = z_candidates(
                                 &inner_g.lo,
                                 &inner_g.hi,
                                 start,
@@ -12269,7 +13021,7 @@ fn stock_queries_attachment_ex(
                                     continue;
                                 }
                                 let mut sub_pcs: Vec<Region> = Vec::new();
-                                for iv in raw_z_candidates(
+                                for iv in z_candidates(
                                     &inner_g.lo,
                                     &inner_g.hi,
                                     z_range.start,
@@ -12293,6 +13045,7 @@ fn stock_queries_attachment_ex(
                                 }
                                 overall = match overall {
                                     None => Some(sub_pcs),
+                                    Some(prev_pcs) if same_regions(&prev_pcs, &sub_pcs) => Some(prev_pcs),
                                     Some(prev_pcs) => {
                                         let mut next_pcs: Vec<Region> = Vec::new();
                                         for a_r in &prev_pcs {
@@ -12350,20 +13103,34 @@ fn stock_queries_attachment_ex(
 
                         let check_b_t0 = std::time::Instant::now();
                         if attach_perf {
-                            eprintln!(
+                            solidcraft_geom::note!(
                                 "[attach-perf] check-b-start outer_nodes={} inspect_cells={} elapsed_ms={}",
                                 outer_g.lo.len(),
                                 inspect_set.len(),
                                 attach_t0.elapsed().as_millis()
                             );
                         }
-                        const CHECK_B_BLOCK: usize = 8;
-                        type CheckBResult = (bool, Option<String>, [usize; 4]);
-                        let check_b_nodes = outer_g.lo.len();
-                        let check_b_blocks = check_b_nodes.div_ceil(CHECK_B_BLOCK);
-                        let check_b_block = |block: usize| -> CheckBResult {
-                            let cb_start = block * CHECK_B_BLOCK;
-                            let cb_end = cb_start.saturating_add(CHECK_B_BLOCK).min(check_b_nodes);
+                        // The graph appends one contiguous range per cell. Keep its
+                        // order for deterministic diagnostics and first-detached priority.
+                        let check_cells: Vec<usize> = outer_cells.iter().enumerate()
+                            .filter_map(|(i, kc)| (inspect_set.contains(kc)
+                                && outer_g.cell_start[i] < outer_g.cell_start[i + 1]).then_some(i))
+                            .collect();
+                        #[derive(Default)]
+                        struct CheckBPerf {
+                            nodes: usize,
+                            runs: usize,
+                            attempts: usize,
+                            retries: usize,
+                            refinements: usize,
+                            certified: usize,
+                        }
+                        type CheckBResult = (bool, Option<String>, [usize; 4], CheckBPerf);
+                        let check_b_cell = |index: usize| -> CheckBResult {
+                            let ci = check_cells[index];
+                            let kc = outer_cells[ci];
+                            let cb_start = outer_g.cell_start[ci];
+                            let cb_end = outer_g.cell_start[ci + 1];
                             let mut cb_detached = false;
                             let mut first_indeterminate: Option<String> = None;
                             let diag_rotary_collapsed_tri = std::cell::Cell::new(0usize);
@@ -12373,6 +13140,91 @@ fn stock_queries_attachment_ex(
                             let mut r_pts_buf: Vec<[f64; 2]> = Vec::new();
                             let mut inner_pcs_buf: Vec<([f64; 2], [f64; 2], f64)> = Vec::new();
 
+                        // All pieces of a given slab search the same landing depths.
+                        // Only the source endpoint facing the landing affects this list.
+                        type LandingList = std::rc::Rc<Vec<(f64, f64)>>;
+                        let last_slabs = std::cell::RefCell::new([None::<(f64, LandingList)>, None]);
+                        let landing_slabs = |rci: usize, za: f64, zb: f64, going_down: bool| {
+                            let dir = usize::from(going_down);
+                            let edge = if going_down { zb } else { za };
+                            if let Some((z, list)) = &last_slabs.borrow()[dir]
+                                && *z == edge
+                            {
+                                return list.clone();
+                            }
+                            // A sorted cell has monotone lower AND upper endpoints,
+                            // so only the last accepted pair can be a duplicate.
+                            let mut cand_slabs: Vec<(f64, f64)> = Vec::new();
+                            for iv in inner_g.cell_start[rci]..inner_g.cell_start[rci + 1] {
+                                if !inner_g.anchored[iv] {
+                                    continue;
+                                }
+                                let (s_lo, s_hi) = if going_down {
+                                    (inner_g.lo[iv].max(zb), inner_g.hi[iv])
+                                } else {
+                                    (inner_g.lo[iv], inner_g.hi[iv].min(za))
+                                };
+                                if s_hi > s_lo + 1e-5
+                                    && !cand_slabs.iter().rev().take(if inner_g.cell_z_sorted[rci] { 1 } else { usize::MAX })
+                                        .any(|&(a, b)| (a - s_lo).abs() <= 1e-5 && (b - s_hi).abs() <= 1e-5)
+                                {
+                                    cand_slabs.push((s_lo, s_hi));
+                                }
+                            }
+                            if going_down {
+                                cand_slabs.sort_by(|a, b| a.0.total_cmp(&b.0));
+                            } else {
+                                cand_slabs.sort_by(|a, b| b.1.total_cmp(&a.1));
+                            }
+                            let list = std::rc::Rc::new(cand_slabs);
+                            last_slabs.borrow_mut()[dir] = Some((edge, list.clone()));
+                            list
+                        };
+                        // These are the unsimplified originals used by the proof,
+                        // never a rounded union. The cache lives for just this cell.
+                        let landings = std::cell::RefCell::new(std::collections::HashMap::<u64, std::rc::Rc<Vec<Region>>>::new());
+                        let landing_at = |z_land: f64| {
+                            let key = z_land.to_bits();
+                            if let Some(saved) = landings.borrow().get(&key) {
+                                return saved.clone();
+                            }
+                            let (ci_v, cj_v) = (kc % nx, kc / nx);
+                            let mut adj_pieces: Vec<Region> = Vec::new();
+                            for dj in -1isize..=1 {
+                                let nj = cj_v as isize + dj;
+                                if nj < 0 || nj >= ny as isize {
+                                    continue;
+                                }
+                                for di in -1isize..=1 {
+                                    let ni = ci_v as isize + di;
+                                    if ni < 0 || ni >= nx as isize {
+                                        continue;
+                                    }
+                                    let nk = (nj as usize) * nx + (ni as usize);
+                                    if let Some(&nrci) = raw_cell_idx.get(&nk) {
+                                        for iv in z_candidates(
+                                            &inner_g.lo, &inner_g.hi, inner_g.cell_start[nrci], inner_g.cell_start[nrci + 1],
+                                            inner_g.cell_z_sorted[nrci], z_land - 1e-5, z_land + 1e-5,
+                                        ) {
+                                            if inner_g.anchored[iv]
+                                                && inner_g.lo[iv] <= z_land + 1e-5
+                                                && inner_g.hi[iv] >= z_land - 1e-5
+                                            {
+                                                let r = shape_to_region(&inner_g.shape[iv]);
+                                                if !r.is_empty() {
+                                                    adj_pieces.push(r);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let result = std::rc::Rc::new(adj_pieces);
+                            if landings.borrow().len() < 4096 {
+                                landings.borrow_mut().insert(key, result.clone());
+                            }
+                            result
+                        };
                         // Helper: check if `u_comp` has an exact vertical `+Z` or `-Z` monotone escape
                         // into an adjacent slab's anchored `inner_g` within cell `kc`!
                         let vertical_monotone_escape_ok = |kc: usize, za: f64, zb: f64, u_comp: &Region| -> bool {
@@ -12401,27 +13253,7 @@ fn stock_queries_attachment_ex(
                                 // escaping straight down/up into ANY anchored slab in `kc` is 100% sound whenever
                                 // the blank and every active obstacle along `[za, target_lo]` (or `[target_hi, zb]`)
                                 // are monotone!
-                                let mut cand_slabs: Vec<(f64, f64)> = Vec::new();
-                                for iv in inner_g.cell_start[rci]..inner_g.cell_start[rci + 1] {
-                                    if !inner_g.anchored[iv] {
-                                        continue;
-                                    }
-                                    let (s_lo, s_hi) = if going_down {
-                                        (inner_g.lo[iv].max(zb), inner_g.hi[iv])
-                                    } else {
-                                        (inner_g.lo[iv], inner_g.hi[iv].min(za))
-                                    };
-                                    if s_hi > s_lo + 1e-5
-                                        && !cand_slabs.iter().any(|&(a, b)| (a - s_lo).abs() <= 1e-5 && (b - s_hi).abs() <= 1e-5)
-                                    {
-                                        cand_slabs.push((s_lo, s_hi));
-                                    }
-                                }
-                                if going_down {
-                                    cand_slabs.sort_by(|a, b| a.0.total_cmp(&b.0));
-                                } else {
-                                    cand_slabs.sort_by(|a, b| b.1.total_cmp(&a.1));
-                                }
+                                let cand_slabs = landing_slabs(rci, za, zb, going_down);
                                 // R39-P1-04(vert): Exact physical + quantized cell domain lookup
                                 // matching horizontal Step M (`touches_q || touches_p`, zero inset)!
                                 let v_ix0 = (((bb.min.x - 1e-3 + half_fw) / cw).floor() as isize).clamp(0, nx as isize - 1) as usize;
@@ -12446,7 +13278,25 @@ fn stock_queries_attachment_ex(
                                         }
                                     }
                                 }
-                                for (adj_lo, adj_hi) in cand_slabs {
+                                // At most one union per vertical corridor, built only
+                                // after finding an actual landing. Filter the XY tube
+                                // here, but use the FULL travel depth for each probe.
+                                let v_obs = std::cell::LazyCell::new(|| {
+                                    let mut ids = Vec::new();
+                                    for &ck in &v_cells {
+                                        ids.extend_from_slice(&cell_obs[ck]);
+                                    }
+                                    ids.sort_unstable();
+                                    ids.dedup();
+                                    ids.retain(|&oi| match obstacles[oi] {
+                                        ObsEntry::Swept(c) => seg_box_dist(c.a, c.b, bb.min.x, bb.min.y, bb.max.x, bb.max.y)
+                                            < c.radius + c.chord_err.max(0.0) + 1e-5,
+                                        _ => true,
+                                    });
+                                    ids
+                                });
+                                let mut failed_xy: Option<std::rc::Rc<Vec<Region>>> = None;
+                                for &(adj_lo, adj_hi) in cand_slabs.iter() {
                                     // Probe both ends of the anchored slab (near end first, then far end
                                     // when a neighboring cell's sloped cone/ball floor lands deeper inside
                                     // the same anchored slab); every monotone & continuity guard is checked
@@ -12461,38 +13311,15 @@ fn stock_queries_attachment_ex(
                                     // R40-P0-03: Collect exact original anchored landing polygons across
                                     // the 3x3 neighborhood of `kc` with ZERO simplifying Clipper2 union,
                                     // and verify `u_comp ⊆ ⋃ adj_pieces` directly in exact unquantized f64!
-                                    let (ci_v, cj_v) = (kc % nx, kc / nx);
-                                    let mut adj_pieces: Vec<Region> = Vec::new();
-                                    for dj in -1isize..=1 {
-                                        let nj = cj_v as isize + dj;
-                                        if nj < 0 || nj >= ny as isize {
-                                            continue;
-                                        }
-                                        for di in -1isize..=1 {
-                                            let ni = ci_v as isize + di;
-                                            if ni < 0 || ni >= nx as isize {
-                                                continue;
-                                            }
-                                            let nk = (nj as usize) * nx + (ni as usize);
-                                            if let Some(&nrci) = raw_cell_idx.get(&nk) {
-                                                for iv in inner_g.cell_start[nrci]..inner_g.cell_start[nrci + 1] {
-                                                    if inner_g.anchored[iv]
-                                                        && inner_g.lo[iv] <= z_land + 1e-5
-                                                        && inner_g.hi[iv] >= z_land - 1e-5
-                                                    {
-                                                        let r = shape_to_region(&inner_g.shape[iv]);
-                                                        if !r.is_empty() {
-                                                            adj_pieces.push(r);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
+                                    let adj_pieces = landing_at(z_land);
                                     if adj_pieces.is_empty() {
                                         continue;
                                     }
+                                    if failed_xy.as_ref().is_some_and(|prev| same_regions(prev, &adj_pieces)) {
+                                        continue;
+                                    }
                                     if !poly_covered_by_union_f64(u_comp, &adj_pieces) {
+                                        failed_xy = Some(adj_pieces);
                                         diag_vertical_landing_rejected.set(diag_vertical_landing_rejected.get() + 1);
                                         continue;
                                     }
@@ -12524,23 +13351,14 @@ fn stock_queries_attachment_ex(
                                         continue;
                                     }
                                     let mut obs_ok = true;
-                                    if has_obstacles {
-                                        let mut v_obs: Vec<usize> = Vec::new();
-                                        for &ck in &v_cells {
-                                            for &oi in &cell_obs[ck] {
-                                                if !v_obs.contains(&oi) {
-                                                    v_obs.push(oi);
-                                                }
-                                            }
-                                        }
-                                        for &oi in &v_obs {
+                                    // top_down_floor checked every interval and cutter. In
+                                    // this direction all footprints can only shrink with Z.
+                                    if has_obstacles && !(top_down && going_down) {
+                                        for &oi in v_obs.iter() {
                                             match obstacles[oi] {
                                                 ObsEntry::Swept(cut) => {
                                                     let (d_lo, d_hi) = cut.depth_envelope();
                                                     if z_span_hi <= d_lo + 1e-6 || z_span_lo >= d_hi - 1e-6 {
-                                                        continue;
-                                                    }
-                                                    if seg_box_dist(cut.a, cut.b, bb.min.x, bb.min.y, bb.max.x, bb.max.y) >= cut.radius + cut.chord_err.max(0.0) + 1e-5 {
                                                         continue;
                                                     }
                                                     let mono = if going_down {
@@ -12724,31 +13542,10 @@ fn stock_queries_attachment_ex(
                         let vertical_landing_targets = |kc: usize, za: f64, zb: f64| -> Vec<Region> {
                             let mut out = Vec::new();
                             let Some(&rci) = raw_cell_idx.get(&kc) else { return out };
-                            let (ci_v, cj_v) = (kc % nx, kc / nx);
                             for going_down in [true, false] {
-                                let mut cand_slabs: Vec<(f64, f64)> = Vec::new();
-                                for iv in inner_g.cell_start[rci]..inner_g.cell_start[rci + 1] {
-                                    if !inner_g.anchored[iv] {
-                                        continue;
-                                    }
-                                    let (s_lo, s_hi) = if going_down {
-                                        (inner_g.lo[iv].max(zb), inner_g.hi[iv])
-                                    } else {
-                                        (inner_g.lo[iv], inner_g.hi[iv].min(za))
-                                    };
-                                    if s_hi > s_lo + 1e-5
-                                        && !cand_slabs.iter().any(|&(a, b)| (a - s_lo).abs() <= 1e-5 && (b - s_hi).abs() <= 1e-5)
-                                    {
-                                        cand_slabs.push((s_lo, s_hi));
-                                    }
-                                }
-                                if going_down {
-                                    cand_slabs.sort_by(|a, b| a.0.total_cmp(&b.0));
-                                } else {
-                                    cand_slabs.sort_by(|a, b| b.1.total_cmp(&a.1));
-                                }
+                                let cand_slabs = landing_slabs(rci, za, zb, going_down);
                                 // Check up to the 2 nearest slabs (handles both direct ramp step and next deeper tab slab)
-                                for (adj_lo, adj_hi) in cand_slabs.into_iter().take(2) {
+                                for &(adj_lo, adj_hi) in cand_slabs.iter().take(2) {
                                     let eps_z = (1e-4_f64).min(0.25 * (adj_hi - adj_lo));
                                     let z_probes = if going_down {
                                         [adj_lo + eps_z, adj_hi - eps_z]
@@ -12757,32 +13554,11 @@ fn stock_queries_attachment_ex(
                                     };
                                     for z_land in z_probes {
                                     let mut adj_reg: Option<Region> = None;
-                                    for dj in -1isize..=1 {
-                                        let nj = cj_v as isize + dj;
-                                        if nj < 0 || nj >= ny as isize {
-                                            continue;
-                                        }
-                                        for di in -1isize..=1 {
-                                            let ni = ci_v as isize + di;
-                                            if ni < 0 || ni >= nx as isize {
-                                                continue;
-                                            }
-                                            let nk = (nj as usize) * nx + (ni as usize);
-                                            if let Some(&nrci) = raw_cell_idx.get(&nk) {
-                                                for iv in inner_g.cell_start[nrci]..inner_g.cell_start[nrci + 1] {
-                                                    if inner_g.anchored[iv]
-                                                        && inner_g.lo[iv] <= z_land + 1e-5
-                                                        && inner_g.hi[iv] >= z_land - 1e-5
-                                                    {
-                                                        let r = shape_to_region(&inner_g.shape[iv]);
-                                                        adj_reg = match adj_reg {
-                                                            None => Some(r),
-                                                            Some(prev) => prev.union_unsimplified(&r).ok(),
-                                                        };
-                                                    }
-                                                }
-                                            }
-                                        }
+                                    for r in landing_at(z_land).iter() {
+                                        adj_reg = match adj_reg {
+                                            None => Some(r.clone()),
+                                            Some(prev) => prev.union_unsimplified(r).ok(),
+                                        };
                                     }
                                     if let Some(reg) = adj_reg {
                                         out.push(reg);
@@ -12796,10 +13572,8 @@ fn stock_queries_attachment_ex(
                         // Helper: exact XY + Z Monotone-Escape Certificate (`R30-P0-01`) with optional
                         // depth <= 2 bisection so curved crescents wrapping a corner certify cleanly,
                         // while any boxed-in detached tongue (like Codex's R8 counterexample) FAILS!
-                        let cert_monotone_escape_single = |kc: usize, za: f64, zb: f64, u_comp: &Region, i_anch_local: &[Region], pcs_buf: &mut Vec<([f64; 2], [f64; 2], f64)>| -> bool {
-                            if vertical_monotone_escape_ok(kc, za, zb, u_comp) {
-                                return true;
-                            }
+                        let obs_rect_cache = std::cell::RefCell::new(std::collections::BTreeMap::<[usize; 4], Vec<usize>>::new());
+                        let cert_lateral_escape_single = |kc: usize, za: f64, zb: f64, u_comp: &Region, i_anch_local: &[Region], pcs_buf: &mut Vec<([f64; 2], [f64; 2], f64)>| -> bool {
                             let Some(bb) = u_comp.bounds() else { return false };
                             let hw = field.width * 0.5;
                             let hh = field.height * 0.5;
@@ -12817,6 +13591,9 @@ fn stock_queries_attachment_ex(
                             let mut normals: Vec<[f64; 2]> = Vec::new();
                             if has_obstacles {
                                 for &oi in &cell_obs[kc] {
+                                    if normals.len() == 8 {
+                                        break;
+                                    }
                                     let seg_opt = match obstacles[oi] {
                                         ObsEntry::Swept(cut) => {
                                             let (d_lo, d_hi) = cut.depth_envelope();
@@ -12894,13 +13671,14 @@ fn stock_queries_attachment_ex(
                                                 let flipped = flip_y_region(u_comp);
                                                 poly_covered_by_region_f64(&flipped, cr)
                                             } else {
-                                                poly_covered_by_region_f64(u_comp, cr)
+                                                clip_bands[ci].uniform([bb.min.x, bb.min.y, bb.max.x, bb.max.y])
+                                                    .unwrap_or_else(|| poly_covered_by_region_f64(u_comp, cr))
                                             }
                                         })
                                     })
                                 })
                             };
-                            let mut obs_rect_cache = std::collections::BTreeMap::<[usize; 4], Vec<usize>>::new();
+
                             let mut step_caps = std::collections::BTreeMap::<[u64; 5], (Region, Option<cam_core::geom::Bounds>, bool)>::new();
                             let mut swept_hits_capsule = |p0: [f64; 2],
                                                           p1: [f64; 2],
@@ -12961,6 +13739,9 @@ fn stock_queries_attachment_ex(
                                         continue;
                                     }
                                     let swept_pcs = swept_pieces_exact(u_comp, &u_shifted, dx, dy);
+                                    if swept_pcs.iter().any(Region::is_empty) {
+                                        continue;
+                                    }
                                     let swept_bounds: Vec<Option<cam_core::geom::Bounds>> = swept_pcs.iter().map(Region::bounds).collect();
                                     let hb = cam_core::geom::Bounds::new(
                                         P2::new(bb.min.x.min(bb.min.x + dx), bb.min.y.min(bb.min.y + dy)),
@@ -12989,6 +13770,9 @@ fn stock_queries_attachment_ex(
                                     'stock_dom: for cy_i in iy0..=iy1 {
                                         for cx_i in ix0..=ix1 {
                                             let ck = cy_i * nx + cx_i;
+                                            if cell_has_continuous_stock(ck, za, zb) {
+                                                continue;
+                                            }
                                             let (px0, py0, px1, py1) = (grid_x(cx_i), grid_y(cy_i), grid_x(cx_i + 1), grid_y(cy_i + 1));
                                             let (qx0, qy0, qx1, qy1) = (qm(px0), qm(py0), qm(px1), qm(py1));
                                             let touches_q = swept_pcs.iter().any(|sp| {
@@ -12998,7 +13782,7 @@ fn stock_queries_attachment_ex(
                                                 crate::cmd::cam_stock::region_overlaps_box_interior(sp, px0, py0, px1, py1)
                                             });
                                             let touches_cell = touches_q || touches_p;
-                                            if touches_cell && !cell_has_continuous_stock(ck, za, zb) {
+                                            if touches_cell {
                                                 if touches_p && !touches_q {
                                                     diag_step_m_seam_void_rejected.set(diag_step_m_seam_void_rejected.get() + 1);
                                                 }
@@ -13009,36 +13793,54 @@ fn stock_queries_attachment_ex(
                                     }
                                     if all_obs_ok && has_obstacles {
                                         let obs_key = [ix0, ix1, iy0, iy1];
-                                        let seen_obs = obs_rect_cache.entry(obs_key).or_insert_with(|| {
+                                        let mut cache = obs_rect_cache.borrow_mut();
+                                        if cache.len() >= 64 && !cache.contains_key(&obs_key) {
+                                            cache.clear();
+                                        }
+                                        let seen_obs = cache.entry(obs_key).or_insert_with(|| {
                                             let mut ids = Vec::new();
-                                            let mut membership = std::collections::HashSet::new();
-                                            for cy_i in iy0..=iy1 {
-                                                for cx_i in ix0..=ix1 {
-                                                    let ck = cy_i * nx + cx_i;
-                                                    for &oi in &cell_obs[ck] {
-                                                        if membership.insert(oi) {
-                                                            ids.push(oi);
-                                                        }
-                                                    }
+                                            for row in iy0..=iy1 {
+                                                for col in ix0..=ix1 {
+                                                    ids.extend_from_slice(&cell_obs[row * nx + col]);
                                                 }
                                             }
+                                            ids.sort_unstable();
+                                            ids.dedup();
+                                            ids.sort_by(|&i, &j| end_depth(j).total_cmp(&end_depth(i)));
                                             ids
                                         });
-                                        for &oi in seen_obs.iter() {
+                                        // A corridor must check ALL cells it crosses. Never
+                                        // restrict these obstacles to the starting fragment.
+                                        let active = seen_obs.partition_point(|&oi| end_depth(oi) >= za);
+                                        let mut exit_clip = None;
+                                        for &oi in &seen_obs[..active] {
                                             match obstacles[oi] {
                                                 ObsEntry::Swept(cut) => {
                                                     let (d_lo, d_hi) = cut.depth_envelope();
                                                     if zb <= d_lo + 1e-6 || za >= d_hi - 1e-6 {
                                                         continue;
                                                     }
-                                                    if seg_box_dist(cut.a, cut.b, hb.min.x, hb.min.y, hb.max.x, hb.max.y) >= cut.radius + cut.chord_err.max(0.0) + 1e-5 {
+                                                    let r = cut.radius + cut.chord_err.max(0.0) + 1e-5;
+                                                    if cut.a[0].max(cut.b[0]) + r < hb.min.x || cut.a[0].min(cut.b[0]) - r > hb.max.x
+                                                        || cut.a[1].max(cut.b[1]) + r < hb.min.y || cut.a[1].min(cut.b[1]) - r > hb.max.y
+                                                        || seg_box_dist(cut.a, cut.b, hb.min.x, hb.min.y, hb.max.x, hb.max.y) >= r
+                                                    {
                                                         continue;
                                                     }
                                                     // R36-P0-03: Use exact unquantized `poly_covered_by_region_f64`
                                                     // so a sub-micron uncut island (hole in `cr`) can NEVER collapse
                                                     // and falsely authorize monotone escape through removed stock!
-                                                    let clip_contains_u = covers_piece(cut.clip_idx, false);
-                                                    if clip_contains_u {
+                                                    // Outside a clip, a survivor must never enter it.
+                                                    // Inside, it still needs the cutter distance proof.
+                                                    let clip_safe = covers_piece(cut.clip_idx, false)
+                                                        || (top_down && cut.clip_idx.is_some_and(|i| {
+                                                            if !matches!(exit_clip, Some((prev, _)) if prev == i) {
+                                                                let exits = field.clip_regions.get(i).is_some_and(|cr| region_exit_only(cr, &clip_bands[i], hb, v));
+                                                                exit_clip = Some((i, exits));
+                                                            }
+                                                            exit_clip == Some((i, true))
+                                                        }));
+                                                    if clip_safe {
                                                         if let Some(ag) = cut.arc {
                                                             // Exact Finite-Arc Monotone Escape Lemma (exact for BOTH
                                                             // constant-depth circular AND helical sloping arcs!):
@@ -13181,9 +13983,18 @@ fn stock_queries_attachment_ex(
                                                         continue;
                                                     }
                                                     let reg = &field.subcell_regions[idx].0;
-                                                    if !crate::cmd::cam_stock::region_overlaps_box_interior(
-                                                        reg, hb.min.x, hb.min.y, hb.max.x, hb.max.y,
-                                                    ) {
+                                                    if !region_bands[idx].uniform([hb.min.x, hb.min.y, hb.max.x, hb.max.y])
+                                                        .unwrap_or_else(|| crate::cmd::cam_stock::region_overlaps_box_interior(
+                                                            reg, hb.min.x, hb.min.y, hb.max.x, hb.max.y,
+                                                        ))
+                                                    {
+                                                        continue;
+                                                    }
+                                                    // A survivor may start in a collar straddling a planar
+                                                    // cut. If every boundary in the entire corridor faces
+                                                    // out along v, no trajectory can enter that cut. Region
+                                                    // orients material left, including around holes.
+                                                    if top_down && region_exit_only(reg, &region_bands[idx], hb, v) {
                                                         continue;
                                                     }
                                                     if swept_pcs.iter().any(|sp| region_overlaps_region_interior_f64(sp, reg)) {
@@ -13468,8 +14279,16 @@ fn stock_queries_attachment_ex(
                         //      `0.003 mm` collars into bars + corners up to 4 bbox splits)
                         //   3. midpoint bisection along longer bbox axis (up to 2 levels)
                         // Every split MUST pass the exact Clipper2 coverage certificate `rem <= BOOL_COV_EPS`.
+                        // The recursive splitter only considers polygon obstacles.
+                        // Preserve their original order even in dense sweep bins.
+                        let split_obstacles = std::cell::LazyCell::new(|| {
+                            cell_obs[kc].iter().copied().filter(|&oi| {
+                                matches!(obstacles[oi], ObsEntry::Region { .. } | ObsEntry::ObliqueRegion(_))
+                            }).collect::<Vec<_>>()
+                        });
                         let certify_uncertain_piece = |kc: usize, za_c: f64, zb_c: f64, za_slab: f64, zb_slab: f64, u_comp: &Region, i_anch_local: Option<&[Region]>, pcs_buf: &mut Vec<([f64; 2], [f64; 2], f64)>| -> bool {
-                            let ial_bb = i_anch_local.and_then(|ial_pcs| {
+                            // Only the bbox splitter needs these Boolean intersections.
+                            let ial_bb = std::cell::LazyCell::new(|| i_anch_local.and_then(|ial_pcs| {
                                 let ubb = u_comp.bounds()?;
                                 let clip_box = rect_region(ubb.min.x, ubb.min.y, ubb.max.x, ubb.max.y);
                                 let mut min_x = f64::INFINITY;
@@ -13491,7 +14310,7 @@ fn stock_queries_attachment_ex(
                                 } else {
                                     None
                                 }
-                            });
+                            }));
                             let mut v_targets_cache: Option<Vec<Region>> = None;
                             let mut stack: Vec<(Region, u8, u8)> = vec![(u_comp.clone(), 0, 0)];
                             let mut pops = 0usize;
@@ -13503,15 +14322,17 @@ fn stock_queries_attachment_ex(
                                 if piece.area().abs() <= 1e-10 {
                                     continue;
                                 }
-                                if matches!(certified_removed_by_single_obs(kc, za_c, zb_c, &piece, pcs_buf), Ok(true)) {
-                                    continue;
-                                }
-                                if let Some(ial) = i_anch_local
-                                    && cert_monotone_escape_single(kc, za_slab, zb_slab, &piece, ial, pcs_buf)
+                                // Both callers already tried single removal and vertical
+                                // escape for the root before collecting nearby anchors.
+                                // Every newly split child needs its own independent checks.
+                                if pops > 1 && (matches!(certified_removed_by_single_obs(kc, za_c, zb_c, &piece, pcs_buf), Ok(true))
+                                    || vertical_monotone_escape_ok(kc, za_slab, zb_slab, &piece))
                                 {
                                     continue;
                                 }
-                                if vertical_monotone_escape_ok(kc, za_slab, zb_slab, &piece) {
+                                if let Some(ial) = i_anch_local
+                                    && cert_lateral_escape_single(kc, za_slab, zb_slab, &piece, ial, pcs_buf)
+                                {
                                     continue;
                                 }
                                 // 1. If an active `ObsEntry::Region` partially overlaps `piece`
@@ -13519,7 +14340,7 @@ fn stock_queries_attachment_ex(
                                 // split directly along `reg` into `piece ∩ reg` and `piece \ reg`.
                                 let mut chosen_split: Option<(Region, Region, u8, u8)> = None;
                                 if has_obstacles && mid_depth < 2 {
-                                    for &oi in &cell_obs[kc] {
+                                    for &oi in split_obstacles.iter() {
                                         let split_reg_owned: Option<Region>;
                                         let split_reg_opt: Option<&Region> = match obstacles[oi] {
                                             ObsEntry::Region { idx, d_lo, d_hi }
@@ -13623,7 +14444,7 @@ fn stock_queries_attachment_ex(
                                     let (ci_s, cj_s) = (kc % nx, kc / nx);
                                     let mut x_cands: Vec<f64> = vec![grid_x(ci_s), grid_x(ci_s + 1)];
                                     let mut y_cands: Vec<f64> = vec![grid_y(cj_s), grid_y(cj_s + 1)];
-                                    if let Some(ib) = ial_bb {
+                                    if let Some(ib) = ial_bb.as_ref() {
                                         x_cands.push(ib.min.x);
                                         x_cands.push(ib.max.x);
                                         y_cands.push(ib.min.y);
@@ -13775,8 +14596,8 @@ fn stock_queries_attachment_ex(
                         // - Step B1: certified complete removal over `[za_c, zb_c]`
                         // - Step B2: exact analytical 3D survival + joint rotary CAD membership at `(px, py, zp)`
                         // - Step B3: fail-closed `Attachment::Indeterminate` (ZERO area exemption!)
-                        let verify_cand = |kc: usize, za_c: f64, zb_c: f64, cand: &Region, outer_connected: bool, is_rotary_cad: bool, pts_buf: &mut Vec<[f64; 2]>, pcs_buf: &mut Vec<([f64; 2], [f64; 2], f64)>| -> Option<Attachment> {
-                            match certified_removed_by_obs_cover(kc, za_c, zb_c, cand, pcs_buf) {
+                        let verify_cand = |kc: usize, za_c: f64, zb_c: f64, cand: &Region, outer_connected: bool, is_rotary_cad: bool, pts_buf: &mut Vec<[f64; 2]>, removal: std::result::Result<bool, &'static str>| -> Option<Attachment> {
+                            match removal {
                                 Ok(true) => return None,
                                 Err(msg) => return Some(Attachment::Indeterminate(msg.to_string())),
                                 Ok(false) => {}
@@ -13884,11 +14705,9 @@ fn stock_queries_attachment_ex(
                         // - Zone 3 (`outer_g.anchored[u]`): subtract certified `I_anch` in `(kc, [za, zb])`,
                         //   restrict uncertain residual to CAD, and require Step B1 OR Step M (Monotone-Escape)
                         //   — NEVER discharge an entire outer component just because it overlaps `I_anch`!
-                        'check_b_nodes: for u in cb_start..cb_end {
-                            let kc = outer_g.cell[u];
-                            if !inspect_set.contains(&kc) {
-                                continue;
-                            }
+                        let mut runs: Vec<(std::ops::Range<usize>, std::result::Result<Region, ()>)> = Vec::new();
+                        let mut last_xy: Option<(Region, Vec<Region>, std::result::Result<Region, ()>)> = None;
+                        for u in cb_start..cb_end {
                             let za = outer_g.lo[u];
                             let zb = outer_g.hi[u];
                             let outer_conn = outer_g.anchored[u];
@@ -13897,7 +14716,10 @@ fn stock_queries_attachment_ex(
                             if outer_conn {
                                 let rci = raw_cell_idx[&kc];
                                 if let CompShape::Rect { box4: ob, .. } = outer_g.shape[u] {
-                                    let exact_rect_match = (inner_g.cell_start[rci]..inner_g.cell_start[rci + 1]).any(|iv| {
+                                    let exact_rect_match = z_candidates(
+                                        &inner_g.lo, &inner_g.hi, inner_g.cell_start[rci], inner_g.cell_start[rci + 1],
+                                        inner_g.cell_z_sorted[rci], zb - 1e-5, za + 1e-5,
+                                    ).any(|iv| {
                                         inner_g.anchored[iv]
                                             && inner_g.lo[iv] <= za + 1e-5
                                             && inner_g.hi[iv] >= zb - 1e-5
@@ -13919,291 +14741,311 @@ fn stock_queries_attachment_ex(
                             } else {
                                 None
                             };
-                            // R40-P0-03: Unsimplified residual isolation + exact f64 coverage audit!
-                            // If `sh_reg` is not 100% covered by `diff ∪ i_anch_here` (e.g., micron
-                            // rounding ate a sub-micron sliver), keep full `sh_reg` conservatively.
-                            let work_reg = if let Some(ref i_anch_here) = i_anch_cell {
-                                match sh_reg.difference_many_unsimplified(i_anch_here) {
-                                    Ok(diff) => {
-                                        if diff.area().abs() <= RAW_AREA_EPS {
-                                            if poly_covered_by_union_f64(&sh_reg, i_anch_here) {
-                                                diff
-                                            } else {
-                                                sh_reg
-                                            }
-                                        } else {
-                                            let mut cov = Vec::with_capacity(i_anch_here.len() + 1);
-                                            cov.push(diff.clone());
-                                            cov.extend(i_anch_here.iter().cloned());
-                                            if poly_covered_by_union_f64(&sh_reg, &cov) {
-                                                diff
-                                            } else {
-                                                sh_reg
-                                            }
-                                        }
-                                    }
-                                    Err(_) => {
-                                        if first_indeterminate.is_none() {
-                                            first_indeterminate = Some(
-                                                "2D difference failed while isolating uncertain outer stock".to_string(),
-                                            );
-                                        }
-                                        continue;
-                                    }
-                                }
+                            let anchors = i_anch_cell.unwrap_or_default();
+                            let result = if let Some((shape, old, work)) = &last_xy
+                                && shape.loops() == sh_reg.loops() && same_regions(old, &anchors)
+                            {
+                                work.clone()
                             } else {
-                                sh_reg
+                                let work = outer_residual(&sh_reg, &anchors);
+                                last_xy = Some((sh_reg, anchors, work.clone()));
+                                work
                             };
-                            if work_reg.area().abs() <= RAW_AREA_EPS {
-                                continue;
-                            }
-
-                            // Lazily collect 3x3 local anchored original polygons (`ZERO` simplifying union!)
-                            // shared across partial/full collapsed-CAD certification and `c_comps` verification.
-                            let mut i_anch_local_cache: Option<Option<Vec<Region>>> = None;
-                            let build_ial = || -> Option<Vec<Region>> {
-                                let (ci, cj) = (kc % nx, kc / nx);
-                                let mut acc: Vec<Region> = Vec::new();
-                                for dj in -1isize..=1 {
-                                    let nj = cj as isize + dj;
-                                    if nj < 0 || nj >= ny as isize {
-                                        continue;
-                                    }
-                                    for di in -1isize..=1 {
-                                        let ni = ci as isize + di;
-                                        if ni < 0 || ni >= nx as isize {
-                                            continue;
-                                        }
-                                        let nk = (nj as usize) * nx + (ni as usize);
-                                        if let Some(pcs) = inner_anchored_pieces_in_cell(nk, za, zb) {
-                                            acc.extend(pcs);
-                                        }
-                                    }
-                                }
-                                (!acc.is_empty()).then_some(acc)
-                            };
-
-                            // Restrict `work_reg` to intended CAD FIRST (`R29-P1-02` & `R30-P1-02`)!
-                            let mut used_collapsed = false;
-                            let (cad_reg_opt, za_c, zb_c, is_rotary_cad) = if let Some(t_xy) = target_xy {
-                                match work_reg.intersection_unsimplified(t_xy) {
-                                    Ok(inter) if inter.area().abs() > RAW_AREA_EPS => {
-                                        // R36-P0-04 & R37-P0-01: Check the COMPLETE residual
-                                        // `rem_work = work_reg \ inter` with ZERO seam exemption!
-                                        // Fail-closed on Boolean errors, split into components, and
-                                        // require EVERY component overlapping `t_xy` in exact f64
-                                        // to carry an independent removal or monotone-escape proof!
-                                        match work_reg.difference_unsimplified(&inter) {
-                                            Err(_) => {
-                                                diag_flat_collapsed_cad.set(diag_flat_collapsed_cad.get() + 1);
-                                                if first_indeterminate.is_none() {
-                                                    first_indeterminate = Some(
-                                                        "2D difference failed while auditing partial flat CAD residual".to_string(),
-                                                    );
-                                                }
-                                            }
-                                            Ok(rem_work) if rem_work.area().abs() > RAW_AREA_EPS && region_overlaps_region_interior_f64(&rem_work, t_xy) => {
-                                                let rem_comps_res = try_split_region_components(&rem_work);
-                                                let mut any_uncert = rem_comps_res.is_err();
-                                                let mut fail_detail = String::new();
-                                                if let Ok(rem_comps) = rem_comps_res {
-                                                    for rw_comp in rem_comps {
-                                                        if rw_comp.area().abs() <= RAW_AREA_EPS
-                                                            || !region_overlaps_region_interior_f64(&rw_comp, t_xy)
-                                                        {
-                                                            continue;
-                                                        }
-                                                        if matches!(
-                                                            certified_removed_by_obs_cover(kc, za, zb, &rw_comp, &mut inner_pcs_buf),
-                                                            Ok(true)
-                                                        ) {
-                                                            continue;
-                                                        }
-                                                        let mut ok_rw = false;
-                                                        if outer_conn {
-                                                            if vertical_monotone_escape_ok(kc, za, zb, &rw_comp) {
-                                                                ok_rw = true;
-                                                            } else {
-                                                                let ial = i_anch_local_cache.get_or_insert_with(build_ial);
-                                                                if certify_uncertain_piece(
-                                                                    kc,
-                                                                    za,
-                                                                    zb,
-                                                                    za,
-                                                                    zb,
-                                                                    &rw_comp,
-                                                                    ial.as_deref(),
-                                                                    &mut inner_pcs_buf,
-                                                                ) {
-                                                                    ok_rw = true;
-                                                                }
-                                                            }
-                                                        }
-                                                        if !ok_rw {
-                                                            any_uncert = true;
-                                                            fail_detail = format!(
-                                                                " (cell=({},{}) z=[{:.4},{:.4}] outer_conn={} area={:.6} bb={:?})",
-                                                                kc % nx,
-                                                                kc / nx,
-                                                                za,
-                                                                zb,
-                                                                outer_conn,
-                                                                rw_comp.area().abs(),
-                                                                rw_comp.bounds()
-                                                            );
-                                                            break;
-                                                        }
-                                                    }
-                                                }
-                                                if any_uncert {
-                                                    diag_flat_collapsed_cad.set(diag_flat_collapsed_cad.get() + 1);
-                                                    if first_indeterminate.is_none() {
-                                                        first_indeterminate = Some(format!(
-                                                            "flat outer raw CAD overlap partially collapsed under micron quantization{fail_detail}"
-                                                        ));
-                                                    }
-                                                }
-                                            }
-                                            Ok(_) => {}
-                                        }
-                                        (Some(inter), za, zb, false)
-                                    }
-                                    Ok(_) => {
-                                        if region_overlaps_region_interior_f64(&work_reg, t_xy) {
-                                            // If the ENTIRE superset `work_reg` is already certified removed
-                                            // or monotonically attached to 3x3 `ial`, then `work_reg ∩ t_xy`
-                                            // is provably certified too (zero false Indeterminate on wall collars!).
-                                            let superset_certified = matches!(
-                                                certified_removed_by_obs_cover(kc, za, zb, &work_reg, &mut inner_pcs_buf),
-                                                Ok(true)
-                                            ) || (outer_conn && {
-                                                let ial = i_anch_local_cache.get_or_insert_with(build_ial);
-                                                certify_uncertain_piece(
-                                                    kc,
-                                                    za,
-                                                    zb,
-                                                    za,
-                                                    zb,
-                                                    &work_reg,
-                                                    ial.as_deref(),
-                                                    &mut inner_pcs_buf,
-                                                )
-                                            });
-                                            if !superset_certified {
-                                                diag_flat_collapsed_cad.set(diag_flat_collapsed_cad.get() + 1);
-                                                if first_indeterminate.is_none() {
-                                                    first_indeterminate = Some(
-                                                        "flat outer raw CAD overlap collapsed under micron quantization".to_string(),
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        (None, za, zb, false)
-                                    }
-                                    Err(_) => {
-                                        if first_indeterminate.is_none() {
-                                            first_indeterminate = Some(
-                                                "2D intersection failed during outer raw verification".to_string(),
-                                            );
-                                        }
-                                        continue;
-                                    }
-                                }
-                            } else if has_witnesses {
-                                // Fast exact superset certification BEFORE expensive 71k-tri rotary clipping:
-                                // If the ENTIRE superset `work_reg` is already certified removed or
-                                // monotonically attached to `ial`, then EVERY subset `work_reg ∩ CAD`
-                                // inside it is provably certified too (eliminates 100k+ redundant curved-STEP
-                                // triangle clips on anchored wall collars while preserving 100% soundness!).
-                                let superset_certified = (outer_conn
-                                    && (matches!(
-                                        certified_removed_by_single_obs(kc, za, zb, &work_reg, &mut inner_pcs_buf),
-                                        Ok(true)
-                                    ) || vertical_monotone_escape_ok(kc, za, zb, &work_reg)
-                                        || {
-                                            let ial = i_anch_local_cache.get_or_insert_with(build_ial);
-                                            certify_uncertain_piece(
-                                                kc,
-                                                za,
-                                                zb,
-                                                za,
-                                                zb,
-                                                &work_reg,
-                                                ial.as_deref(),
-                                                &mut inner_pcs_buf,
-                                            )
-                                        }))
-                                    || matches!(
-                                        certified_removed_by_obs_cover(kc, za, zb, &work_reg, &mut inner_pcs_buf),
-                                        Ok(true)
-                                    );
-                                if superset_certified {
+                            if let Ok(work) = &result {
+                                if work.area().abs() <= RAW_AREA_EPS {
                                     continue;
                                 }
-                                match rotary_overlap_regions(kc, &work_reg, za, zb, outer_conn, &diag_rotary_collapsed_tri) {
-                                    Ok(Some((creg, zac, zbc, uc))) => {
-                                        used_collapsed = uc;
-                                        (Some(creg), zac, zbc, true)
+                                // Each subtraction was audited at its OWN depth. We can
+                                // now prove the same residual over the combined prism.
+                                if top_down && target_xy.is_some()
+                                    && let Some((run, Ok(prev))) = runs.last_mut()
+                                    && extend_flat_run(run, u, &outer_g.anchored, &outer_g.lo, &outer_g.hi, prev, work)
+                                {
+                                    continue;
+                                }
+                            }
+                            runs.push((u..u + 1, result));
+                        }
+
+                        let anchored_near = |z0: f64, z1: f64| -> Option<Vec<Region>> {
+                            let (ci, cj) = (kc % nx, kc / nx);
+                            let mut acc: Vec<Region> = Vec::new();
+                            for dj in -1isize..=1 {
+                                let nj = cj as isize + dj;
+                                if nj < 0 || nj >= ny as isize {
+                                    continue;
+                                }
+                                for di in -1isize..=1 {
+                                    let ni = ci as isize + di;
+                                    if ni < 0 || ni >= nx as isize {
+                                        continue;
                                     }
-                                    Ok(None) => (None, za, zb, true),
-                                    Err(()) => {
-                                        if first_indeterminate.is_none() {
-                                            first_indeterminate = Some(
+                                    let nk = (nj as usize) * nx + (ni as usize);
+                                    if let Some(pcs) = inner_anchored_pieces_in_cell(nk, z0, z1) {
+                                        acc.extend(pcs);
+                                    }
+                                }
+                            }
+                            (!acc.is_empty()).then_some(acc)
+                        };
+                        let floor_lo = field.stock - 0.0001;
+                        let bottom = std::cell::LazyCell::new(|| anchored_near(floor_lo, field.stock));
+                        // For one-sided stock the destination prism is fixed. Only
+                        // cache that proof, never the source slab's escape/removal.
+                        let floor_tests = std::cell::RefCell::new(Vec::<(Region, bool)>::new());
+                        let lands_on_floor = |part: &Region, buf: &mut Vec<([f64; 2], [f64; 2], f64)>| {
+                            let Some(anchors) = bottom.as_deref() else { return false };
+                            if let Some((_, ok)) = floor_tests.borrow().iter().rev()
+                                .find(|(r, _)| r.loops() == part.loops())
+                            {
+                                return *ok;
+                            }
+                            let ok = poly_covered_by_union_f64(part, anchors)
+                                || vertical_monotone_escape_ok(kc, floor_lo, field.stock, part)
+                                || cert_lateral_escape_single(kc, floor_lo, field.stock, part, anchors, buf);
+                            let mut cache = floor_tests.borrow_mut();
+                            if cache.len() == 128 {
+                                cache.clear();
+                            }
+                            cache.push((part.clone(), ok));
+                            ok
+                        };
+                        let mut perf = CheckBPerf {
+                            nodes: cb_end - cb_start,
+                            runs: runs.len(),
+                            ..Default::default()
+                        };
+                        // Multiple components can interleave in the same slab. Reuse the
+                        // exact XY partition even when their depth proofs must stay separate.
+                        let mut partitions: Vec<(Region, FlatCandidates)> = Vec::new();
+                        'runs: for (run, result) in runs {
+                            let Ok(work_reg) = result else {
+                                first_indeterminate.get_or_insert_with(|| "2D difference failed while isolating uncertain outer stock".to_string());
+                                continue;
+                            };
+                            let flat_xy = if let Some(cad) = target_xy {
+                                let idx = if let Some(i) = partitions.iter().rposition(|(reg, _)| reg.loops() == work_reg.loops()) {
+                                    i
+                                } else {
+                                    let xy = match flat_candidates(&work_reg, cad, target_bands) {
+                                        Ok(xy) => xy,
+                                        Err(msg) => {
+                                            first_indeterminate.get_or_insert_with(|| msg.to_string());
+                                            continue;
+                                        }
+                                    };
+                                    if partitions.len() == 8 {
+                                        partitions.remove(0);
+                                    }
+                                    partitions.push((work_reg.clone(), xy));
+                                    partitions.len() - 1
+                                };
+                                Some(&partitions[idx].1)
+                            } else {
+                                None
+                            };
+                            let outer_conn = outer_g.anchored[run.start];
+                            let mut pending = vec![run];
+                            while let Some(span) = pending.pop() {
+                                perf.attempts += 1;
+                                let mut retry = false;
+                                let za = outer_g.lo[span.start];
+                                let zb = outer_g.hi[span.end - 1];
+                                let combined = span.len() > 1;
+                                let mut span_issue: Option<String> = None;
+
+                                // Lazily collect 3x3 local anchored original polygons (`ZERO` simplifying union!)
+                                // shared across partial/full collapsed-CAD certification and `c_comps` verification.
+                                let nearby = std::cell::LazyCell::new(|| anchored_near(za, zb));
+                                // Use the same complete slab proofs for unrounded covers and
+                                // ordinary candidates. A disconnected outer node can only be
+                                // discharged here by proving removal over the full Z interval.
+                                let certify_slab = |piece: &Region,
+                                                    buf: &mut Vec<([f64; 2], [f64; 2], f64)>| {
+                                    if outer_conn {
+                                        if matches!(certified_removed_by_single_obs(kc, za, zb, piece, buf), Ok(true))
+                                            || vertical_monotone_escape_ok(kc, za, zb, piece)
+                                        {
+                                            return true;
+                                        }
+                                        if certify_uncertain_piece(kc, za, zb, za, zb, piece, nearby.as_deref(), buf) {
+                                            return true;
+                                        }
+                                    }
+                                    matches!(certified_removed_by_obs_cover(kc, za, zb, piece, buf), Ok(true))
+                                };
+                                // A micron Boolean can both lose actual CAD and include adjacent
+                                // waste. Resolve only the original f64 overlap, over its full depth.
+                                // For one-sided stock, every survivor also reaches the bottom band.
+                                // It still needs an independently anchored landing or a certified
+                                // lateral path there, even when the outer graph is connected.
+                                let refine_flat = |work: &Region, cad: &Region| {
+                                    let mut buf = Vec::new();
+                                    certify_flat_overlap(work, cad, |piece| {
+                                        certify_flat_piece(piece, |part| {
+                                            if matches!(certified_removed_by_single_obs(kc, za, zb, part, &mut buf), Ok(true)) {
+                                                return true;
+                                            }
+                                            if !outer_conn {
+                                                return false;
+                                            }
+                                            if vertical_monotone_escape_ok(kc, za, zb, part) {
+                                                return true;
+                                            }
+                                            if top_down && floor_lo > za && lands_on_floor(part, &mut buf) {
+                                                return true;
+                                            }
+                                            nearby.as_deref().is_some_and(|anchors| {
+                                                poly_covered_by_union_f64(part, anchors)
+                                                    || cert_lateral_escape_single(kc, za, zb, part, anchors, &mut buf)
+                                            })
+                                        }) || certify_slab(piece, &mut buf)
+                                    })
+                                };
+
+                                // The same whole overlap can be requested by the partition
+                                // audit and by several rounded candidate components.
+                                let mut whole_proof = None;
+                                let mut refine_whole = |cad: &Region| {
+                                    *whole_proof.get_or_insert_with(|| {
+                                        let certified = refine_flat(&work_reg, cad);
+                                        perf.refinements += 1;
+                                        if certified {
+                                            perf.certified += 1;
+                                        } else if attach_perf && !combined && perf.refinements == 1 {
+                                            solidcraft_geom::note!(
+                                                "[attach-perf] flat-refine cell=({},{}) z=[{za:.4},{zb:.4}] work_area={:.6} top_down={top_down} certified=false bb={:?}",
+                                                kc % nx, kc / nx, work_reg.area().abs(), work_reg.bounds()
+                                            );
+                                        }
+                                        certified
+                                    })
+                                };
+                                // Restrict `work_reg` to intended CAD FIRST (`R29-P1-02` & `R30-P1-02`)!
+                                let mut used_collapsed = false;
+                                let rotary_parts;
+                                let (c_comps, za_c, zb_c, is_rotary_cad) = if let (Some(t_xy), Some(xy)) = (target_xy, flat_xy) {
+                                    let residual_ok = match &xy.audit {
+                                        FlatAudit::Complete => true,
+                                        FlatAudit::Remainder(rem) => refine_flat(rem, t_xy),
+                                        FlatAudit::Whole => refine_whole(t_xy),
+                                        FlatAudit::Collapsed => {
+                                            certify_slab(&work_reg, &mut inner_pcs_buf)
+                                                || refine_whole(t_xy)
+                                        }
+                                    };
+                                    if !residual_ok && (matches!(&xy.audit, FlatAudit::Collapsed)
+                                        || !certify_slab(&work_reg, &mut inner_pcs_buf))
+                                    {
+                                        if !combined {
+                                            diag_flat_collapsed_cad.set(diag_flat_collapsed_cad.get() + 1);
+                                        }
+                                        span_issue = Some(if matches!(&xy.audit, FlatAudit::Collapsed) {
+                                            "flat outer raw CAD overlap collapsed under micron quantization".to_string()
+                                        } else {
+                                            format!(
+                                                "flat CAD overlap partially collapsed under micron quantization (cell=({},{}) z=[{za:.4},{zb:.4}] outer_conn={outer_conn} bb={:?})",
+                                                kc % nx, kc / nx, work_reg.bounds()
+                                            )
+                                        });
+                                    }
+                                    (&xy.parts, za, zb, false)
+                                } else if has_witnesses {
+                                    // Fast exact superset certification BEFORE expensive 71k-tri rotary clipping:
+                                    // If the ENTIRE superset `work_reg` is already certified removed or
+                                    // monotonically attached to `ial`, then EVERY subset `work_reg ∩ CAD`
+                                    // inside it is provably certified too (eliminates 100k+ redundant curved-STEP
+                                    // triangle clips on anchored wall collars while preserving 100% soundness!).
+                                    if certify_slab(&work_reg, &mut inner_pcs_buf) {
+                                        continue;
+                                    }
+                                    match rotary_overlap_regions(kc, &work_reg, za, zb, outer_conn, &diag_rotary_collapsed_tri) {
+                                        Ok(Some((creg, zac, zbc, uc))) => {
+                                            used_collapsed = uc;
+                                            let Ok(parts) = try_split_region_components(&creg) else {
+                                                first_indeterminate.get_or_insert_with(|| "orphaned hole loop during outer CAD splitting".to_string());
+                                                continue;
+                                            };
+                                            rotary_parts = parts;
+                                            (&rotary_parts, zac, zbc, true)
+                                        }
+                                        Ok(None) => continue,
+                                        Err(()) => {
+                                            if first_indeterminate.is_none() {
+                                                first_indeterminate = Some(
+                                                    "rotary outer raw attribution failed or was ambiguous".to_string(),
+                                                );
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    continue;
+                                };
+                                for c_comp in c_comps {
+                                    if c_comp.area().abs() <= RAW_AREA_EPS {
+                                        continue;
+                                    }
+                                    if outer_conn {
+                                        // Fast check: Step B1 complete removal OR vertical +Z/-Z escape before building 3x3 union!
+                                        if matches!(certified_removed_by_single_obs(kc, za_c, zb_c, c_comp, &mut inner_pcs_buf), Ok(true)) {
+                                            continue;
+                                        }
+                                        if vertical_monotone_escape_ok(kc, za, zb, c_comp) {
+                                            continue;
+                                        }
+                                        if certify_uncertain_piece(kc, za_c, zb_c, za, zb, c_comp, nearby.as_deref(), &mut inner_pcs_buf) {
+                                            continue;
+                                        }
+                                    }
+                                    if used_collapsed {
+                                        diag_rotary_collapsed_tri.set(diag_rotary_collapsed_tri.get() + 1);
+                                        if span_issue.is_none() {
+                                            span_issue = Some(
                                                 "rotary outer raw attribution failed or was ambiguous".to_string(),
                                             );
                                         }
                                         continue;
                                     }
-                                }
-                            } else {
-                                (None, za, zb, false)
-                            };
-                            let Some(cad_reg) = cad_reg_opt else {
-                                continue;
-                            };
-                            let Ok(c_comps) = try_split_region_components(&cad_reg) else {
-                                if first_indeterminate.is_none() {
-                                    first_indeterminate = Some("orphaned hole loop during outer CAD splitting".to_string());
-                                }
-                                continue;
-                            };
-                            for c_comp in c_comps {
-                                if c_comp.area().abs() <= RAW_AREA_EPS {
-                                    continue;
-                                }
-                                if outer_conn {
-                                    // Fast check: Step B1 complete removal OR vertical +Z/-Z escape before building 3x3 union!
-                                    if matches!(certified_removed_by_single_obs(kc, za_c, zb_c, &c_comp, &mut inner_pcs_buf), Ok(true)) {
+                                    // Try a multi-cutter cover before refining every strip.
+                                    // Pass the same result through to witness classification.
+                                    let removal = certified_removed_by_obs_cover(kc, za_c, zb_c, c_comp, &mut inner_pcs_buf);
+                                    if matches!(removal, Ok(true)) {
                                         continue;
                                     }
-                                    if vertical_monotone_escape_ok(kc, za, zb, &c_comp) {
-                                        continue;
+                                    if outer_conn && target_xy.is_some_and(&mut refine_whole) {
+                                        // This proof covered the entire unquantized intersection.
+                                        break;
                                     }
-                                    let ial = i_anch_local_cache.get_or_insert_with(build_ial);
-                                    if certify_uncertain_piece(kc, za_c, zb_c, za, zb, &c_comp, ial.as_deref(), &mut inner_pcs_buf) {
-                                        continue;
+                                    if combined {
+                                        // A failed combined proof is never a verdict. Do not
+                                        // sample witnesses at synthetic merged depths.
+                                        retry = true;
+                                        break;
                                     }
-                                }
-                                if used_collapsed {
-                                    diag_rotary_collapsed_tri.set(diag_rotary_collapsed_tri.get() + 1);
-                                    if first_indeterminate.is_none() {
-                                        first_indeterminate = Some(
-                                            "rotary outer raw attribution failed or was ambiguous".to_string(),
-                                        );
-                                    }
-                                    continue;
-                                }
-                                match verify_cand(kc, za_c, zb_c, &c_comp, outer_conn, is_rotary_cad, &mut r_pts_buf, &mut inner_pcs_buf) {
-                                    Some(Attachment::Detached) => {
-                                        cb_detached = true;
-                                        break 'check_b_nodes;
-                                    }
-                                    Some(Attachment::Indeterminate(why)) => {
-                                        if first_indeterminate.is_none() {
-                                            first_indeterminate = Some(why);
+                                    match verify_cand(kc, za_c, zb_c, c_comp, outer_conn, is_rotary_cad, &mut r_pts_buf, removal) {
+                                        Some(Attachment::Detached) => {
+                                            cb_detached = true;
+                                            break 'runs;
                                         }
+                                        Some(Attachment::Indeterminate(why)) => {
+                                            if span_issue.is_none() {
+                                                span_issue = Some(why);
+                                            }
+                                        }
+                                        _ => {}
                                     }
-                                    _ => {}
+                                }
+                                if combined && (retry || span_issue.is_some()) {
+                                    perf.retries += 1;
+                                    let mid = span.start + span.len() / 2;
+                                    pending.push(mid..span.end);
+                                    pending.push(span.start..mid);
+                                } else if let Some(issue) = span_issue {
+                                    first_indeterminate.get_or_insert(issue);
+                                    // Connected outer stock can only add uncertainty.
+                                    // Never skip other runs, especially disconnected ones.
+                                    break;
                                 }
                             }
                         }
@@ -14216,12 +15058,20 @@ fn stock_queries_attachment_ex(
                                 diag_vertical_landing_rejected.get(),
                                 diag_step_m_seam_void_rejected.get(),
                             ],
+                            perf,
                         )
                         };
+                        let mut totals = CheckBPerf::default();
                         let check_b_result = ordered_cells(
-                            check_b_blocks,
-                            check_b_block,
-                            |_, (cb_det, cb_why, [rot, flat, vertical, seam])| -> std::result::Result<(), ()> {
+                            check_cells.len(),
+                            check_b_cell,
+                            |_, (cb_det, cb_why, [rot, flat, vertical, seam], perf)| -> std::result::Result<(), ()> {
+                                totals.nodes += perf.nodes;
+                                totals.runs += perf.runs;
+                                totals.attempts += perf.attempts;
+                                totals.retries += perf.retries;
+                                totals.refinements += perf.refinements;
+                                totals.certified += perf.certified;
                                 diag_rotary_collapsed_tri.set(diag_rotary_collapsed_tri.get() + rot);
                                 diag_flat_collapsed_cad.set(diag_flat_collapsed_cad.get() + flat);
                                 diag_vertical_landing_rejected.set(diag_vertical_landing_rejected.get() + vertical);
@@ -14233,11 +15083,12 @@ fn stock_queries_attachment_ex(
                             },
                         );
                         if attach_perf {
-                            eprintln!(
-                                "[attach-perf] check-b-done detached={} check_b_ms={} total_ms={}",
+                            solidcraft_geom::note!(
+                                "[attach-perf] check-b-done detached={} check_b_ms={} total_ms={} inspected_nodes={} residual_runs={} attempts={} retries={} refinements={} certified={}",
                                 check_b_result.is_err(),
                                 check_b_t0.elapsed().as_millis(),
-                                attach_t0.elapsed().as_millis()
+                                attach_t0.elapsed().as_millis(),
+                                totals.nodes, totals.runs, totals.attempts, totals.retries, totals.refinements, totals.certified
                             );
                         }
                         if check_b_result.is_err() {
@@ -14375,11 +15226,11 @@ pub(crate) fn stock_part_attachment(
     mirror_y: bool,
     is_rotary: bool,
 ) -> Attachment {
-    stock_part_attachment_inner(stock_after, part_region, mirror_x, mirror_y, is_rotary, None).0
+    stock_part_attachment_inner(stock_after, part_region, mirror_x, mirror_y, is_rotary, None, true).0
 }
 
-/// R27-P2-01: Test-only entry point returning `(Attachment, total_stored_target_cells, graph_builds)`
-/// so sparse allocation and single-graph sharing are asserted directly without global races.
+/// Force the graph verifier for diagnostics, including on stock that would
+/// qualify for the continuous-floor shortcut in production.
 #[cfg(test)]
 pub(crate) fn stock_part_attachment_with_stats(
     stock_after: &StockModel,
@@ -14388,7 +15239,7 @@ pub(crate) fn stock_part_attachment_with_stats(
     mirror_y: bool,
     is_rotary: bool,
 ) -> (Attachment, AttachmentStats) {
-    stock_part_attachment_inner(stock_after, part_region, mirror_x, mirror_y, is_rotary, None)
+    stock_part_attachment_inner(stock_after, part_region, mirror_x, mirror_y, is_rotary, None, false)
 }
 
 fn stock_part_attachment_inner(
@@ -14398,8 +15249,9 @@ fn stock_part_attachment_inner(
     mirror_y: bool,
     is_rotary: bool,
     prefix: Option<&mut PrefixCells>,
+    allow_floor: bool,
 ) -> (Attachment, AttachmentStats) {
-    let mut stats = AttachmentStats::default();
+    let stats = AttachmentStats::default();
     let field = stock_after.field();
     let (nx, ny) = (field.nx, field.ny);
     if nx < 3 || ny < 3 {
@@ -14408,13 +15260,10 @@ fn stock_part_attachment_inner(
     if part_region.is_empty() {
         return (Attachment::Indeterminate("intended part region is empty".to_string()), stats);
     }
-    let blank_thick = field.stock.abs();
-    let [cw, ch] = field.cell_size();
-    let hw = field.width * 0.5;
-    let hh = field.height * 0.5;
     let flip_winding = mirror_x ^ mirror_y;
+    let mirrored;
     let target_xy_region = if mirror_x || mirror_y {
-        Region::new(
+        mirrored = Region::new(
             part_region
                 .loops()
                 .iter()
@@ -14429,11 +15278,12 @@ fn stock_part_attachment_inner(
                     pts
                 })
                 .collect(),
-        )
+        );
+        &mirrored
     } else {
-        part_region.clone()
+        part_region
     };
-    let Ok(cad_components) = try_split_region_components(&target_xy_region) else {
+    let Ok(cad_components) = try_split_region_components(target_xy_region) else {
         return (
             Attachment::Indeterminate("intended part region contains an orphaned hole loop".to_string()),
             stats,
@@ -14442,9 +15292,75 @@ fn stock_part_attachment_inner(
     if cad_components.is_empty() {
         return (Attachment::Indeterminate("intended part region has no exterior loops".to_string()), stats);
     }
+    flat_components_attachment(stock_after, &cad_components, is_rotary, prefix, allow_floor)
+}
+
+/// Keep loop targets independent (nested targets must not turn into holes).
+/// Only definite detachment triggers this auxiliary contour heuristic. On
+/// inconclusive batch errors, preserve the individual checks for other loops.
+fn contour_targets_detached(
+    stock: &StockModel,
+    targets: &[Region],
+    rotary: bool,
+    mut cache: Option<&mut PrefixCells>,
+) -> bool {
+    if targets.is_empty() {
+        return false;
+    }
+    let mut components = Vec::new();
+    for target in targets {
+        let Ok(mut pieces) = try_split_region_components(target) else {
+            return targets.iter().any(|t| stock_part_attachment(stock, t, false, false, rotary) == Attachment::Detached);
+        };
+        components.append(&mut pieces);
+    }
+    match flat_components_attachment(stock, &components, rotary, cache.as_deref_mut(), true).0 {
+        Attachment::Held => false,
+        Attachment::Detached => true,
+        Attachment::Indeterminate(_) => targets.len() > 1 && targets.iter().any(|t| {
+            stock_part_attachment_inner(stock, t, false, false, rotary, cache.as_deref_mut(), true).0 == Attachment::Detached
+        }),
+    }
+}
+
+fn flat_components_attachment(
+    stock_after: &StockModel,
+    cad_components: &[Region],
+    is_rotary: bool,
+    prefix: Option<&mut PrefixCells>,
+    allow_floor: bool,
+) -> (Attachment, AttachmentStats) {
+    let mut stats = AttachmentStats::default();
+    let field = stock_after.field();
+    let (nx, ny) = (field.nx, field.ny);
+    if nx < 3 || ny < 3 || cad_components.is_empty() {
+        return (Attachment::Indeterminate("missing flat stock or CAD component".into()), stats);
+    }
+    let blank_thick = field.stock.abs();
+    let [cw, ch] = field.cell_size();
+    let hw = field.width * 0.5;
+    let hh = field.height * 0.5;
+    // FlatComponent is a full-depth extrusion. Every surviving point
+    // therefore has a vertical path to the same perimeter-anchored slab.
+    // Require every component to lie on the blank, and reserve 10 microns
+    // beyond the physical join width. Graph diagnostics request a full run.
+    if allow_floor && !is_rotary && cw >= JOIN_MM / 16.0 && ch >= JOIN_MM / 16.0
+        && hw > JOIN_MM && hh > JOIN_MM
+        && stock_after.top_down_floor().is_some_and(|h| h > FLOOR_CLEARANCE_MM)
+        && cad_components.iter().all(|comp| {
+            comp.area() > RAW_AREA_EPS && comp.bounds().is_some_and(|b| {
+                b.min.x >= -hw && b.max.x <= hw && b.min.y >= -hh && b.max.y <= hh
+            })
+        })
+    {
+        if std::env::var_os("SC_CAM_ATTACH_PERF").is_some() {
+            solidcraft_geom::note!("[attach-perf] continuous-floor components={}", cad_components.len());
+        }
+        return (Attachment::Held, stats);
+    }
     let mut queries: Vec<TargetQuery<'_>> = Vec::with_capacity(cad_components.len());
     let mut first_indeterminate: Option<String> = None;
-    for comp in &cad_components {
+    for comp in cad_components {
         let Some(b) = comp.bounds() else {
             if first_indeterminate.is_none() {
                 first_indeterminate = Some("intended part component has empty bounds".to_string());
@@ -14459,6 +15375,7 @@ fn stock_part_attachment_inner(
         let j0 = (((b.min.y + hh) / ch).floor() as isize - 1).clamp(0, ny as isize - 1) as usize;
         #[allow(clippy::cast_possible_truncation)]
         let j1 = (((b.max.y + hh) / ch).ceil() as isize + 1).clamp(0, ny as isize - 1) as usize;
+        let bands = RegionBands::new(comp);
         let mut comp_cells: Vec<usize> = Vec::new();
         // R25-P0-01 & R26-P1-03: Sparse cell collection (`O(|comp_cells|)`) with center fast path
         // and exact positive-area polygon intersection for EVERY non-disjoint boundary/subcell cell!
@@ -14469,9 +15386,10 @@ fn stock_part_attachment_inner(
                 let cx0 = -hw + (i as f64) * cw;
                 let cx1 = cx0 + cw;
                 let [x, y] = field.cell_centre(i, j);
-                if comp.contains(P2::new(x, y))
-                    || crate::cmd::cam_stock::region_overlaps_box_interior(comp, cx0, cy0, cx1, cy1)
-                {
+                if bands.uniform([cx0, cy0, cx1, cy1]).unwrap_or_else(|| {
+                    comp.contains(P2::new(x, y))
+                        || crate::cmd::cam_stock::region_overlaps_box_interior(comp, cx0, cy0, cx1, cy1)
+                }) {
                     comp_cells.push(j * nx + i);
                 }
             }
@@ -14487,6 +15405,7 @@ fn stock_part_attachment_inner(
         queries.push(TargetQuery::FlatComponent {
             cells: comp_cells,
             region: comp,
+            bands,
             blank_thick,
         });
     }
@@ -14508,7 +15427,15 @@ fn stock_part_attachment_inner(
         .sum();
     let att = match prefix {
         None => stock_queries_attachment(stock_after, &queries, is_rotary, Some(&mut stats)),
-        Some(cells) => stock_queries_attachment_ex(stock_after, &queries, is_rotary, true, Some(&mut stats), Some(cells)),
+        Some(cells) => {
+            let result = stock_queries_attachment_ex(stock_after, &queries, is_rotary, true, Some(&mut stats), Some(cells));
+            // Only cache a completed proof with every target represented.
+            // An early build error may still leave the previous graph intact.
+            if !is_rotary && first_indeterminate.is_none() && stats.structural_nodes > 0 {
+                cells.last = Some((cad_components.to_vec(), result.clone()));
+            }
+            result
+        }
     };
     let att = match (att, first_indeterminate) {
         (Attachment::Held, Some(why)) => Attachment::Indeterminate(why),
@@ -14685,7 +15612,7 @@ pub(crate) fn check_flat_prefix_detached_with_final(
             })
             .fold(0.0_f64, f64::max);
         let d = es.depth.filter(|v| v.is_finite()).unwrap_or(0.0).max(seg_d);
-        d >= (blank_z.abs() - 0.25).max(0.0)
+        d >= (blank_z.abs() - FLOOR_CLEARANCE_MM).max(0.0)
     };
     let setup_ops_brief: Vec<(&solidcraft_doc::cam::CamOperation, &Operation)> = job
         .operations
@@ -14707,103 +15634,28 @@ pub(crate) fn check_flat_prefix_detached_with_final(
         contours.iter().all(|(c, _)| c.region.as_ref().is_some_and(|r| r.silhouette))
     };
 
-    let final_att = if let Some(final_stock) = prebuilt_final {
-        let mut has_ops = false;
+    let mut prechecked = None;
+    // With an intermediate breakthrough a later operation can consume
+    // a previously detached fragment. Walk those prefixes exactly once,
+    // including the final one. Do not build a throwaway final graph first.
+    if !has_mid_through_cut && let Some(stock) = prebuilt_final {
         for &(es, existing) in &setup_ops_brief {
-            has_ops = true;
             if is_outside_contour_in_job(job, es, job.placement.get(&existing.id)) {
                 active_contours.push((es.clone(), existing.clone()));
             }
         }
-        let att = if !has_ops && setup == 0 {
-            Attachment::Held
-        } else if has_mid_through_cut && setup_ops_brief.len() > 1 {
-            Attachment::Indeterminate("checking all prefixes in order, including the final cut".into())
-        } else {
-            job_stock_attachment(s, job, setup, final_stock)
-        };
-        if !has_mid_through_cut
-            && matches!(att, Attachment::Held)
-            && any_active_contour_detached_ex(
-                &active_contours,
-                final_stock,
-                blank_z,
-                job.face_z,
-                false,
-                all_silhouette_contours(&active_contours),
-            )
-            .is_none()
-        {
+        if setup_ops_brief.is_empty() {
             return Ok(None);
         }
-        for existing in &job.operations {
-            if let Some(es) = job.setup.operations.iter().find(|o| o.id == existing.id)
-                && es.setup == setup
-            {
-                let area = if es.face.is_some() {
-                    super::plan::body_for_setup(s, job, es.setup, cmd)
-                        .ok()
-                        .and_then(|b| super::plan::operation_area_on(&b, job, es.face, cmd).ok())
-                } else {
-                    None
-                };
-                applied.push((es.clone(), existing.clone(), area));
-            }
-        }
-        att
-    } else {
-        let mut stock = start_stock(s, job, setup, cmd)?;
-        for existing in &job.operations {
-            if let Some(es) = job.setup.operations.iter().find(|o| o.id == existing.id)
-                && es.setup == setup
-            {
-                if is_outside_contour_in_job(job, es, job.placement.get(&existing.id)) {
-                    active_contours.push((es.clone(), existing.clone()));
-                }
-                let area = if es.face.is_some() {
-                    super::plan::body_for_setup(s, job, es.setup, cmd)
-                        .ok()
-                        .and_then(|b| super::plan::operation_area_on(&b, job, es.face, cmd).ok())
-                } else {
-                    None
-                };
-                if let Some(pl) = job.placement.get(&existing.id) {
-                    super::plan::take_material(&mut stock, job, es, pl, area.as_ref(), &existing.segments);
-                }
-                applied.push((es.clone(), existing.clone(), area));
-            }
-        }
-        // Exact material-removal monotonicity fast-path: cutting only shrinks stock
-        // (`S_0 ⊇ S_1 ⊇ ... ⊇ S_K`) and grows `active_contours`. If the final state `S_K` is
-        // `Attachment::Held` (exact 3D proof) and no active contour is detached, EVERY earlier
-        // prefix `S_0..S_K` is guaranteed `Held` — turning O(N) 3D graph checks into O(1)!
-        let att = if applied.is_empty() && setup == 0 {
-            Attachment::Held
-        } else {
-            job_stock_attachment(s, job, setup, &stock)
-        };
-        if !has_mid_through_cut
-            && matches!(att, Attachment::Held)
-            && any_active_contour_detached_ex(
-                &active_contours,
-                &stock,
-                blank_z,
-                job.face_z,
-                false,
-                all_silhouette_contours(&active_contours),
-            )
-            .is_none()
-        {
+        let att = job_stock_attachment(s, job, setup, stock);
+        if att == Attachment::Held && any_active_contour_detached_ex(
+            &active_contours, stock, blank_z, job.face_z, false, all_silhouette_contours(&active_contours),
+        ).is_none() {
             return Ok(None);
         }
-        att
-    };
-
-    if std::env::var_os("SC_CAM_ATTACH_PERF").is_some() {
-        eprintln!("[attach-perf] check-flat-prefix final_att={final_att:?} applied={}", applied.len());
+        prechecked = Some(att);
+        active_contours.clear();
     }
-    // Failure attribution: check carried stock (setup > 0), then binary-search `1..=applied.len()`
-    // (probing `K-1` first) so attributing the offending op takes O(log K) instead of O(K) 3D checks!
     let base_stock = start_stock(s, job, setup, cmd)?;
     if setup > 0 {
         match job_stock_attachment(s, job, setup, &base_stock) {
@@ -14817,6 +15669,63 @@ pub(crate) fn check_flat_prefix_detached_with_final(
             }
         }
     }
+    let mut stock = base_stock.clone();
+    let mut cache = PrefixCells::default();
+    for (es, existing) in setup_ops_brief {
+        if is_outside_contour_in_job(job, es, job.placement.get(&existing.id)) {
+            active_contours.push((es.clone(), existing.clone()));
+        }
+        let area = if es.face.is_some() {
+            super::plan::body_for_setup(s, job, es.setup, cmd)
+                .ok()
+                .and_then(|b| super::plan::operation_area_on(&b, job, es.face, cmd).ok())
+        } else {
+            None
+        };
+        if prechecked.is_none() && let Some(pl) = job.placement.get(&existing.id) {
+            super::plan::take_material(&mut stock, job, es, pl, area.as_ref(), &existing.segments);
+        }
+        if has_mid_through_cut {
+            if active_contour_release(
+                &active_contours, &stock, blank_z, job.face_z, false, false,
+                (setup == 0 && !job.is_rotary()).then_some(&mut cache),
+            ).is_some() {
+                return Ok(Some(es.id.clone()));
+            }
+            let att = if setup == 0 && !job.is_rotary() {
+                stock_part_attachment_inner(&stock, &job.region, false, false, false, Some(&mut cache), true).0
+            } else {
+                job_stock_attachment(s, job, setup, &stock)
+            };
+            match att {
+                Attachment::Held => {}
+                Attachment::Detached => return Ok(Some(es.id.clone())),
+                Attachment::Indeterminate(why) => {
+                    return Err(bad(cmd, format!("cannot verify part attachment after `{}`: {why}", es.id)));
+                }
+            }
+        } else {
+            applied.push((es.clone(), existing.clone(), area));
+        }
+    }
+    if has_mid_through_cut || applied.is_empty() {
+        return Ok(None);
+    }
+    let final_att = if let Some(att) = prechecked {
+        att
+    } else {
+        let att = job_stock_attachment(s, job, setup, &stock);
+        if att == Attachment::Held && any_active_contour_detached_ex(
+            &active_contours, &stock, blank_z, job.face_z, false, all_silhouette_contours(&active_contours),
+        ).is_none() {
+            return Ok(None);
+        }
+        att
+    };
+    if std::env::var_os("SC_CAM_ATTACH_PERF").is_some() {
+        solidcraft_geom::note!("[attach-perf] check-flat-prefix final_att={final_att:?} applied={}", applied.len());
+    }
+    // Attribute a final failure, probing K-1 first.
     let eval_prefix = |len: usize| -> Result<Option<String>> {
         let mut replay_stock = base_stock.clone();
         let mut replay_contours: Vec<(solidcraft_doc::cam::CamOperation, Operation)> = Vec::new();
@@ -14854,40 +15763,8 @@ pub(crate) fn check_flat_prefix_detached_with_final(
         }
     };
     let k = applied.len();
-    if k == 0 {
-        return final_result();
-    }
     if k == 1 {
-        return eval_prefix(1);
-    }
-    if has_mid_through_cut {
-        let mut cache = PrefixCells::default();
-        let mut replay_stock = base_stock.clone();
-        let mut replay_contours: Vec<(solidcraft_doc::cam::CamOperation, Operation)> = Vec::new();
-        for (es, existing, area) in &applied {
-            if is_outside_contour_in_job(job, es, job.placement.get(&existing.id)) {
-                replay_contours.push((es.clone(), existing.clone()));
-            }
-            if let Some(pl) = job.placement.get(&existing.id) {
-                super::plan::take_material(&mut replay_stock, job, es, pl, area.as_ref(), &existing.segments);
-            }
-            if any_active_contour_detached(&replay_contours, &replay_stock, blank_z, job.face_z, false).is_some() {
-                return Ok(Some(es.id.clone()));
-            }
-            let att = if setup == 0 && !job.is_rotary() {
-                stock_part_attachment_inner(&replay_stock, &job.region, false, false, false, Some(&mut cache)).0
-            } else {
-                job_stock_attachment(s, job, setup, &replay_stock)
-            };
-            match att {
-                Attachment::Held => {}
-                Attachment::Detached => return Ok(Some(es.id.clone())),
-                Attachment::Indeterminate(why) => {
-                    return Err(bad(cmd, format!("cannot verify part attachment after `{}`: {why}", es.id)));
-                }
-            }
-        }
-        return Ok(None);
+        return final_result();
     }
     // Common case: the last operation (e.g. outer release contour) is the first offender.
     let (mut hi, mut hi_res) = match eval_prefix(k - 1) {
@@ -16125,10 +17002,11 @@ pub(crate) fn plan_setup_over_excluding(
     exclude: &std::collections::BTreeSet<String>,
     cmd: &'static str,
 ) -> Result<CamJob> {
-    match plan_setup_over_excluding_inner(s, setup, previous, resume_at, known.clone(), exclude, cmd, true) {
+    let mut flat_cache = PrefixCells::default();
+    match plan_setup_over_excluding_inner(s, setup, previous, resume_at, known.clone(), exclude, cmd, true, &mut flat_cache) {
         Ok(job) => Ok(job),
         Err(PlanWalkErr::RetryExact) => {
-            match plan_setup_over_excluding_inner(s, setup, previous, resume_at, known, exclude, cmd, false) {
+            match plan_setup_over_excluding_inner(s, setup, previous, resume_at, known, exclude, cmd, false, &mut flat_cache) {
                 Ok(job) => Ok(job),
                 Err(PlanWalkErr::Err(e)) => Err(e),
                 Err(PlanWalkErr::RetryExact) => unreachable!(),
@@ -16158,6 +17036,7 @@ fn plan_setup_over_excluding_inner(
     exclude: &std::collections::BTreeSet<String>,
     cmd: &'static str,
     defer_attach: bool,
+    flat_cache: &mut PrefixCells,
 ) -> std::result::Result<CamJob, PlanWalkErr> {
     let mut job = plan_job(s, setup, known, cmd)?;
     // Before a minute of planning is spent on a program that cannot be run: a hand-loaded cutter
@@ -16366,7 +17245,7 @@ fn plan_setup_over_excluding_inner(
                         Attachment::Detached => {
                             detached_by[slot] = detached_by[slot.saturating_sub(1)]
                                 .clone()
-                                .or_else(|| Some(format!("setup {}", super::view::setup_name(&job, slot.saturating_sub(1)))));
+                                .or_else(|| Some(format!("the part is detached after setup {}", super::view::setup_name(&job, slot.saturating_sub(1)))));
                         }
                         Attachment::Indeterminate(why) => {
                             return Err(PlanWalkErr::Err(bad(cmd, format!("cannot verify flat carried-stock attachment: {why}"))));
@@ -16389,7 +17268,7 @@ fn plan_setup_over_excluding_inner(
         // is already right: the row is taken as it stands and its own cuts are subtracted into the
         // stock model here, which is the one thing the next row needs from it. Guarded by the id it
         // plans, so a row is only kept for the operation it was planned for.
-        if let Some(ref rel_id) = if job.is_rotary() {
+        if let Some(reason) = if job.is_rotary() {
             rotary_detached_by.as_ref()
         } else {
             detached_by.get(slot).and_then(|d| d.as_ref())
@@ -16397,7 +17276,7 @@ fn plan_setup_over_excluding_inner(
             return Err(PlanWalkErr::Err(bad(
                 cmd,
                 format!(
-                    "`{}` cannot run on setup {} after tabless release cut `{rel_id}` detached the part from the blank",
+                    "`{}` cannot run on setup {} because {reason}",
                     spec.id,
                     super::view::setup_name(&job, slot)
                 ),
@@ -16436,7 +17315,9 @@ fn plan_setup_over_excluding_inner(
             if let Some(Some(stock)) = stocks.get_mut(slot) {
                 take_material(stock, &job, spec, placement, area.as_ref(), &op.segments);
                 if check_now {
-                    let att_here = if job.is_rotary() && slot > 0 && rotary_cuts[0].is_some() {
+                    let att_here = if !job.is_rotary() && slot == 0 {
+                        stock_part_attachment_inner(stock, &job.region, false, false, false, Some(flat_cache), true).0
+                    } else if job.is_rotary() && slot > 0 && rotary_cuts[0].is_some() {
                         let prior0: Vec<(f64, crate::cmd::cam_field::Field)> = (1..job.setup.setup_count())
                             .filter_map(|i| rotary_cuts[i].as_ref().map(|st| (job.setup.index_of(i), st.field().clone())))
                             .collect();
@@ -16454,16 +17335,14 @@ fn plan_setup_over_excluding_inner(
                             job.is_rotary().then_some(&mut rotary_interval_cache),
                         )
                     };
-                    let detached_here = att_here.blocks_followup()
-                        || any_active_contour_detached_ex(&active_contours[slot], stock, blank_z, job.face_z, job.is_rotary(), job.is_rotary() || active_contours[slot].iter().all(|(c, _)| c.region.as_ref().is_some_and(|r| r.silhouette))).is_some();
-                    if detached_here {
+                    if let Some(tag) = att_here.followup_block(&spec.id, || {
+                        let contours = &active_contours[slot];
+                        let skip = job.is_rotary() || contours.iter().all(|(c, _)| c.region.as_ref().is_some_and(|r| r.silhouette));
+                        active_contour_release(contours, stock, blank_z, job.face_z, job.is_rotary(), skip, (!job.is_rotary() && slot == 0).then_some(&mut *flat_cache))
+                    }) {
                         if defer_attach && skipped_any_attach {
                             return Err(PlanWalkErr::RetryExact);
                         }
-                        let tag = match att_here.detail() {
-                            Some(why) => format!("{} (attachment indeterminate: {why})", spec.id),
-                            None => spec.id.clone(),
-                        };
                         if job.is_rotary() {
                             rotary_detached_by = Some(tag);
                         } else {
@@ -16499,17 +17378,13 @@ fn plan_setup_over_excluding_inner(
                         if let Some(self_cuts) = rotary_cuts[check_slot].as_ref() {
                             proj.merge_cuts_from(self_cuts.field());
                         }
-                        let att_prev = Attachment::Held;
-                        if att_prev.blocks_followup()
-                            || any_active_contour_detached_ex(&active_contours[check_slot], &proj, blank_z, job.face_z, true, true).is_some()
-                        {
+                        if let Some(tag) = Attachment::Held.followup_block(&spec.id, || {
+                            any_active_contour_detached_ex(&active_contours[check_slot], &proj, blank_z, job.face_z, true, true)
+                        }) {
                             if defer_attach && skipped_any_attach {
                                 return Err(PlanWalkErr::RetryExact);
                             }
-                            rotary_detached_by = Some(match att_prev.detail() {
-                                Some(why) => format!("{} (attachment indeterminate: {why})", spec.id),
-                                None => spec.id.clone(),
-                            });
+                            rotary_detached_by = Some(tag);
                             break;
                         }
                     }
@@ -16576,7 +17451,9 @@ fn plan_setup_over_excluding_inner(
         if let Some(Some(stock)) = stocks.get_mut(slot) {
             take_material(stock, &job, spec, &placement, area.as_ref(), &operation.segments);
             if check_now {
-                let att_here = if job.is_rotary() && slot > 0 && rotary_cuts[0].is_some() {
+                let att_here = if !job.is_rotary() && slot == 0 {
+                    stock_part_attachment_inner(stock, &job.region, false, false, false, Some(flat_cache), true).0
+                } else if job.is_rotary() && slot > 0 && rotary_cuts[0].is_some() {
                     let prior0: Vec<(f64, crate::cmd::cam_field::Field)> = (1..job.setup.setup_count())
                         .filter_map(|i| rotary_cuts[i].as_ref().map(|st| (job.setup.index_of(i), st.field().clone())))
                         .collect();
@@ -16594,20 +17471,14 @@ fn plan_setup_over_excluding_inner(
                         job.is_rotary().then_some(&mut rotary_interval_cache),
                     )
                 };
-                let contour_det = if att_here.blocks_followup() {
-                    None
-                } else {
-                    any_active_contour_detached_ex(&active_contours[slot], stock, blank_z, job.face_z, job.is_rotary(), job.is_rotary() || active_contours[slot].iter().all(|(c, _)| c.region.as_ref().is_some_and(|r| r.silhouette)))
-                };
-                let detached_here = att_here.blocks_followup() || contour_det.is_some();
-                if detached_here {
+                if let Some(tag) = att_here.followup_block(&spec.id, || {
+                    let contours = &active_contours[slot];
+                    let skip = job.is_rotary() || contours.iter().all(|(c, _)| c.region.as_ref().is_some_and(|r| r.silhouette));
+                    active_contour_release(contours, stock, blank_z, job.face_z, job.is_rotary(), skip, (!job.is_rotary() && slot == 0).then_some(&mut *flat_cache))
+                }) {
                     if defer_attach && skipped_any_attach {
                         return Err(PlanWalkErr::RetryExact);
                     }
-                    let tag = match att_here.detail() {
-                        Some(why) => format!("{} (attachment indeterminate: {why})", spec.id),
-                        None => spec.id.clone(),
-                    };
                     if job.is_rotary() {
                         rotary_detached_by = Some(tag);
                     } else {
@@ -16643,17 +17514,13 @@ fn plan_setup_over_excluding_inner(
                     if let Some(self_cuts) = rotary_cuts[check_slot].as_ref() {
                         proj.merge_cuts_from(self_cuts.field());
                     }
-                    let att_prev = Attachment::Held;
-                    if att_prev.blocks_followup()
-                        || any_active_contour_detached_ex(&active_contours[check_slot], &proj, blank_z, job.face_z, true, true).is_some()
-                    {
+                    if let Some(tag) = Attachment::Held.followup_block(&spec.id, || {
+                        any_active_contour_detached_ex(&active_contours[check_slot], &proj, blank_z, job.face_z, true, true)
+                    }) {
                         if defer_attach && skipped_any_attach {
                             return Err(PlanWalkErr::RetryExact);
                         }
-                        rotary_detached_by = Some(match att_prev.detail() {
-                            Some(why) => format!("{} (attachment indeterminate: {why})", spec.id),
-                            None => spec.id.clone(),
-                        });
+                        rotary_detached_by = Some(tag);
                         break;
                     }
                 }
@@ -16980,14 +17847,23 @@ enum CompShape {
 
 /// One flat setup replay. A later prefix reuses an eroded cell only if
 /// every input of the cell and its structural neighbourhood is unchanged.
-/// Connectivity, target queries and release checks run on every prefix.
-type PrefixCell = (bool, Vec<(f64, f64, CompShape)>, AttachmentStats);
+/// Connectivity and attribution run again for every changed state.
+/// An identical query can reuse the previous three-valued result.
+type StockRows = Vec<(f64, f64, CompShape)>;
+type PrefixCell = (bool, StockRows, AttachmentStats);
+
+// Geometry only. Seeding, flood, CAD attribution and outer frontier
+// expansion depend on the current stock and target, and are never copied
+// between distinct queries. Store the two survivor bounds separately.
+type RawCell = [std::sync::OnceLock<Box<(StockRows, AttachmentStats)>>; 2];
 
 #[derive(Default)]
 struct PrefixCells {
     prior: Option<StockModel>,
     counts: Vec<usize>,
     cells: Vec<PrefixCell>,
+    raw: Vec<RawCell>,
+    last: Option<(Vec<Region>, Attachment)>,
 }
 
 impl PrefixCells {
@@ -17006,6 +17882,7 @@ impl PrefixCells {
             || !b.oblique_regions.is_empty()
             || !b.subcell_holes.starts_with(&a.subcell_holes)
             || !b.subcell_capsules.starts_with(&a.subcell_capsules)
+            || a.subcell_capsules.iter().any(|cut| cut.clip_idx.is_some_and(|ci| ci >= a.clip_regions.len()))
             || b.clip_regions.len() < a.clip_regions.len()
             || a.clip_regions.iter().zip(&b.clip_regions).any(|(u, v)| u.loops() != v.loops())
             || b.subcell_regions.len() < a.subcell_regions.len()
@@ -17037,6 +17914,138 @@ impl PrefixCells {
     }
 }
 
+/// Shorten a convex capsule before batch subtraction. For each side of
+/// the subject box, replace a run strictly beyond that side by the chord
+/// between its first and last vertex. The whole change lies in one open
+/// half-plane disjoint from the subject, even after micron rounding. No
+/// intersection points are computed or rounded along an active edge.
+fn local_capsule(cap: &Region, [x0, y0, x1, y1]: [f64; 4]) -> Region {
+    let [lp] = cap.loops() else { return cap.clone() };
+    let mut pts = lp.clone();
+    for (axis, sign, limit) in [
+        (0, -1.0, -x0), (0, 1.0, x1), (1, -1.0, -y0), (1, 1.0, y1),
+    ] {
+        let outside = |p: P2| {
+            let v = if axis == 0 { p.x } else { p.y };
+            sign * v > limit + CLIPPER_INFLATE_QUANT_EPS
+        };
+        let n = pts.len();
+        let first = outside(pts[0]);
+        let mut prev = outside(pts[n - 1]);
+        let mut kept = 0;
+        for i in 0..n {
+            let current = outside(pts[i]);
+            let next = if i + 1 == n { first } else { outside(pts[i + 1]) };
+            if !(prev && current && next) {
+                pts[kept] = pts[i];
+                kept += 1;
+            }
+            prev = current;
+        }
+        if kept == 0 {
+            return Region::empty();
+        }
+        pts.truncate(kept);
+    }
+    let local = Region::new(vec![pts]);
+    if local.is_empty() { cap.clone() } else { local }
+}
+
+fn extend_cleared_depths(
+    depths: &mut [f64; 4],
+    [x0, y0, x1, y1]: [f64; 4],
+    a: [f64; 2],
+    b: [f64; 2],
+    r: f64,
+    hi: f64,
+) {
+    let xm = (x0 + x1) * 0.5;
+    let ym = (y0 + y1) * 0.5;
+    let inside = |p| pt_seg_dist_f64(p, a, b) < r - 1e-5;
+    if !inside([xm, ym]) {
+        return;
+    }
+    for (row, y) in [y0, y1].into_iter().enumerate() {
+        if !inside([xm, y]) {
+            continue;
+        }
+        for (col, x) in [x0, x1].into_iter().enumerate() {
+            let depth = &mut depths[2 * row + col];
+            if hi > *depth && inside([x, y]) && inside([x, ym]) {
+                *depth = hi;
+            }
+        }
+    }
+}
+
+// Only the polygon builder uses this order. Keep every original obstacle
+// for Z events, analytical witnesses, seam checks and prefix invalidation.
+struct SlabCuts {
+    ids: Vec<usize>,
+    full_depths: Vec<f64>,
+    suffix_max: Vec<f64>,
+}
+
+impl SlabCuts {
+    fn new(mut ids: Vec<usize>, obstacles: &[ObsEntry], rotary: bool) -> Self {
+        let mut full_depths = Vec::new();
+        if !rotary && ids.len() >= 32 {
+            // For a top-down flat chord the directed slab envelopes are
+            // invariant until the shallower endpoint. This includes ramps,
+            // but never the slab that clips a ramp at an interior parameter.
+            let depth = |oi: usize| match obstacles[oi] {
+                ObsEntry::Swept(c) if matches!(c.tip, crate::cmd::cam_field::Tip::Flat)
+                    && !c.flipped && c.d_lo_a == 0.0 && c.d_lo_b == 0.0
+                    && c.d_hi_a.is_finite() && c.d_hi_b.is_finite() => c.d_hi_a.min(c.d_hi_b),
+                _ => f64::NEG_INFINITY,
+            };
+            ids.sort_by(|&i, &j| depth(j).total_cmp(&depth(i)));
+            let mut deepest = std::collections::HashMap::new();
+            ids.retain(|&oi| {
+                let d = depth(oi);
+                if d <= 0.0 {
+                    return true;
+                }
+                let ObsEntry::Swept(c) = obstacles[oi] else { return true };
+                // Same directed chord and clip, same effective radii on
+                // BOTH bounds. Endpoint containment implies containment at
+                // every t. Never combine the depths of two crossing ramps.
+                let key = ([c.a[0], c.a[1], c.b[0], c.b[1], c.radius, c.chord_err].map(f64::to_bits), c.clip_idx);
+                let prior = deepest.entry(key).or_insert((f64::NEG_INFINITY, f64::NEG_INFINITY));
+                if prior.0 >= c.d_hi_a && prior.1 >= c.d_hi_b {
+                    return false;
+                }
+                *prior = (c.d_hi_a, c.d_hi_b);
+                full_depths.push(d);
+                true
+            });
+        }
+        // A ramp can stay active after the end of its invariant range.
+        // Bound the whole remaining suffix by BOTH endpoint depths.
+        let mut suffix_max = vec![0.0; full_depths.len()];
+        let mut max_hi = 0.0_f64;
+        for i in (0..full_depths.len()).rev() {
+            if let ObsEntry::Swept(c) = obstacles[ids[i]] {
+                max_hi = max_hi.max(c.d_hi_a).max(c.d_hi_b);
+            }
+            suffix_max[i] = max_hi;
+        }
+        Self { ids, full_depths, suffix_max }
+    }
+
+    fn candidates(&self, start: usize, za: f64) -> impl Iterator<Item = &usize> + Clone {
+        let stop = self.suffix_max.partition_point(|&h| h > za);
+        self.ids[start..stop.max(start)].iter().chain(&self.ids[self.full_depths.len()..])
+    }
+
+    fn fixed_prefix(&self, za: f64, zb: f64) -> usize {
+        if za < 0.0 || zb <= za + 1e-6 {
+            return 0;
+        }
+        self.full_depths.partition_point(|&d| d >= zb)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ObsEntry {
     Swept(crate::cmd::cam_field::SweptCut),
@@ -17048,5 +18057,337 @@ enum ObsEntry {
 #[cfg(test)]
 pub(crate) fn flat_prefix_readings(stocks: &[StockModel], part: &Region) -> Vec<Attachment> {
     let mut cache = PrefixCells::default();
-    stocks.iter().map(|s| stock_part_attachment_inner(s, part, false, false, false, Some(&mut cache)).0).collect()
+    stocks.iter().map(|s| stock_part_attachment_inner(s, part, false, false, false, Some(&mut cache), true).0).collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod wave6_tests {
+    use super::*;
+
+    #[test]
+    fn wave6_flat_runs_require_contiguous_connected_identical_residuals() {
+        let cell = rect_region_poly(0.0, 0.0, 1.0, 1.0);
+        let left = rect_region_poly(0.0, 0.0, 0.5, 1.0);
+        let right = rect_region_poly(0.5, 0.0, 1.0, 1.0);
+        let a = outer_residual(&cell, &[left]).unwrap();
+        let b = outer_residual(&cell, &[right]).unwrap();
+        let z = [1.0, 1.002, 1.004, 1.006, 1.008];
+        let (lo, hi) = (&z[..4], &z[1..]);
+        let mut run = 0..1;
+        assert!(extend_flat_run(&mut run, 1, &[true; 4], lo, hi, &a, &a));
+        assert!(!extend_flat_run(&mut run, 2, &[true; 4], lo, hi, &a, &b));
+        assert!(!extend_flat_run(&mut run, 2, &[true, true, false, true], lo, hi, &a, &a));
+        assert!(!extend_flat_run(&mut run, 3, &[true; 4], lo, hi, &a, &a));
+        let mut gap = z;
+        gap[2] += 1e-9;
+        assert!(!extend_flat_run(&mut run, 2, &[true; 4], &gap, hi, &a, &a));
+        assert_eq!(run, 0..2);
+    }
+
+    #[test]
+    fn wave6_flat_partition_keeps_the_unrounded_cad_audit() {
+        let work = rect_region_poly(0.0, 0.0, 1.0, 1.0);
+        // Keep the top edge 0.4 microns above the rounded intersection.
+        // The extra corner outside the cell rules out the rectangle shortcut.
+        let cad = Region::new(vec![vec![
+            P2::new(-0.1, -0.1), P2::new(0.5, -0.1), P2::new(0.5, 0.1254),
+            P2::new(-0.05, 0.1254), P2::new(-0.1, 0.1),
+        ]]);
+        let xy = flat_candidates(&work, &cad, None).unwrap();
+        assert!(!xy.parts.is_empty());
+        assert!(matches!(xy.audit, FlatAudit::Remainder(_) | FlatAudit::Whole));
+    }
+
+    #[test]
+    fn wave6_dense_sweeps_preserve_crossing_ramps_and_clips() {
+        use crate::cmd::cam_field::SweptCut;
+        let level = SweptCut::flat_const([0.0, 0.0], [1.0, 0.0], 0.6, 0.0, 2.0);
+        let mut rising = level;
+        rising.d_hi_b = 4.0;
+        let mut falling = level;
+        falling.d_hi_a = 4.0;
+        let mut other_clip = level;
+        other_clip.clip_idx = Some(1);
+        let mut chord = level;
+        chord.chord_err = 0.002;
+        let mut blind = level;
+        blind.d_lo_a = 1.0;
+        blind.d_lo_b = 1.0;
+        let mut obs = vec![ObsEntry::Swept(level); 128];
+        obs.extend([rising, falling, other_clip, chord, blind].map(ObsEntry::Swept));
+        let ids: Vec<_> = (0..obs.len()).collect();
+        let plan = SlabCuts::new(ids.clone(), &obs, false);
+        assert!(plan.ids.len() <= 6);
+        assert!((128..133).all(|id| plan.ids.contains(&id)));
+        assert_eq!(plan.fixed_prefix(1.0, 2.0), plan.ids.len() - 1);
+        assert_eq!(plan.fixed_prefix(2.0, 2.0000015), 0);
+        let active: Vec<_> = plan.candidates(0, 3.0).copied().collect();
+        assert!(active.contains(&128) && active.contains(&129));
+        assert_eq!(plan.candidates(0, 4.1).copied().collect::<Vec<_>>(), vec![132]);
+        assert_eq!(SlabCuts::new(ids.clone(), &obs, true).ids, ids);
+    }
+
+    #[test]
+    fn wave6_joint_clearance_requires_every_corner_and_depth() {
+        let cell = [0.0, 0.0, 1.0, 1.0];
+        let mut depths = [0.0; 4];
+        extend_cleared_depths(&mut depths, cell, [0.25, 0.0], [0.25, 1.0], 0.26, 3.0);
+        assert_eq!(depths, [3.0, 0.0, 3.0, 0.0]);
+        // Leave an uncut strip along the right edge.
+        extend_cleared_depths(&mut depths, cell, [0.74, 0.0], [0.74, 1.0], 0.2599, 3.0);
+        assert_eq!(depths, [3.0, 0.0, 3.0, 0.0]);
+        extend_cleared_depths(&mut depths, cell, [0.75, 0.0], [0.75, 1.0], 0.26, 1.0);
+        assert_eq!(depths, [3.0, 1.0, 3.0, 1.0]);
+    }
+
+    #[test]
+    fn wave6_local_capsule_keeps_both_directed_boundaries() {
+        let cell = rect_region_poly(0.0, 0.0, 0.5, 0.5);
+        for inscribed in [false, true] {
+            for (p, q) in [
+                ([-6.0, -0.8], [6.0, -0.8]),
+                ([-0.8, -0.2], [-0.8, -0.2]),
+                ([-4.0, -5.1], [4.0, 2.9]),
+            ] {
+                let cap = capsule_region_poly(p, q, 1.0, 24, inscribed);
+                let local = local_capsule(&cap, [0.0, 0.0, 0.5, 0.5]);
+                assert!(local.loops()[0].len() < cap.loops()[0].len());
+                let before = cell.difference_unsimplified(&cap).unwrap();
+                let after = cell.difference_unsimplified(&local).unwrap();
+                assert!(!before.is_empty());
+                assert!(poly_covered_by_region_f64(&before, &after));
+                assert!(poly_covered_by_region_f64(&after, &before));
+            }
+        }
+    }
+
+    #[test]
+    fn wave6_dense_stepdowns_keep_a_real_through_slot() {
+        use crate::cmd::cam_field::SweptCut;
+        let blank = StockModel::blank([12.0, 12.0, 4.0]);
+        let part = rect_region_poly(-1.5, -1.5, 1.5, 1.5);
+        for (depth, expected) in [(3.0, Attachment::Held), (4.0, Attachment::Detached)] {
+            let mut field = blank.field().clone();
+            for i in 0..48 {
+                let s = 2.0 + f64::from(i) * 0.001;
+                let z = depth - f64::from(i) * 0.01;
+                let path = [[-s, -s], [s, -s], [s, s], [-s, s], [-s, -s]];
+                for pair in path.windows(2) {
+                    field.push_swept_cut(SweptCut::flat_const(pair[0], pair[1], 0.32, 0.0, z));
+                }
+            }
+            let stock = StockModel::from_field(field);
+            let (att, stats) = stock_part_attachment_with_stats(&stock, &part, false, false, false);
+            assert_eq!(stats.graph_builds, 1);
+            assert_eq!(att, expected);
+        }
+    }
+
+    #[test]
+    fn wave6_continuous_floor_and_fallbacks() {
+        let mut stock = StockModel::blank([12.0, 12.0, 4.0]);
+        let part = rect_region_poly(-2.0, -2.0, 2.0, 2.0);
+        let trench = rect_region_poly(-3.0, -3.0, 3.0, 3.0).difference(&part).unwrap();
+        stock.cut_disc(P2::new(0.0, 0.0), 0.43, 2.0);
+        stock.cut_region(&trench, 3.7);
+        let check = |s: &StockModel, r: &Region| stock_part_attachment_inner(s, r, false, false, false, None, true);
+        let (att, stats) = check(&stock, &part);
+        assert_eq!(att, Attachment::Held);
+        assert_eq!(stats.graph_builds, 0);
+        let outside = rect_region_poly(7.0, 7.0, 8.0, 8.0);
+        let mixed = Region::new(vec![part.loops()[0].clone(), outside.loops()[0].clone()]);
+        assert!(check(&stock, &mixed).0.blocks_followup());
+
+        let mut split = stock.field().clone();
+        split.split_bands.insert(1, vec![(0.0, 1.0), (2.0, 4.0)]);
+        assert_eq!(check(&StockModel::from_field(split), &part).1.graph_builds, 1);
+        let mut blind = stock.field().clone();
+        blind.subcell_regions.push((part.clone(), 1.0, 2.0));
+        assert_eq!(check(&StockModel::from_field(blind), &part).1.graph_builds, 1);
+
+        stock.cut_region(&trench, 3.745);
+        assert_eq!(check(&stock, &part).1.graph_builds, 1);
+        stock.cut_region(&trench, 4.0);
+        let (att, stats) = check(&stock, &part);
+        assert_eq!(stats.graph_builds, 1);
+        assert_eq!(att, Attachment::Detached);
+    }
+
+    #[test]
+    fn wave6_preserves_unrounded_rotary_landings() {
+        let cad = rect_region_poly(-3.0, -3.0, 3.0, 3.0);
+        let work = rect_region_poly(-3.0, -2.1450874519703995, -2.5, -2.020305089104421);
+        let rounded = work.intersection_unsimplified(&cad).unwrap();
+        assert!(!poly_covered_by_region_f64(&work, &rounded));
+        let exact = unrounded_flat_intersection(&work, &cad).unwrap();
+        assert_eq!(exact.loops(), work.loops());
+
+        let crossing = rect_region_poly(-3.0, -3.0145, -2.5, -2.90475);
+        let clipped = unrounded_flat_intersection(&crossing, &cad).unwrap();
+        let bb = clipped.bounds().unwrap();
+        assert_eq!((bb.min.y, bb.max.y), (-3.0, -2.90475));
+
+        let hole = rect_region_poly(-2.8004, -2.10, -2.8001, -2.05);
+        let pierced = Region::new(vec![cad.loops()[0].clone(), hole.loops()[0].clone()]);
+        assert!(unrounded_flat_intersection(&work, &pierced).is_none());
+    }
+
+    #[test]
+    fn wave6_bore_wedge_needs_a_complete_landing() {
+        // A sloped hole edge leaves a triangular collar touching the cell seam.
+        let work = rect_region_poly(-2.007, 0.0, -1.928, 0.502);
+        let plate = rect_region_poly(-15.0, -15.0, 15.0, 15.0);
+        let hole = vec![
+            P2::new(-2.007, 0.0),
+            P2::new(0.0, -2.0),
+            P2::new(2.0, 0.0),
+            P2::new(0.0, 2.0),
+            P2::new(-1.928, 0.502),
+        ];
+        let cad = Region::new(vec![plate.loops()[0].clone(), hole]);
+        assert!(unrounded_flat_intersection(&work, &cad).is_none());
+        // The padded wedge extends outside the cell. Its tight enclosing box
+        // can land exactly, but a real gap anywhere inside the wedge must fail.
+        assert!(certify_flat_overlap(&work, &cad, |p| poly_covered_by_region_f64(p, &work)));
+        let gap = rect_region_poly(-2.0004, 0.25, -2.0001, 0.27);
+        let landing = Region::new(vec![work.loops()[0].clone(), gap.loops()[0].clone()]);
+        assert!(!certify_flat_overlap(&work, &cad, |p| poly_covered_by_region_f64(p, &landing)));
+    }
+
+    #[test]
+    fn wave6_partial_collapse_only_certifies_actual_cad() {
+        let work = rect_region_poly(0.0, 0.0, 1.0, 1.0);
+        let cad = rect_region_poly(-0.1, -0.1, 0.5, 0.1254);
+        let inter = work.intersection_unsimplified(&cad).unwrap();
+        let rest = work.difference_unsimplified(&inter).unwrap();
+        assert!(!inter.is_empty() && region_overlaps_region_interior_f64(&rest, &cad));
+        let removed = rect_region_poly(-0.01, 0.124, 0.51, 0.126);
+        assert!(!poly_covered_by_region_f64(&rest, &removed));
+        assert!(certify_flat_overlap(&rest, &cad, |piece| poly_covered_by_region_f64(piece, &removed)));
+        // This void is wholly in the dropped 0.4 micron strip.
+        let island = rect_region_poly(0.2, 0.1251, 0.3, 0.1253);
+        let cut = Region::new(vec![removed.loops()[0].clone(), island.loops()[0].clone()]);
+        assert!(!certify_flat_overlap(&rest, &cad, |piece| poly_covered_by_region_f64(piece, &cut)));
+
+        // Diagonal boundary touches only a wedge at the right end.
+        let slope = Region::new(vec![vec![P2::new(0.0, -0.8), P2::new(1.0, -0.8), P2::new(1.0, 0.2)]]);
+        let end = rect_region_poly(0.799, -0.001, 1.001, 0.201);
+        assert!(certify_flat_overlap(&work, &slope, |p| poly_covered_by_region_f64(p, &end)));
+    }
+
+    #[test]
+    fn wave6_unrounded_collar_needs_full_depth_cover_or_escape() {
+        use crate::cmd::cam_field::SweptCut;
+        let collar = rect_region_poly(0.0, 0.0, 0.1103, 0.01);
+        assert!((collar.area() - 0.001103).abs() < 1e-12);
+        let covered = |depth| {
+            let cuts = [
+                SweptCut::flat_const([0.027575, 0.005], [0.027575, 0.005], 0.029, 0.0, 1.5),
+                SweptCut::flat_const([0.082725, 0.005], [0.082725, 0.005], 0.029, 0.0, depth),
+            ];
+            certify_flat_piece(&collar, |piece| {
+                cuts.iter().any(|cut| {
+                    let mut pcs = Vec::new();
+                    cut.try_slice_slab_inner_pieces(0.5, 1.5, &mut pcs).unwrap();
+                    pcs.iter().any(|&(a, b, r)| piece.loops()[0].iter().all(|p| pt_seg_dist_f64([p.x, p.y], a, b) < r))
+                })
+            })
+        };
+        assert!(covered(1.5));
+        assert!(!covered(1.4999));
+        let wall = rect_region_poly(-1.0, -1.0, 0.0004, 1.0);
+        assert!(region_exit_only(&wall, &RegionBands::new(&wall), collar.bounds().unwrap(), [1.0, 0.0]));
+        assert!(!region_exit_only(&wall, &RegionBands::new(&wall), collar.bounds().unwrap(), [-1.0, 0.0]));
+    }
+
+    #[test]
+    fn wave6_real_circular_corners_still_block() {
+        let part = rect_region_poly(-6.5, -6.5, 6.5, 6.5);
+        let mut stock = StockModel::blank([20.0, 20.0, 10.0]);
+        stock.cut_along(&[P2::ORIGIN, P2::ORIGIN], 6.0, 10.0);
+        let outer = rect_region_poly(5.90, 0.20, 6.10, 0.50);
+        let inner = rect_region_poly(5.984, 0.280, 5.990, 0.420);
+        stock.cut_region(&Region::new(vec![outer.loops()[0].clone(), inner.loops()[0].clone()]), 10.0);
+        assert_eq!(stock_part_attachment(&stock, &part, false, false, false), Attachment::Detached);
+
+        let mut stock = StockModel::blank([30.0, 30.0, 10.0]);
+        stock.cut_along(&[P2::new(-10.0, 0.0), P2::new(0.2, 0.0)], 8.0, 10.0);
+        for cut in [
+            rect_region_poly(8.180, 0.000, 8.352, 0.100),
+            rect_region_poly(8.193, 0.200, 8.352, 0.350),
+            rect_region_poly(8.202, 0.000, 8.352, 0.350),
+        ] {
+            stock.cut_region(&cut, 10.0);
+        }
+        let broad = rect_region_poly(-12.0, -12.0, 12.0, 12.0);
+        assert!(stock_part_attachment(&stock, &broad, false, false, false).blocks_followup());
+    }
+
+    #[test]
+    fn wave6_index_defers_at_edges_and_holes() {
+        let ring = |r: f64| {
+            (0..64)
+                .map(|i| {
+                    let angle = f64::from(i) * std::f64::consts::TAU / 64.0;
+                    P2::new(r * angle.cos(), r * angle.sin())
+                })
+                .collect::<Vec<_>>()
+        };
+        let region = Region::new(vec![ring(4.0), ring(1.0)]);
+        let bands = RegionBands::new(&region);
+        assert_eq!(bands.uniform([-0.1, -0.1, 0.1, 0.1]), Some(false));
+        assert_eq!(bands.uniform([1.5, -0.1, 1.6, 0.1]), Some(true));
+        assert_eq!(bands.uniform([0.99999, -0.1, 1.1, 0.1]), None);
+        // The inner and outer walls of the annulus have opposite exit directions.
+        for (x, dx) in [(1.0, -1.0), (4.0, 1.0)] {
+            let bb = rect_region_poly(x - 0.01, -0.01, x + 0.01, 0.01).bounds().unwrap();
+            assert!(region_exit_only(&region, &bands, bb, [dx, 0.0]));
+            assert!(!region_exit_only(&region, &bands, bb, [-dx, 0.0]));
+        }
+        for j in -18..18 {
+            for i in -18..18 {
+                let (x, y) = (f64::from(i) * 0.25, f64::from(j) * 0.25);
+                if let Some(hit) = bands.uniform([x, y, x + 0.25, y + 0.25]) {
+                    assert_eq!(hit, crate::cmd::cam_stock::region_overlaps_box_interior(&region, x, y, x + 0.25, y + 0.25));
+                    assert_eq!(hit, crate::cmd::cam_stock::region_strictly_covers_box_exact(&region, x, y, x + 0.25, y + 0.25));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wave6_prepared_cells_reuse_and_invalidation() {
+        let mut stock = StockModel::blank([12.0, 12.0, 4.0]);
+        let part = rect_region_poly(-2.0, -2.0, 2.0, 2.0);
+        stock.cut_disc(P2::new(4.0, 0.0), 0.5, 4.0);
+        let mut cache = PrefixCells::default();
+        let mut check = |s: &StockModel| stock_part_attachment_inner(s, &part, false, false, false, Some(&mut cache), true);
+        let (first, stats) = check(&stock);
+        assert_eq!(first, Attachment::Held);
+        assert_eq!(stats.graph_builds, 1);
+        let (again, stats) = check(&stock);
+        assert_eq!(again, first);
+        assert_eq!(stats.graph_builds, 0);
+        let ring = rect_region_poly(-3.0, -3.0, 3.0, 3.0).difference(&part).unwrap();
+        stock.cut_region(&ring, 4.0);
+        let (changed, stats) = check(&stock);
+        assert_eq!(stats.graph_builds, 1);
+        assert_eq!(changed, Attachment::Detached);
+        let (repeat, stats) = check(&stock);
+        assert_eq!(repeat, changed);
+        assert_eq!(stats.graph_builds, 0);
+    }
+
+    #[test]
+    fn wave6_distinct_followup_reasons() {
+        let reason = |att: Attachment| att.followup_block("pocket", || None);
+        assert!(reason(Attachment::Held).is_none());
+        let detached = reason(Attachment::Detached).unwrap();
+        assert!(detached.contains("detached") && !detached.contains("tabless"));
+        let unsure = reason(Attachment::Indeterminate("missing witness".into())).unwrap();
+        assert!(unsure.contains("indeterminate") && unsure.contains("missing witness"));
+        assert!(!unsure.contains("detached") && !unsure.contains("tabless"));
+        assert!(Attachment::Held.followup_block("trace", || Some("rim".into())).unwrap().contains("rim"));
+    }
 }

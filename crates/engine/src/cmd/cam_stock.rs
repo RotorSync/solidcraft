@@ -168,6 +168,83 @@ fn seg_intersects_box(a: [f64; 2], b: [f64; 2], x0: f64, y0: f64, x1: f64, y1: f
     t1 > t0
 }
 
+/// Conservative broad phase for repeated closed-box queries against a
+/// fixed polygon. Each edge is stored in all Y bands it touches. Only a
+/// boundary-free box can be classified by parity at a single point. Near
+/// any edge, defer to the original predicate (including its seam rules).
+pub(crate) struct RegionBands {
+    y0: f64,
+    scale: f64,
+    rows: Vec<Vec<(P2, P2)>>,
+}
+
+impl RegionBands {
+    pub(crate) fn new(reg: &Region) -> Self {
+        let mut index = Self { y0: 0.0, scale: 0.0, rows: Vec::new() };
+        let edges: usize = reg.loops().iter().map(Vec::len).sum();
+        if edges < 24 {
+            return index;
+        }
+        let Some(b) = reg.bounds() else { return index };
+        let n = edges.min(256);
+        index.y0 = b.min.y;
+        index.scale = n as f64 / (b.max.y - b.min.y).max(1e-6);
+        index.rows.resize_with(n, Vec::new);
+        let mut budget = edges.saturating_mul(16);
+        for lp in reg.loops() {
+            for (&p, &q) in lp.iter().zip(lp.iter().cycle().skip(1)) {
+                let lo = index.row(p.y.min(q.y));
+                let hi = index.row(p.y.max(q.y));
+                if hi - lo + 1 > budget {
+                    index.rows.clear();
+                    return index;
+                }
+                budget -= hi - lo + 1;
+                for row in &mut index.rows[lo..=hi] {
+                    row.push((p, q));
+                }
+            }
+        }
+        index
+    }
+
+    fn row(&self, y: f64) -> usize {
+        (((y - self.y0) * self.scale) as usize).min(self.rows.len() - 1)
+    }
+
+    /// All directed edges whose Y extent may meet this interval. Long edges
+    /// can occur in multiple rows, so use only for order-independent tests
+    /// that tolerate duplicates. None requests a full polygon scan.
+    pub(crate) fn edges_over_y(&self, lo: f64, hi: f64) -> Option<impl Iterator<Item = (P2, P2)> + '_> {
+        if self.rows.is_empty() || lo > hi {
+            return None;
+        }
+        Some(self.rows[self.row(lo)..=self.row(hi)].iter().flatten().copied())
+    }
+
+    pub(crate) fn uniform(&self, [x0, y0, x1, y1]: [f64; 4]) -> Option<bool> {
+        if self.rows.is_empty() || x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let lo = self.row(y0 - 1e-7);
+        let hi = self.row(y1 + 1e-7);
+        let (x, y) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+        let mid = self.row(y);
+        let mut inside = false;
+        for row in lo..=hi {
+            for &(a, b) in &self.rows[row] {
+                if seg_intersects_box([a.x, a.y], [b.x, b.y], x0 - 1e-7, y0 - 1e-7, x1 + 1e-7, y1 + 1e-7) {
+                    return None;
+                }
+                if row == mid && (a.y > y) != (b.y > y) && a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x) > x {
+                    inside = !inside;
+                }
+            }
+        }
+        Some(inside)
+    }
+}
+
 /// R35-P0-04: Zero-inset exact positive-area intersection predicate between `region` and the
 /// open box `(x0, x1) x (y0, y1)`. Returns `false` for exact zero-area boundary tangency (e.g.
 /// a neighboring cell touching `x = 2.0` on its edge) while returning `true` for ANY positive
@@ -394,6 +471,57 @@ pub(crate) fn clip_segment_to_region(a: [f64; 2], b: [f64; 2], region: &Region) 
 }
 
 impl StockModel {
+    /// Return a conservative lower bound on the untouched floor thickness.
+    /// Even when this is zero, Some proves vertical monotonicity. At fixed XY
+    /// a union of top-down sweeps (including clipped and profiled tools) can
+    /// only remove an initial depth interval. Check both stock representations.
+    pub(crate) fn top_down_floor(&self) -> Option<f64> {
+        let f = &self.field;
+        if !matches!(self.origin, StockOrigin::Blank)
+            || self.floor.is_some() || !self.split_intervals.is_empty()
+            || f.end.is_some() || !f.split_bands.is_empty() || f.blank_section.is_some()
+            || !f.oblique_cuts.is_empty() || !f.oblique_regions.is_empty()
+            || f.pristine != 0.0 || f.surface != 0.0 || f.solid != f.stock
+            || !f.stock.is_finite() || f.stock <= 0.0
+            || f.depth.len() != f.nx * f.ny || f.material.len() != f.depth.len()
+            || f.material.iter().any(|&m| m != 1)
+        {
+            return None;
+        }
+        let mut deepest = 0.0_f64;
+        let mut record = |lo: f64, hi: f64| {
+            if lo != 0.0 || !hi.is_finite() || hi < 0.0 {
+                return None;
+            }
+            deepest = deepest.max(hi);
+            Some(())
+        };
+        for &d in &f.depth {
+            record(0.0, d)?;
+        }
+        for (&k, spans) in &f.non_disc_intervals {
+            let &[(lo, hi)] = spans.as_slice() else { return None };
+            if k >= f.depth.len() || hi != f.stock || lo >= hi {
+                return None;
+            }
+            record(0.0, lo)?;
+        }
+        for &(_, _, lo, hi) in &f.subcell_holes {
+            record(lo, hi)?;
+        }
+        for (_, lo, hi) in &f.subcell_regions {
+            record(*lo, *hi)?;
+        }
+        for cut in &f.subcell_capsules {
+            if cut.flipped || cut.clip_idx.is_some_and(|i| i >= f.clip_regions.len()) {
+                return None;
+            }
+            record(cut.d_lo_a, cut.d_hi_a)?;
+            record(cut.d_lo_b, cut.d_hi_b)?;
+        }
+        Some((f.stock - deepest).max(0.0))
+    }
+
     /// The pristine blank: every cell at the stock's top.
     pub fn blank(size: [f64; 3]) -> Self {
         let [w, h] = [size[0].max(1e-3), size[1].max(1e-3)];
@@ -2781,6 +2909,7 @@ impl StockModel {
         let (hw, hh) = (cw * 0.5, ch * 0.5);
         let (nx, ny, width, height) = (self.field.nx, self.field.ny, self.field.width, self.field.height);
 
+        let bands = RegionBands::new(region);
         for j in 0..ny {
             let y = -height / 2.0 + (j as f64 + 0.5) * ch;
             let spans = self.spans(region, y);
@@ -2788,7 +2917,8 @@ impl StockModel {
                 for i in i0..=i1 {
                     let k = j * nx + i;
                     let x = -width / 2.0 + (i as f64 + 0.5) * cw;
-                    let fully_covered = region_strictly_covers_box_exact(region, x - hw, y - hh, x + hw, y + hh);
+                    let fully_covered = bands.uniform([x - hw, y - hh, x + hw, y + hh])
+                        .unwrap_or_else(|| region_strictly_covers_box_exact(region, x - hw, y - hh, x + hw, y + hh));
                     let cap = self.floor_at_cell(k);
                     let d_eff = depth.min(cap);
                     if fully_covered {
