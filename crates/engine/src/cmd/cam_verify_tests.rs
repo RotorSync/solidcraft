@@ -3547,3 +3547,14 @@ fn cam_wave3_partial_cells_before_tabs_change_the_tab_rectangle_even_at_equal_de
     assert!(actual.is_empty());
     assert!(!spurious.is_empty());
 }
+
+#[test]
+fn cam_wave3_acute_cone_endpoint_stops_at_actual_reach() {
+    let cot = 30.0_f64.to_radians().tan().recip();
+    let cone = Profile::Cone { tip_r: 0.1, cot, radius: 1.0 };
+    let depth = 1.2;
+    let reach = 0.1 + depth / cot;
+    assert!(reach < 1.0);
+    assert!((cone.removed(reach - 0.05, depth) - 0.05 * cot).abs() < 1e-12);
+    assert_eq!(cone.removed(reach + 0.01, depth), 0.0);
+}

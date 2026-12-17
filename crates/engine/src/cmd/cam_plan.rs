@@ -1681,6 +1681,7 @@ struct Floor {
 
 /// One operation planned, as the numbers a proposal reports.
 struct Measured {
+    partial_deburr: Vec<String>,
     seconds: f64,
     /// Depth passes the path makes: the Z levels it cuts at. **A level count, never a ring or
     /// ramp-step count** — `wider_mill_advice` scales a path by it, and a 3 mm level entered by
@@ -3344,7 +3345,7 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
     'deburr: {
         let Some(input) = &q.deburr else { break 'deburr };
         let Some(cfg) = input.resolve().map_err(|msg| bad(cmd, msg))? else { break 'deburr };
-        let at = pass
+        let mut at = pass
             .ops
             .iter()
             .position(|op| {
@@ -3380,9 +3381,27 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
         // On flat A plan_view_of is just a clone. The first attempt already
         // ran plan_start_stock + replay_held_rows on exactly this mounted job.
         let held = (site == 0 && !job.is_rotary() && mount_for_deburr.is_empty()).then_some(first_unstamped.held_stock);
-        let preview = start_staging(s, job, site, &mount_for_deburr, held, cmd).and_then(|start| {
+        let mut preview = start_staging(s, job, site, &mount_for_deburr, held, cmd).and_then(|start| {
             stage_rows(s, start, site, &pass.ops[..at], 0, cmd, |op| (op.state == "proposed").then(String::new))
         });
+        // A proposed outline can destroy the last bridge even with nominal tabs.
+        // Rebuild the earlier prefix from committed stock, never from a released blank.
+        let mut blocked = preview.as_ref().ok().and_then(|staged| deburr_attachment(s, staged, site, cmd));
+        if blocked.is_some() && !job.is_rotary()
+            && let Some(before) = pass.ops[..at].iter().position(|op| {
+                op.state == "proposed" && matches!(op.target, Target::Outline { .. })
+            })
+        {
+            let retry = start_staging(s, job, site, &mount_for_deburr, None, cmd)
+                .and_then(|start| stage_rows(s, start, site, &pass.ops[..before], 0, cmd, |op| {
+                    (op.state == "proposed").then(String::new)
+                }));
+            if let Ok(staged) = retry && deburr_attachment(s, &staged, site, cmd).is_none() {
+                at = before;
+                preview = Ok(staged);
+                blocked = None;
+            }
+        }
         match preview {
             Ok(staged) if staged.released.is_none() => {
                 let old_len = pass.ops.len();
@@ -3398,7 +3417,7 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
                     &mut pass.skipped,
                     &mut warnings,
                     q.alternatives.unwrap_or(true),
-                    staged.built.is_empty(),
+                    blocked,
                     cmd,
                 )?;
                 if pass.ops.len() > old_len {
@@ -7410,6 +7429,36 @@ fn pick_auto_deburr_tool<'a>(
     }
 }
 
+fn deburr_attachment(
+    s: &Session, staged: &StagedRows, site: u8, cmd: &'static str,
+) -> Option<String> {
+    let job = &staged.job;
+    if let Some(id) = &staged.released {
+        return Some(id.clone());
+    }
+    if job.is_rotary() {
+        if staged.built.is_empty() {
+            None
+        } else {
+            crate::cmd::cam::job::replay_rotary_prefix_checked(
+                s,
+                job,
+                &job.setup.operations,
+                site,
+                true,
+                true,
+                cmd,
+            )
+            .1
+        }
+    } else {
+        match crate::cmd::cam::job::check_flat_prefix_detached_with_final(s, job, site, Some(&staged.stock), cmd) {
+            Ok(opt) => opt,
+            Err(e) => Some(format!("attachment could not be verified ({e})")),
+        }
+    }
+}
+
 /// Inspect the post-machining stock edges, filter by angle/closure/reachability/clearance, and
 /// propose an automatic edge-break (`deburr`) operation covering every safe sharp edge.
 #[allow(clippy::too_many_arguments)]
@@ -7425,30 +7474,9 @@ fn propose_auto_deburr(
     skipped: &mut Vec<PlanSkip>,
     warnings: &mut Vec<String>,
     with_alternatives: bool,
-    prior_checked_exact: bool,
+    detach_reason: Option<String>,
     cmd: &'static str,
 ) -> Result<()> {
-    let detach_reason: Option<String> = if job.is_rotary() {
-        if prior_checked_exact {
-            None
-        } else {
-            crate::cmd::cam::job::replay_rotary_prefix_checked(
-                s,
-                job,
-                &job.setup.operations,
-                site,
-                true,
-                true,
-                cmd,
-            )
-            .1
-        }
-    } else {
-        match crate::cmd::cam::job::check_flat_prefix_detached_with_final(s, job, site, Some(work_stock), cmd) {
-            Ok(opt) => opt,
-            Err(e) => Some(format!("attachment could not be verified ({e})")),
-        }
-    };
     if let Some(reason) = detach_reason {
         skipped.push(PlanSkip {
             feature: format!("auto-deburr ({:.2} mm break)", cfg.width),
@@ -7463,7 +7491,7 @@ fn propose_auto_deburr(
     if at < ops.len() {
         skipped.push(PlanSkip {
             feature: "auto-deburr outer perimeter".to_string(),
-            why: "the release cut declares no holding tabs, so auto-deburr runs before parting and skips the outer perimeter to avoid cutting a free part".to_string(),
+            why: "auto-deburr runs before the release cut and skips the outer perimeter because attachment after the outline is not assured".to_string(),
             ..PlanSkip::plain()
         });
     }
@@ -7748,7 +7776,11 @@ fn propose_auto_deburr(
         Ok(m) => {
             let numbers = &m.settings;
             let alt = if with_alternatives { alternatives(job, &spec, Some(work_stock)) } else { Vec::new() };
-            let op_depth = base_depth;
+            let op_depth = if !m.partial_deburr.is_empty() && bands.len() == 1 {
+                m.motion.iter().map(|seg| max_surface - seg.to()[2]).fold(base_depth, f64::max)
+            } else {
+                base_depth
+            };
             let plan_op = PlanOp {
                 alternatives: alt,
                 spec: spec.clone(),
@@ -7778,7 +7810,7 @@ fn propose_auto_deburr(
                 holes: Vec::new(),
                 area: m.area,
                 state: state_of(job, &spec),
-                advisory: Some(format!(
+                advisory: Some(if m.partial_deburr.is_empty() { format!(
                     "auto-deburr selected {} sharp edge{} across {} level{} (angle window {:.0}°..{:.0}°, min floor clearance {:.2} mm)",
                     candidates.len(),
                     if candidates.len() == 1 { "" } else { "s" },
@@ -7787,7 +7819,7 @@ fn propose_auto_deburr(
                     cfg.min_angle_deg,
                     cfg.max_angle_deg,
                     cfg.min_wall_clearance_mm
-                )),
+                ) } else { m.partial_deburr.join(" / ") }),
                 estimated: false,
                 stage: "single",
                 leave: 0.0,
@@ -12410,6 +12442,7 @@ fn numbers_of(job: &CamJob, operation: &Operation, placement: &OpPlacement, tool
             )
         });
     Measured {
+        partial_deburr: placement.notes.iter().filter(|n| n.contains(" — partial deburr,")).cloned().collect(),
         settings: operation.settings.clone(),
         seconds: seconds_of(job, operation),
         levels: z_levels(operation),
@@ -15997,6 +16030,140 @@ mod cam_wave3 {
         s.execute("solid.box", &json!({"length":40, "width":20, "height":8, "body_name":"Block"})).unwrap();
         s.selection = vec![crate::Sel::Body { name: "Block".into() }];
         s
+    }
+
+    // The two 0.18 mm inward detours are invisible on the 0.5 mm grid.
+    // The swept tool history is the only evidence of both gaps.
+    fn notched_slot() -> Session {
+        let mut s = block();
+        s.execute("cam.job.create", &json!({"material":"cpvc","face_allowance":0.0,"stock":[40,20,8]})).unwrap();
+        s.execute(
+            "cam.tools.set",
+            &json!({"tools":[
+                {"number":1,"diameter":1.0,"shank":3.175,"flute_length":6.0,"overall_length":40.0,
+                 "rpm":14000,"feed":250,"plunge":80,"stepdown":1,"stepover":0.4},
+                {"number":2,"kind":"chamfer","diameter":3.0,"shank":3.175,"tip_angle":90,"tip_diameter":0.0,
+                 "flute_length":10,"overall_length":40,"rpm":14000,"feed":250,"plunge":80,"stepdown":0.08,"stepover":0.3}
+            ]}),
+        )
+        .unwrap();
+        let points = [
+            [-9.5, -0.5],
+            [9.5, -0.5],
+            [9.5, 0.5],
+            [4.5, 0.5],
+            [4.0, 0.32],
+            [3.5, 0.5],
+            [-3.5, 0.5],
+            [-4.0, 0.32],
+            [-4.5, 0.5],
+            [-9.5, 0.5],
+            [-9.5, -0.5],
+        ];
+        let path: Vec<_> = points.windows(2).map(|w| json!({"kind":"line","from":w[0],"to":w[1]})).collect();
+        s.execute("cam.toolpath.add", &json!({"op":"trace","id":"slot","tool":1,"depth":3,"side":"on","path":path})).unwrap();
+        s
+    }
+
+    fn plan_slot(s: &mut Session) -> (String, Vec<cam_core::model::Segment>) {
+        let view = s.execute("cam.plan", &json!({"auto_load":false,"deburr":{"width":0.3}})).unwrap();
+        let plan = s.cam_plan.as_ref().unwrap();
+        let op = plan.ops.iter().find(|op| op.spec.op == "deburr").unwrap_or_else(|| panic!("{}", view["skipped"]));
+        assert!(op.advisory.as_deref().unwrap_or("").contains("partial deburr"), "{:?}", op.advisory);
+        (op.spec.id.clone(), op.motion.clone())
+    }
+
+    #[test]
+    fn two_notches_split_the_cut_without_a_feed_across_either_gap() {
+        use cam_core::model::Segment;
+        let mut s = notched_slot();
+        let (_, motion) = plan_slot(&mut s);
+        let mut seen = [[false; 3]; 2];
+        for pair in motion.windows(2) {
+            let a = pair[0].to();
+            assert!(!matches!(pair[1], Segment::Arc { .. }));
+            if let Segment::Feed { to, .. } = pair[1]
+                && to[2] < 0.0
+                && to[1] > 0.9
+            {
+                for gap in [-4.0, 4.0] {
+                    assert!(a[0].max(to[0]) < gap - 0.29 || a[0].min(to[0]) > gap + 0.29);
+                }
+                let span = if to[0] < -4.0 { 0 } else if to[0] > 4.0 { 2 } else { 1 };
+                seen[usize::from(to[2] < -0.10)][span] = true;
+            }
+        }
+        assert_eq!(seen, [[true; 3]; 2]);
+    }
+
+    #[test]
+    fn trimmed_motion_matches_cached_fresh_and_reopened_plan() {
+        for cached in [true, false] {
+            let mut s = notched_slot();
+            let (id, motion) = plan_slot(&mut s);
+            let plan = s.cam_plan.as_mut().unwrap();
+            assert!(plan.prefix.is_some());
+            if !cached {
+                plan.prefix = None;
+            }
+            s.execute("cam.plan.accept", &json!({})).unwrap();
+            let job = s.cam.as_ref().unwrap();
+            let reopened = crate::cmd::cam::job::plan_setup(&s, &job.setup, None, "doc.open").unwrap();
+            for built in [job, &reopened] {
+                let op = built.operations.iter().find(|op| op.id == id).unwrap();
+                assert_eq!(motion, op.segments);
+                assert!(!built.placement[&id].deburr_coverage.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn skipped_intervals_are_unmeasured_and_crossing_cuts_are_gouges() {
+        use cam_core::model::Segment;
+        let mut s = notched_slot();
+        let (id, _) = plan_slot(&mut s);
+        s.execute("cam.plan.accept", &json!({})).unwrap();
+        let verify = |s: &mut Session| s.execute("cam.verify", &json!({"cell_mm":0.1})).unwrap();
+        let clean = verify(&mut s);
+        assert!(!clean["findings"].as_array().unwrap().iter().any(|f| matches!(f["kind"].as_str(), Some("edge_left" | "deburr_no_edge"))), "{clean}");
+        // Isolate the bevel declaration from the trace on the synthetic blank.
+        let place = &s.cam.as_ref().unwrap().placement[&id];
+        let edge = &place.edges[0];
+        let top = [[[-20., -10., 0.], [20., -10., 0.], [20., 10., 0.]], [[-20., -10., 0.], [20., 10., 0.], [-20., 10., 0.]]];
+        let (mut target, _) = cam_verify::Target::build(&top, [40., 20., 8.], 0.1).unwrap();
+        target.intend_bevel(
+            0,
+            Some(&place.deburr_coverage[&edge.id]),
+            &edge.rim,
+            false,
+            0.0,
+            0.15,
+            0.15,
+            cam_verify::Profile::Cone { tip_r: 0.0, cot: 1.0, radius: 1.5 },
+        );
+        assert!(target.intended_at(0, 0.0, 1.05).is_finite());
+        assert_eq!(target.intended_at(0, 4.0, 1.05), f64::NEG_INFINITY);
+        // A 90 degree cone offset 0.65 mm into the slot reaches a round
+        // endpoint cap. Its radius at the top is 0.80 mm. At y = 1.05,
+        // x = 0.15 is under the flank while x = 0.55 remains untouched.
+        let cap = crate::cmd::cam_edges::DeburrCoverage {
+            spans: vec![vec![P2::new(-2.0, 1.0), P2::new(0.0, 1.0)]],
+            depth: 0.7,
+        };
+        target.intend_bevel(1, Some(&cap), &edge.rim, false, 0.0, 0.15, 0.15,
+            cam_verify::Profile::Cone { tip_r: 0.1, cot: 1.0, radius: 1.5 });
+        let expected = 0.15_f64.hypot(0.70) - 0.80;
+        assert!((target.intended_at(1, 0.15, 1.05) - expected).abs() < 1e-8);
+        assert_eq!(target.intended_at(1, 0.55, 1.05), f64::NEG_INFINITY);
+        let op = s.cam.as_mut().unwrap().operations.iter_mut().find(|op| op.id == id).unwrap();
+        op.segments.extend([
+            Segment::Rapid { to: [3.6, 1.0, 5.0] },
+            Segment::Feed { to: [3.6, 1.0, -0.5], feed: 80.0, air_reentry: false },
+            Segment::Feed { to: [4.4, 1.0, -0.5], feed: 250.0, air_reentry: false },
+            Segment::Rapid { to: [4.4, 1.0, 5.0] },
+        ]);
+        let bad = verify(&mut s);
+        assert!(bad["checked"]["gouge_cells"].as_u64().unwrap() > clean["checked"]["gouge_cells"].as_u64().unwrap());
     }
 
     fn deburr_job(chamfer: bool) -> Session {

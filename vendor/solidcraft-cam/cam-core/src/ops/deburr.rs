@@ -370,6 +370,18 @@ pub fn offset_rim_for(
 
 /// Plan a deburring pass: every rim handed in, flank-offset into open air for flat-tipped cones.
 pub fn plan(req: &DeburrRequest<'_>) -> Result<DeburrReport> {
+    plan_with_spans(req, &[])
+}
+
+/// Pre-cleared, open cutter-centre paths for one closed source rim.
+#[derive(Clone, Debug)]
+pub struct OpenSpans {
+    pub depth: f64,
+    pub air_drop: f64,
+    pub paths: Vec<Vec<P2>>,
+}
+
+pub fn plan_with_spans(req: &DeburrRequest<'_>, trimmed: &[(usize, OpenSpans)]) -> Result<DeburrReport> {
     let tool = req.tool;
     let settings = req.settings;
     // **The shape has to be one that makes a bevel.** A flat has no flank: it cuts a slot of its own
@@ -484,6 +496,18 @@ pub fn plan(req: &DeburrRequest<'_>) -> Result<DeburrReport> {
             .and_then(|s| s.get(*orig_idx).copied())
             .filter(|z| z.is_finite())
             .unwrap_or(default_surface);
+        if let Some((_, spans)) = trimmed.iter().find(|(i, _)| i == orig_idx) {
+            if !spans.depth.is_finite() || spans.depth <= 0.0 || !(0.0..spans.depth).contains(&spans.air_drop)
+                || spans.paths.is_empty() || spans.paths.iter().any(|path| {
+                    path.len() < 2 || path.iter().any(|p| !p.x.is_finite() || !p.y.is_finite())
+                })
+            {
+                return Err(Error::geometry(format!("{}: invalid open deburr span", req.id)));
+            }
+            expected_loops[*orig_idx] = 1;
+            prepared.push((*orig_idx, ring.clone(), spans.depth, spans.air_drop, rim_surface));
+            continue;
+        }
         for (lp, rim_depth, air_drop) in offset_rims_for(
             tool,
             req.width,
@@ -523,8 +547,8 @@ pub fn plan(req: &DeburrRequest<'_>) -> Result<DeburrReport> {
             )))
         }
     };
-    let total_length: f64 = prepared.iter().map(|(_, l, _, _, _)| loop_length(l)).sum();
-    let mut b = PathBuilder::new(settings, floor).with_arc_fitting(req.arcs);
+    let mut total_length = 0.0;
+    let mut b = PathBuilder::new(settings, floor).with_arc_fitting(req.arcs && trimmed.is_empty());
     b.retract()?;
     let mut cut = 0usize;
     let mut emitted_loops = vec![0usize; req.rims.len()];
@@ -554,78 +578,38 @@ pub fn plan(req: &DeburrRequest<'_>) -> Result<DeburrReport> {
         let Some((src_idx, ring, rim_depth, air_drop, rim_surface)) = prepared.get(index) else {
             continue;
         };
-        let mut pts = ring.clone();
-        if pts.len() < 2 {
-            continue;
-        }
-        let closed = pts.first().is_some_and(|a| a.dist(pts.last().copied().unwrap_or(*a)) <= 1e-3);
-        if !closed {
-            if let Some(&first) = pts.first() {
-                pts.push(first);
-            }
-        }
-        // Decimate dense tessellations (e.g. 0.02 mm CAD edge chords) to 5 µm chord tolerance so
-        // motion planners are not flooded with thousands of micro-segments.
-        pts = simplify_closed_rim(&pts, 0.005);
         let rim_floor = *rim_surface - *rim_depth;
         let start_z = *rim_surface - *air_drop;
-        if let Some(arcs) = split_rim_around_tabs(&pts, rim_floor, tool, &req.tab_keepouts) {
+        let open = trimmed.iter().find(|(i, _)| i == src_idx);
+        let mut pts = ring.clone();
+        let split = if let Some((_, spans)) = open {
+            Some(spans.paths.clone())
+        } else {
+            if let Some(&first) = pts.first() {
+                if pts.last().is_some_and(|p| first.dist(*p) > 1e-3) {
+                    pts.push(first);
+                }
+            }
+            pts = simplify_closed_rim(&pts, 0.005);
+            split_rim_around_tabs(&pts, rim_floor, tool, &req.tab_keepouts)
+        };
+        if let Some(arcs) = split {
             if arcs.is_empty() {
                 continue;
             }
             let levels = z_levels_from(start_z, rim_floor, settings.stepdown)?;
-            let mut emitted_any = false;
-            for arc in arcs {
-                if arc.len() < 2 {
-                    continue;
-                }
-                let Some(&arc_start) = arc.first() else {
-                    continue;
-                };
-                emitted_any = true;
-                let mut prev = start_z;
-                for (li, z) in levels.iter().enumerate() {
-                    if ramp {
-                        // Reverse-ramp entry: hop to `mid` (`len` mm along `arc`), descend along
-                        // `mid -> arc[0]` to reach full depth `*z` at `arc[0]`, then walk `arc`
-                        // ONCE at `*z` (cleaning the ramp wedge and cutting the rest with zero
-                        // repeated air laps).
-                        let arc_len = polyline_length(&arc).max(0.01);
-                        let len = (-(z - prev) / req.ramp_angle_deg.to_radians().tan())
-                            .clamp(0.01, (arc_len * 0.45).max(0.01));
-                        let mut ramp_rev = prefix_polyline(&arc, len);
-                        ramp_rev.reverse();
-                        let entry_pt = ramp_rev.first().copied().unwrap_or(arc_start);
-                        at = entry_pt;
-                        if li > 0 {
-                            b.lift_to_safe()?;
-                        }
-                        b.hop_to(entry_pt)?;
-                        if li == 0 && *air_drop > 1e-4 {
-                            b.plunge_to(start_z)?;
-                        }
-                        let _ = descend_along(&mut b, &ramp_rev, prev, *z, polyline_length(&ramp_rev).max(0.01))?;
-                        b.feed_polyline(&arc, *z)?;
-                    } else {
-                        at = arc_start;
-                        if li > 0 {
-                            b.lift_to_safe()?;
-                        }
-                        b.hop_to(arc_start)?;
-                        b.plunge_to(*z)?;
-                        b.feed_polyline(&arc, *z)?;
-                    }
-                    prev = *z;
+            for arc in &arcs {
+                emit_open_span(&mut b, req, arc, &levels, start_z, *air_drop, ramp, open.is_some())?;
+                total_length += polyline_length(arc);
+                if let Some(&end) = arc.last() {
+                    at = end;
                 }
             }
-            if emitted_any {
-                if let Some(slot) = emitted_loops.get_mut(*src_idx) {
-                    *slot += 1;
-                }
-                cut += 1;
-            }
+            emitted_loops[*src_idx] += 1;
+            cut += 1;
             continue;
         }
+        total_length += loop_length(ring);
         let Some(&start) = pts.first() else {
             continue;
         };
@@ -708,6 +692,50 @@ pub fn plan(req: &DeburrRequest<'_>) -> Result<DeburrReport> {
         skipped_rim_indices,
         incomplete_rim_indices,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_open_span(
+    b: &mut PathBuilder,
+    req: &DeburrRequest<'_>,
+    arc: &[P2],
+    levels: &[f64],
+    start_z: f64,
+    air_drop: f64,
+    ramp: bool,
+    trimmed: bool,
+) -> Result<()> {
+    let Some(&arc_start) = arc.first() else { return Ok(()) };
+    let mut prev = start_z;
+    for (li, z) in levels.iter().enumerate() {
+        if ramp {
+            // Reverse-ramp entry: hop to `mid` (`len` mm along `arc`), descend along
+            // `mid -> arc[0]` to reach full depth `*z` at `arc[0]`, then walk `arc`
+            // ONCE at `*z` (cleaning the ramp wedge and cutting the rest with zero
+            // repeated air laps).
+            let arc_len = polyline_length(&arc).max(0.01);
+            let needed = (prev - z) / req.ramp_angle_deg.to_radians().tan();
+            if trimmed && (!needed.is_finite() || needed > arc_len || needed <= 0.0) {
+                return Err(Error::geometry(format!("{}: open span too short for ramp", req.id)));
+            }
+            let len = if trimmed { needed } else { needed.clamp(0.01, (arc_len * 0.45).max(0.01)) };
+            let mut ramp_rev = prefix_polyline(arc, len);
+            ramp_rev.reverse();
+            let entry_pt = ramp_rev.first().copied().unwrap_or(arc_start);
+            b.hop_to(entry_pt)?;
+            if li == 0 && air_drop > 1e-4 {
+                b.plunge_to(start_z)?;
+            }
+            let _ = descend_along(b, &ramp_rev, prev, *z, polyline_length(&ramp_rev).max(0.01))?;
+            b.feed_polyline(arc, *z)?;
+        } else {
+            b.hop_to(arc_start)?;
+            b.plunge_to(*z)?;
+            b.feed_polyline(arc, *z)?;
+        }
+        prev = *z;
+    }
+    Ok(())
 }
 
 /// The closed length of a rim, mm.

@@ -787,7 +787,7 @@ fn intend_cone_ops(target: &mut cam_verify::Target, job: &CamJob, order: &[Strin
                     let rims = cam_core::ops::deburr::filleted_rims_for(&e.rim, is_hole, e.prior_cutter_radius);
                     for rim in rims {
                         if rim.len() >= 3 {
-                            target.intend_bevel(index, &rim, material_inside, e.above, top_leg, wall_leg, profile);
+                            target.intend_bevel(index, place.deburr_coverage.get(&e.id), &rim, material_inside, e.above, top_leg, wall_leg, profile);
                             loops += 1;
                         }
                     }
@@ -2443,7 +2443,9 @@ pub(super) fn deburr_measured(
             // measurement along EVERY surviving filleted loop (handling narrow-neck splits) with
             // explicit hole/outer classification.
             let is_hole = matches!(e.material, crate::cmd::cam_edges::Material::Outside);
-            let eval_edges: Vec<_> = if e.prior_cutter_radius.is_some() {
+            let eval_edges: Vec<_> = if let Some(paths) = place.deburr_coverage.get(&e.id) {
+                paths.spans.iter().map(|path| e.open_span(path)).collect()
+            } else if e.prior_cutter_radius.is_some() {
                 let rims = cam_core::ops::deburr::filleted_rims_for(&e.rim, is_hole, e.prior_cutter_radius);
                 if rims.is_empty() {
                     vec![e.clone()]
@@ -2600,10 +2602,10 @@ pub(super) fn edge_bevel(
     if n < 2 {
         return (0.0, 0.0, None);
     }
-    let area = rim_area(&e.rim);
+    let area = if e.closed { rim_area(&e.rim) } else if e.material == Material::Outside { -1.0 } else { 1.0 };
     let mut seg_len = Vec::with_capacity(n);
     let mut total = 0.0_f64;
-    for k in 0..n {
+    for k in 0..if e.closed { n } else { n - 1 } {
         let l = e.rim[k].dist(e.rim[(k + 1) % n]);
         seg_len.push(l);
         total += l;
@@ -2620,7 +2622,7 @@ pub(super) fn edge_bevel(
     let mut k = 0usize;
     let mut seg_at = 0.0_f64;
     while s < total {
-        while k + 1 < n && s >= seg_at + seg_len[k] {
+        while k + 1 < seg_len.len() && s >= seg_at + seg_len[k] {
             seg_at += seg_len[k];
             k += 1;
         }
@@ -2717,10 +2719,10 @@ fn edge_uncut_length(
     if n < 2 {
         return (0.0, None);
     }
-    let area = rim_area(&e.rim);
+    let area = if e.closed { rim_area(&e.rim) } else if e.material == Material::Outside { -1.0 } else { 1.0 };
     let mut seg_len = Vec::with_capacity(n);
     let mut total = 0.0_f64;
-    for k in 0..n {
+    for k in 0..if e.closed { n } else { n - 1 } {
         let l = e.rim[k].dist(e.rim[(k + 1) % n]);
         seg_len.push(l);
         total += l;
@@ -2738,7 +2740,7 @@ fn edge_uncut_length(
     let mut k = 0usize;
     let mut seg_at = 0.0_f64;
     while s < total {
-        while k + 1 < n && s >= seg_at + seg_len[k] {
+        while k + 1 < seg_len.len() && s >= seg_at + seg_len[k] {
             seg_at += seg_len[k];
             k += 1;
         }

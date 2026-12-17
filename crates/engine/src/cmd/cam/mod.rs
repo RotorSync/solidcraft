@@ -569,6 +569,8 @@ pub struct OpPlacement {
     /// stock along this rim and reports the length of it that is still a square corner. Empty for
     /// every operation that is not a deburr.
     pub edges: Vec<super::cam_edges::CutEdge>,
+    /// Open bevel contact paths keyed by the original closed rim. Absent for full rims.
+    pub deburr_coverage: std::collections::BTreeMap<String, super::cam_edges::DeburrCoverage>,
     /// The nominal (pre-engagement-scaling) feed rate configured for this operation, mm/min.
     ///
     /// `Operation::settings.feed` carries the engagement-adjusted cutting feed (e.g. slowed for

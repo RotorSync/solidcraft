@@ -1586,6 +1586,7 @@ impl Target {
     pub fn intend_bevel(
         &mut self,
         op: usize,
+        coverage: Option<&super::cam_edges::DeburrCoverage>,
         rim: &[P2],
         material_inside: bool,
         above: f64,
@@ -1614,6 +1615,24 @@ impl Target {
         let j1 = (((max_y + reach + self.height / 2.0) / self.ch).ceil().max(0.0) as usize).min(self.ny);
         let mut floor = vec![f64::INFINITY; self.nx * self.ny];
         let mut any = false;
+        // The contact line ends at the certified endpoint, but the cone
+        // touches a round cap around its axis, offset into the air. Intersect
+        // that footprint with the independent closed-rim bevel below. No
+        // move can enlarge the declaration, including an incorrect connector.
+        let caps = coverage.map(|open| {
+            let offset = (profile.reach(open.depth) - top_leg).max(0.0);
+            let mut axes = Vec::new();
+            for w in open.spans.iter().flat_map(|path| path.windows(2)) {
+                let (a, b) = (w[0], w[1]);
+                let len = a.dist(b);
+                if len <= 1e-9 { continue; }
+                // Open paths wind with material left and air right.
+                let dx = (b.y - a.y) * offset / len;
+                let dy = (a.x - b.x) * offset / len;
+                axes.push((P2::new(a.x + dx, a.y + dy), P2::new(b.x + dx, b.y + dy)));
+            }
+            (axes, open.depth)
+        });
         let n = rim.len();
         for j in j0..j1 {
             let cy = -self.height / 2.0 + (j as f64 + 0.5) * self.ch;
@@ -1622,10 +1641,7 @@ impl Target {
                 let q = P2::new(cx, cy);
                 let mut u = f64::INFINITY;
                 for k in 0..n {
-                    let d = cam_core::geom::point_segment_distance(q, rim[k], rim[(k + 1) % n]);
-                    if d < u {
-                        u = d;
-                    }
+                    u = u.min(cam_core::geom::point_segment_distance(q, rim[k], rim[(k + 1) % n]));
                 }
                 if u > reach {
                     continue;
@@ -1656,6 +1672,14 @@ impl Target {
                         _ => 0.0,
                     };
                     above - wall_leg - extra
+                };
+                let z = if let Some((axes, depth)) = &caps {
+                    let radial = axes.iter().map(|&(a, b)| cam_core::geom::point_segment_distance(q, a, b)).fold(f64::INFINITY, f64::min);
+                    let cut = profile.removed(radial, *depth);
+                    if cut <= 0.0 { continue; }
+                    z.max(above - cut)
+                } else {
+                    z
                 };
                 let at = j * self.nx + i;
                 if z < floor[at] {
@@ -1985,10 +2009,10 @@ impl Profile {
         }
         let height = match self {
             Profile::Cone { tip_r, cot, radius } => {
-                if u >= radius {
+                if u >= self.reach(depth) {
                     return 0.0;
                 }
-                ((u - tip_r).max(0.0) * cot.max(0.0)).min((radius - tip_r).max(0.0))
+                (u - tip_r).clamp(0.0, (radius - tip_r).max(0.0)) * cot.max(0.0)
             }
             Profile::Ball { r } => {
                 let r = r.max(1e-9);

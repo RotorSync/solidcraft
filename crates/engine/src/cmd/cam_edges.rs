@@ -97,6 +97,14 @@ impl Rim {
     }
 }
 
+/// Certified arris spans and their actual tip depth below the crest.
+/// Runtime-only. The verifier reconstructs the flank independently of the moves.
+#[derive(Clone, Debug)]
+pub struct DeburrCoverage {
+    pub spans: Vec<Vec<P2>>,
+    pub depth: f64,
+}
+
 /// One edge the cut created: a closed rim, the two surfaces it joins, and what a chamfer op has to
 /// know about it.
 #[derive(Clone, Debug, PartialEq)]
@@ -153,6 +161,16 @@ pub struct CutEdge {
 }
 
 impl CutEdge {
+    /// Offset paths are oriented with material on the left by cam-core.
+    pub(crate) fn open_span(&self, path: &[P2]) -> Self {
+        Self {
+            rim: path.to_vec(),
+            length: path.windows(2).map(|p| p[0].dist(p[1])).sum(),
+            closed: false,
+            ..self.clone()
+        }
+    }
+
     /// The rim as an open polyline (its first point repeated at the end), for a planner.
     pub fn closed_rim(&self) -> Vec<P2> {
         let mut r = self.rim.clone();
