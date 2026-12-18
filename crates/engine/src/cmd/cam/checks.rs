@@ -91,9 +91,15 @@ pub(crate) fn resume_points(
         return Vec::new();
     };
     let post_name = job.machine.post.trim().to_ascii_lowercase();
-    let Ok(text) = render_document(job, &document, &post_name, air, notes, provenance) else {
+    let mut header = notes.to_vec();
+    header.extend(setup_notes(job, setup));
+    let Ok(text) = render_document(job, &document, &post_name, air, &header, provenance) else {
         return Vec::new();
     };
+    rendered_resume_points(&document, &text)
+}
+
+pub(super) fn rendered_resume_points(document: &cam_post::model::Toolpath, text: &str) -> Vec<ResumePoint> {
     let lines: Vec<&str> = text.lines().collect();
     document
         .operations
@@ -917,6 +923,22 @@ pub(crate) fn run_verify_ex(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, 
     verify_configured(s, cell_mm, stock, limit, setup, lift, measure_deburr, &[])
 }
 
+// Validate the placement and registration with the standard carry first.
+// For micro-machining replay the actual program at verification resolution,
+// just as sides_meet does. Upsampling the planning field can put material
+// back around a through bore, especially at a conical exit.
+pub(super) fn verification_carry(s: &Session, job: &CamJob, side: u8, stock: [f64; 3], cell: f64, cmd: &'static str) -> Result<StockModel> {
+    let planned = crate::cmd::cam::start_stock(s, job, side, cmd)?;
+    if side != 1 || job.micro_cell().is_none() || stock != job.stock.size {
+        return Ok(planned);
+    }
+    let (moves, ..) = super::sim::timed_moves_of(job, Some(0));
+    let blank = crate::cmd::cam_field::Field::at_cell(stock, cell);
+    let cut = crate::cmd::cam_field::build(&moves, &blank, f64::INFINITY).grid;
+    StockModel::carried_from_cut(&cut, &job.frame, stock[2], job.setup.placement(1).mirrors_y(), side)
+        .ok_or_else(|| bad(cmd, "could not carry Side A's simulated stock into Side B"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: usize, setup: Option<u8>,
     lift: f64, measure_deburr: bool, inputs: &[crate::schema::cam::CamFlexTool]) -> Result<CamVerifyResult> {
@@ -1017,7 +1039,7 @@ fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: 
         let start = match setup.unwrap_or(0) {
             0 => None,
             index if !job.is_rotary() => {
-                let carried = crate::cmd::cam::start_stock(s, job, index, CMD)?;
+                let carried = verification_carry(s, job, index, stock, cell_mm, CMD)?;
                 limits.push(format!(
                     "the field starts on {} — the block this setup is cut out of, with the previous setup's cuts already in it, not on a second blank",
                     carried.words()
@@ -1415,6 +1437,12 @@ fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: 
         limits.push("Flex is an average milling load estimate using an equivalent 80% core. Unless supplied, projection assumes flute length plus 3 mm (bounded by overall length) and carbide. Axial thrust and vibration are excluded.".into());
     }
     let result = CamVerifyResult {
+        access: super::super::cam_access::report(
+            s,
+            job,
+            &job.setup.operations.iter().filter(|op| setup.is_none_or(|n| n == op.setup) && op_ids.contains(&op.id)).cloned().collect::<Vec<_>>(),
+            verdict == "OK" && lift == 0.,
+        ),
         flex: crate::schema::cam::CamFlex {
             target_um: crate::cmd::cam_hold::FLEX_LIMIT_MM * 1000.,
             max_um: report.flex.iter().map(|p| p.total_um).fold(0., f64::max),
@@ -1574,7 +1602,7 @@ fn verify_every_setup(
         let start = if side == 0 {
             None
         } else {
-            let carried = crate::cmd::cam::start_stock(s, job, side, CMD)?;
+            let carried = verification_carry(s, job, side, stock, cell_mm, CMD)?;
             limits.push(format!(
                 "setup {letters}'s field starts on {} — the block this setup is cut out of, with the previous setup's cuts already in it, not on a second blank",
                 carried.words()

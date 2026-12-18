@@ -319,7 +319,7 @@ pub(super) fn gcode_export(s: &mut Session, p: &Value) -> Result<Value> {
     // sentence saying it was posted over a failed check plus each failure. A file read at the
     // machine, a day later, by someone who was not at the screen, says what was decided and why.
     let mut notes = header_notes(&gate);
-    notes.extend(placement_note(job));
+    notes.extend(setup_notes(job, judged_setup));
     // A dry run is not only lifted, it says **which file it is a twin of**: the header carries the
     // cutting program's path and the lift, so the card read at the machine cannot be mistaken for
     // the program it rehearses. A cutting program and an air cut written over their own path say
@@ -425,7 +425,7 @@ pub(super) fn gcode_export(s: &mut Session, p: &Value) -> Result<Value> {
     let mut judged_unknown: Vec<String> = Vec::new();
     let mut judged_limits: Vec<String> = Vec::new();
     let plan_order: Vec<String> = plan_program.ops.iter().map(|o| o.id.clone()).collect();
-    let judged = judgement(s, job, job.stock_envelope(), DEFAULT_CELL_MM, setup, &plan_order, &mut judged_unknown, &mut judged_limits);
+    let judged = judgement(s, job, job.stock_envelope(), check_cell, setup, &plan_order, &mut judged_unknown, &mut judged_limits);
     let mut same = true;
     if job.is_rotary() {
         // A rotary program's field is rebuilt per index, with the part turned to meet it
@@ -439,10 +439,19 @@ pub(super) fn gcode_export(s: &mut Session, p: &Value) -> Result<Value> {
                 .to_string(),
         );
     } else {
-        let on_file = cam_verify::verify_on(&from_file, job.stock.size, DEFAULT_CELL_MM, judged.target.as_ref(), DEFAULT_LIMIT, &judged.bench);
-        // The plan's own program, judged by the same pass with the same part and the same bench:
-        // the comparison is between two reports of one check, not between a check and a view of it.
-        let on_plan = cam_verify::verify_on(&plan_program, job.stock.size, DEFAULT_CELL_MM, judged.target.as_ref(), DEFAULT_LIMIT, &judged.bench);
+        let start = if judged_setup == 0 {
+            None
+        } else {
+            Some(super::checks::verification_carry(s, job, judged_setup, job.stock.size, check_cell, CMD)?.field_on(check_cell))
+        };
+        if start.is_some() {
+            readback_notes.push(format!("Side B readback and plan both start on carried Side A stock at {check_cell:.4} mm per cell"));
+        }
+        let verify = |program: &cam_verify::Program| {
+            cam_verify::verify_on_from(program, job.stock.size, check_cell, judged.target.as_ref(), check_limit, &judged.bench, air.is_none(), start.as_ref())
+        };
+        let on_file = verify(&from_file);
+        let on_plan = verify(&plan_program);
         let differs = findings_differ(&on_plan, &on_file, &plan_program.ops);
         if !differs.is_empty() {
             same = false;
@@ -516,6 +525,9 @@ pub(super) fn gcode_export(s: &mut Session, p: &Value) -> Result<Value> {
             // the leftovers this job has accepted with their reasons, until the next post clears
             // it — the sheet and the file are carried to the machine together.
             s.cam_post_override = gate.heads_the_file().then(|| gate.clone());
+            if let Some(markers) = s.cam_post_resume.get_mut(usize::from(judged_setup)) {
+                *markers = Some(super::checks::rendered_resume_points(&document, &text));
+            }
         }
     }
     let preview_lines: Vec<String> = text.lines().take(8).map(str::to_string).collect();
@@ -962,14 +974,14 @@ pub(crate) fn accepted_lines(gate: &CamPostCheckView) -> Vec<String> {
 /// Written only for a job that names an alignment. A job that never named one carries the centred
 /// placement it always had, and every program posted before the picker existed stays byte-identical
 /// — the fact this line states is a decision, and a decision is worth printing.
-pub(crate) fn placement_note(job: &CamJob) -> Option<String> {
+pub(crate) fn placement_note(job: &CamJob, setup: u8) -> Option<String> {
     let align = job.setup.stock.align.trim();
     if align.is_empty() {
         return None;
     }
     let [sx, sy, _] = job.stock.size;
     let [px, py, _] = job.part_size;
-    let [ox, oy, _] = job.setup.stock.part_offset;
+    let [ox, oy, _] = part_offset_of(job, setup);
     // [-X (left), -Y (front), +X (right), +Y (back)]
     let m = [
         sx / 2.0 + ox - px / 2.0,
@@ -977,13 +989,17 @@ pub(crate) fn placement_note(job: &CamJob) -> Option<String> {
         sx / 2.0 - ox - px / 2.0,
         sy / 2.0 - oy - py / 2.0,
     ];
-    let corner = solidcraft_doc::cam::CamCorner::parse(&job.setup.origin.corner)
-        .unwrap_or(solidcraft_doc::cam::CamCorner::FrontLeft);
+    let zero = job.setup_zero(setup);
+    let datum = zero.corner.map_or_else(|| job.setup_zero_sentence(setup), |c| format!("the blank's {} corner", c.words()));
+    let placement = job.setup.placement(usize::from(setup));
+    let flipped = placement.flip && !job.is_rotary();
+    let corner = solidcraft_doc::cam::CamCorner::of_signs(!flipped || placement.mirrors_y(), !flipped || !placement.mirrors_y());
+    let align = if flipped { corner.words() } else { align };
     let named = job.setup.stock.margin;
     Some(format!(
         "placement {align}{}: part {px:.3} x {py:.3} mm footprint on a {sx:.3} x {sy:.3} mm blank \
          -- margin to each edge: left(-X) {:.3}, front(-Y) {:.3}, right(+X) {:.3}, back(+Y) {:.3} mm; \
-         the part sits at the blank's front-left corner and the program is zeroed at the blank's {} corner",
+         the part sits at the blank's {} corner and the program is zeroed at {datum}",
         named.map_or_else(String::new, |m| format!(" at {m:.3} mm")),
         m[0],
         m[1],
@@ -991,6 +1007,15 @@ pub(crate) fn placement_note(job: &CamJob) -> Option<String> {
         m[3],
         corner.words()
     ))
+}
+
+/// Physical setup notes are identical in the posted file, motion map and resume table.
+pub(crate) fn setup_notes(job: &CamJob, setup: u8) -> Vec<String> {
+    let mut notes: Vec<_> = placement_note(job, setup).into_iter().collect();
+    if setup == 1 && !job.is_rotary() && job.setup.placement(1).flip {
+        notes.push(crate::cmd::cam_access::instructions(job));
+    }
+    notes
 }
 
 /// **Every header line that stands in front of the program**, in the order the post writes them:
@@ -1276,7 +1301,8 @@ pub(crate) fn render_document(
 pub(crate) fn move_lines(job: &CamJob, setup: Option<u8>, air: Option<f64>, provenance: Option<&cam_post::Provenance>) -> Option<cam_verify::Lines> {
     let document = document_of(job, setup).ok()?;
     let post = job.machine.post.trim().to_ascii_lowercase();
-    let text = render_document(job, &document, &post, air, &[], provenance).ok()?;
+    let notes = setup_notes(job, setup.unwrap_or(0));
+    let text = render_document(job, &document, &post, air, &notes, provenance).ok()?;
     let readback = crate::cmd::cam_readback::read_for_post(&text, &post);
     let frame = cam_post::emit::Frame::for_stock(&document.stock).ok()?;
     let arcs = if post == "grbl" || job.machine.dialect.arc_mode.eq_ignore_ascii_case("ij_arcs") {

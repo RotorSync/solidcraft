@@ -1022,3 +1022,22 @@ blank's underside: {plan}"
     );
 }
 
+#[test]
+fn wave12_countersink_drill_and_orbit_credit_their_own_mouth() {
+    for wide in [false, true] {
+        let mut s = if wide { plate_with_a_six_mouth() } else { plate_with_a_countersink() };
+        if wide {
+            job_over_stock(&mut s, rack_with(library_chamfer_bit()), [40., 30., 2.], false);
+        } else {
+            job(&mut s, rack(true));
+        }
+        let plan = run(&mut s, "cam.plan", json!({"auto_load":false}));
+        let counters = |a: &Value| a.as_array().unwrap().iter().filter(|f| f["kind"] == "countersink").count();
+        assert_eq!(counters(&plan["required_features"]), 1);
+        assert_eq!(counters(&plan["unmachined_features"]), 0, "{wide} {:?}", plan["unmachined_features"]);
+        run(&mut s, "cam.plan.accept", json!({}));
+        let job = s.cam.as_ref().unwrap();
+        let checked = crate::cmd::cam_access::report(&s, job, &job.setup.operations, true);
+        assert!(!checked.unmachined_features.iter().any(|f| f.kind == "countersink"), "{wide} {:?}", checked.unmachined_features);
+    }
+}

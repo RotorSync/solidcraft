@@ -2723,9 +2723,9 @@ fn a_job_with_a_sideways_groove_reports_it_by_name_area_and_depth() {
         &mut s,
         "cam.job.create",
         serde_json::json!({
-            "stock": [60.0, 40.0, 10.0],
+            "stock": [60.0, 40.0, 10.5],
             "part_offset": [0.0, 0.0, 0.0],
-            "face_allowance": 0.0,
+            "face_allowance": 0.5,
             "margin": 0.0,
             "material": "pvc",
             "tool_diameter": 3.175,
@@ -2759,9 +2759,9 @@ fn a_job_with_a_sideways_groove_reports_it_by_name_area_and_depth() {
         .and_then(|n| n.replace(',', "").parse().ok())
         .unwrap_or_else(|| panic!("the area leads the sentence: {why}"));
     assert!((area - 1200.0).abs() < 60.0, "the grooved area is 30 x 40 mm: {area}");
-    // **By depth.** The groove's floor is 6.00 mm under the stock top — the number a person checks
+    // **By depth.** The groove's floor is 6.50 mm under the stock top — the number a person checks
     // with a rule against the spot face.
-    assert!(why.contains("6.00 mm below the stock top"), "the depth it sits at: {why}");
+    assert!(why.contains("6.50 mm below the stock top"), "the depth it sits at: {why}");
     // It is a warning, never a silent pass and never a refusal: no 3-axis program can take it off,
     // so the post is not blocked over it — but the operator hears about it.
     assert_eq!(f["severity"], "warning", "the finding is listed, not shouted over: {f}");
@@ -2804,9 +2804,9 @@ fn a_job_with_a_reentrant_shelf_reports_it_by_name_area_and_depth() {
         &mut s,
         "cam.job.create",
         serde_json::json!({
-            "stock": [40.0, 40.0, 10.0],
+            "stock": [40.0, 40.0, 10.5],
             "part_offset": [0.0, 0.0, 0.0],
-            "face_allowance": 0.0,
+            "face_allowance": 0.5,
             "margin": 0.0,
             "material": "pvc",
             "tool_diameter": 3.175,
@@ -2836,7 +2836,7 @@ fn a_job_with_a_reentrant_shelf_reports_it_by_name_area_and_depth() {
         .unwrap_or_else(|| panic!("the area leads the sentence: {why}"));
     assert!((area - 1280.0).abs() < 64.0, "the shelf's underside is 32 x 40 mm: {area}");
     // The number a person checks with a rule against the part's top face: 4 mm down.
-    assert!(why.contains("4.00 mm below the stock top"), "the depth it sits at: {why}");
+    assert!(why.contains("4.50 mm below the stock top"), "the depth it sits at: {why}");
     assert_eq!(f["severity"], "warning", "no new refusal: nothing a 3-axis program can do about it: {f}");
     assert_ne!(reply["verdict"], "UNDERCUT", "and the post is not blocked: {reply}");
     let scan_line = reply["limits"]

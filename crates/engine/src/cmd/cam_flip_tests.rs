@@ -2282,3 +2282,6 @@ fn a_second_setups_engraving_keeps_its_own_declaration_when_the_first_setups_row
     assert_eq!(after["checked"]["gouge_cells"], before, "removing a side-A row does not change a side-B row's gouge count: {after}");
     assert_eq!(after["verdict"], b["verdict"], "nor its verdict: {after}");
 }
+
+#[path = "cam_wave12_tests.rs"]
+mod wave12;

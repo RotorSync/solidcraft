@@ -17,7 +17,7 @@ Rotates across 11 distinct production geometries stored in `--models-dir`:
 Usage:
   python3 scripts/cam_real_model_regression.py                  # rotate: run next 1 model
   python3 scripts/cam_real_model_regression.py --count 2        # rotate: run next 2 models
-  python3 scripts/cam_real_model_regression.py --all            # run all 11 models
+  python3 scripts/cam_real_model_regression.py --all            # run all 12 models
   python3 scripts/cam_real_model_regression.py --model cover-lid --model pw10-plug
 """
 from __future__ import annotations
@@ -43,6 +43,7 @@ MODELS_ORDER = [
     "head-nest",
     "floating-housing",
     "spindle",
+    "hh-hts-05",
 ]
 
 TOOLS = [
@@ -283,7 +284,83 @@ def step_body_name(cli: str, step_path: pathlib.Path, timeout: int) -> str:
     return bodies[0]
 
 
+def run_hh_hts_05(cli: str, models_dir: pathlib.Path, timeout: int) -> dict:
+    path = models_dir / "hh-hts-05.step"
+    body = step_body_name(cli, path, timeout)
+    # A flat-bottom lettering recess requires a small flat cutter, including
+    # the web around the centre of the zero. The chamfer mill cuts the bevels.
+    micro = dict(TOOLS[2], number=4, name="Lettering flat 0.10", diameter=0.10,
+                 flute_length=0.4, stepdown=0.0125, stepover=0.035, feed=40, plunge=10)
+
+    def step(command, **params):
+        return {"command": command, "params": params}
+
+    steps = [step("file.new"), step("file.insert_step", path=str(path)),
+             step("select.set", items=[{"type": "body", "name": body}]),
+             step("cam.job.create", machine="carvera_c1", material="aluminum_6061",
+                  stock=[40, 28, 2], face_allowance=0, tools=TOOLS + [micro]),
+             step("cam.plan", setup=0),
+             step("cam.plan", scope="part", flip={"mode": "auto", "axis": "x"}),
+             step("cam.plan.accept"), step("cam.verify", setup="a"), step("cam.verify")]
+    with tempfile.TemporaryDirectory() as tmp:
+        files = [pathlib.Path(tmp) / f"hh-{side}.nc" for side in "ab"]
+        for side, dest in zip("ab", files):
+            steps.append(step("cam.gcode.export", setup=side, path=str(dest)))
+        steps.append(step("cam.setup.sheet"))
+        results, dt, _ = run_cli(cli, steps, timeout)
+        one, part, accepted, side_a, verify, *posts = results[4:-1]
+        zero = results[-1]["sheet"]["second"]["zero"].lower()
+        if "flip 180 degrees about x" not in zero or "re-zero" not in zero:
+            raise AssertionError("missing Side B setup sheet instructions")
+        for partial in [one, side_a]:
+            if (partial.get("flip_required") is not True or partial.get("required_setups") != 2
+                    or partial.get("part_complete") is not False or not partial["unmachined_features"]):
+                raise AssertionError("single side reported as complete or missing flip warning")
+        info = assert_no_safety_failures("hh-hts-05", verify)
+        assert_no_safety_failures("hh-hts-05 A", side_a)
+        features = verify["required_features"]
+        if not (part["flip_required"] and part["required_setups"] == part["planned_setups"] == 2
+                and part["hold"]["status"] == "held" and not part["hold"].get("first_unheld")
+                and "setup a's cut stock" in part["stock_from"]):
+            raise AssertionError("preview did not retain and turn the Side A stock")
+        mouths = sorted((f["side"], round(f["diameter_mm"], 3), round(f["depth_mm"], 3))
+                        for f in features if f["kind"] == "countersink")
+        if mouths != [("SideA", 2.1, 0.25), ("SideA", 9.8, 0.2),
+                      ("SideB", 4.0, 0.9), ("SideB", 4.0, 0.9)]:
+            raise AssertionError(f"missing or duplicated conical features: {mouths}")
+        bevels = sorted((f["side"], round(f["depth_mm"], 3)) for f in features
+                        if f["kind"] == "perimeter_bevel")
+        if bevels != [("SideA", 0.2), ("SideB", 0.2)]:
+            raise AssertionError(f"incorrect perimeter bevels: {bevels}")
+        glyphs = [f for f in features if f["kind"] == "shallow_recess" and f["side"] == "SideB"]
+        if (len(glyphs) != 9 or sum(f["islands"] for f in glyphs) != 1
+                or any(abs(f["depth_mm"] - 0.1) > 1e-5 for f in glyphs)):
+            raise AssertionError(f"bad lettering floors: {glyphs}")
+        if (verify["planned_setups"] != 2 or not verify["part_complete"] or verify["unmachined_features"]
+                or verify["verdict"] != "OK" or verify["failures"]):
+            raise AssertionError(f"incomplete bracket: {info}, {verify['unmachined_features']}")
+        a, b = [[o for o in part["ops"] if o["setup"] == i] for i in (0, 1)]
+        if (not a or not b or any(o["kind"] == "contour" for o in a)
+                or sum(o["kind"] == "bore" for o in a) != 3
+                or {o["face"] for o in b if o["kind"] == "pocket"} != {f["face"] for f in glyphs}
+                or any(o["kind"] == "bore" for o in b) or b[-1]["kind"] != "contour"
+                or len(accepted["accepted"]) != len(a) + len(b)):
+            raise AssertionError("unexpected release, rejected operations or repeated through cut")
+        for side, post, dest in zip("ab", posts, files):
+            rb = post["readback"]
+            if not (dest.stat().st_size and post["written"] and rb["round_trip"]
+                    and rb["same_findings"] and not rb["faults"] and rb["moves"]):
+                raise AssertionError(f"bad readback on {side}: {rb}")
+        if ("flip 180 degrees about x" not in files[1].read_text().lower()
+                or "flip 180 degrees about x" in files[0].read_text().lower()):
+            raise AssertionError("missing flip instructions")
+    return dict(wall_s=round(dt, 2), side_a=len(a), side_b=len(b), glyphs=len(glyphs),
+                readback_moves=[p["readback"]["moves"] for p in posts], **info)
+
+
 def run_model(name: str, cli: str, models_dir: pathlib.Path, timeout: int) -> dict:
+    if name == "hh-hts-05":
+        return run_hh_hts_05(cli, models_dir, timeout)
     if name == "pw10-plug":
         return run_pw10_plug(cli, models_dir, timeout)
     if name == "cover-lid":

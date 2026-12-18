@@ -133,6 +133,8 @@ use crate::schema::{output_schema_for, TypedContract};
 use crate::tool_library::{library, LibraryTool, ToolKind};
 use crate::{EngineError, Result, Session};
 
+mod plate;
+
 const PLAN_CONTRACT: TypedContract<CamPlanParams> = TypedContract::new();
 const SET_CONTRACT: TypedContract<CamPlanSetParams> = TypedContract::new();
 const ACCEPT_CONTRACT: TypedContract<CamPlanAcceptParams> = TypedContract::new();
@@ -781,7 +783,9 @@ fn take_target(
         // the mouth the drawing states, so the material the rows after this one measure against is
         // that mouth at that depth — the same reading `cam.verify` takes of the row's own groove.
         Target::Engrave { loops, depth, .. } => {
-            if let Some(region) = region_of_loops(&job.loops, loops) {
+            if !motion.is_empty() {
+                stock.cut_operation(motion, tool_diameter / 2., tool_tip);
+            } else if let Some(region) = region_of_loops(&job.loops, loops) {
                 stock.cut_region(&region, *depth);
             }
         }
@@ -1739,6 +1743,8 @@ pub struct RackTool {
 /// A proposal: the plan for one job as it stood when it was made.
 #[derive(Clone, Debug)]
 pub struct Plan {
+    pub access: crate::schema::cam_plan::AccessReport,
+    coordinated: Option<Box<CamJob>>,
     /// The plan's own fingerprint (the parameters it was asked for, and the job it was worked out
     /// against). A panel polls `cam.plan` every frame; a plan whose fingerprint still matches is
     /// the answer, not a reason to plan again.
@@ -1885,7 +1891,11 @@ fn plan_state(s: &mut Session, p: &Value) -> Result<Value> {
         let view = plan.view();
         return to_value(view);
     }
-    let plan = build(s, &q, CMD)?;
+    let plan = match q.scope.as_deref().unwrap_or("setup") {
+        "part" => coordinated(s, &q, CMD)?,
+        "setup" if q.flip.is_none() => build(s, &q, CMD)?,
+        _ => return Err(bad(CMD, "scope must be setup or part; flip options require scope part")),
+    };
     let view = plan.view();
     s.cam_plan = Some(plan);
     to_value(view)
@@ -1970,6 +1980,9 @@ fn no_standing_wall(id: &str, op: &str, target: &Target) -> String {
 fn plan_set(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "cam.plan.set";
     let q: CamPlanSetParams = parse(CMD, p)?;
+    if s.cam_plan.as_ref().is_some_and(|p| p.coordinated.is_some()) {
+        return Err(bad(CMD, "replan both sides after changing tools, or edit one setup at a time"));
+    }
     ensure_cam(s)?;
     let Some(job) = s.cam.as_ref() else {
         return Err(bad(CMD, "there is no CAM job: run `cam.plan` first, or `cam.job.create` and then `cam.plan`"));
@@ -2836,6 +2849,25 @@ fn plan_accept(s: &mut Session, p: &Value) -> Result<Value> {
             "there is no CAM job to take operations into: run `cam.plan`, which creates one when it is given a face and a material",
         ));
     };
+    if let Some(staged) = plan.coordinated {
+        if q.ids.as_ref().is_some_and(|ids| !ids.is_empty()) {
+            return Err(bad(CMD, "accept both sides together or plan with scope setup"));
+        }
+        let accepted = plan.ops.iter().filter(|o| o.state == "proposed").map(|o| o.spec.id.clone()).collect();
+        let machine = crate::cmd::machine::active(s)?;
+        s.cam = Some(*staged);
+        s.cam_plan = None;
+        job_changed(s);
+        write_setup(s);
+        return to_value(CamPlanAcceptResult {
+            job: s.cam.as_ref().map(CamJobView::of),
+            machine,
+            restore_error: s.cam_restore_error.clone(),
+            accepted,
+            remaining: Vec::new(),
+            notes: plan.access.flip_instructions.into_iter().collect(),
+        });
+    }
     let wanted: Vec<String> = match &q.ids {
         Some(list) if !list.is_empty() => list.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
         _ => plan.ops.iter().filter(|o| o.state == "proposed").map(|o| o.spec.id.clone()).collect(),
@@ -2983,6 +3015,15 @@ fn plan_accept(s: &mut Session, p: &Value) -> Result<Value> {
             spec.depth.unwrap_or(0.0),
             spec.reason
         ));
+    }
+    if release_policy(&rebuilt, site) == ReleasePolicy::RetainForNextSetup {
+        // Check the complete, rebuilt sweep including manual rows, regardless
+        // of cutter type or which subset the caller accepted.
+        let carried = start_stock(s, &rebuilt, site + 1, CMD)?;
+        let attachment = crate::cmd::cam::job::job_stock_attachment(s, &rebuilt, site + 1, &carried);
+        if attachment.blocks_followup() {
+            return Err(bad(CMD, format!("cannot retain this part for Side B: {attachment:?}")));
+        }
     }
     drop(staged);
     let prev_cam_for_rollback = s.cam.replace(rebuilt);
@@ -3627,15 +3668,20 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
                 } else {
                     format!("cannot establish prior cutter sweeps: {msg}")
                 };
-                pass.skipped.push(PlanSkip {
-                    feature: "auto-deburr".to_string(),
-                    why,
-                    ..PlanSkip::plain()
-                });
+                pass.skipped.push(PlanSkip { feature: "auto-deburr".to_string(), why, ..PlanSkip::plain() });
             }
         }
     }
-    if pass.ops.is_empty() {
+    let access = super::cam_access::report(
+        s,
+        job_id,
+        &job_id.setup.operations.iter().cloned().chain(pass.ops.iter().map(|op| op.spec.clone())).collect::<Vec<_>>(),
+        false,
+    );
+    if access.flip_required && site == 0 {
+        warnings.push("Side B is required. Keep the frame attached and registered until the reverse features are cut.".into());
+    }
+    if pass.ops.is_empty() && !(access.flip_required && site == 0 && pass.skipped.is_empty()) {
         let why = if pass.skipped.is_empty() {
             "there is nothing on this face to cut".to_string()
         } else {
@@ -3675,6 +3721,9 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
             words: "this plan's part has no raster to measure a hold against, so nothing here says whether the part is attached: check the program by eye or re-plan from the body".to_string(),
         }
     });
+    if release_policy(job, site) == ReleasePolicy::RetainForNextSetup && hold.first_unheld.is_some() {
+        return Err(bad(cmd, format!("retain the blank for Side B: {}", hold.words)));
+    }
     if hold.status == "cannot hold" {
         warnings.push(hold.words.clone());
     }
@@ -3683,6 +3732,8 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
     // because "already removed" has to name which earlier operation removed it.
     let waste = waste_view(job, site, &pass.ops, &pass.base_stock);
     Ok(Plan {
+        access,
+        coordinated: None,
         key: plan_key(q),
         job: job_fingerprint(s),
         body,
@@ -4472,6 +4523,7 @@ fn countersink_rows(
         }
     }
     let mut found: Vec<Countersink> = Vec::new();
+    let adjacency = body.body.edge_faces_and_points();
     for index in 0..job.loops.len() {
         let ordinal = index as u64 + 1;
         if std::env::var_os("SC_CSINK_PROBE").is_some() {
@@ -4491,7 +4543,7 @@ fn countersink_rows(
                 points.map_or(0, <[P2]>::len)
             );
         }
-        if !job.loops.is_hole(index) || job.loops.depth(index) > 1 {
+        if !job.loops.is_hole(index) {
             continue;
         }
         let Some(points) = job.loops.loop_at(index) else { continue };
@@ -4536,6 +4588,7 @@ fn countersink_rows(
         // the hole the countersink belongs to, and its radius is where the wall's own extent ends.
         let neck_r = faces
             .iter()
+            .filter(|f| adjacency.iter().any(|(ids, _)| ids.contains(&(face as u32)) && ids.contains(&(f.index as u32))))
             .filter_map(|f| match solidcraft_kernel::face_surface(&body.body, f.index) {
                 Some(solidcraft_kernel::FaceSurface::Cylinder { origin, axis, radius }) => {
                     if axis.vec().z.abs() < 0.999 || radius >= mouth_r - 1e-9 {
@@ -4899,7 +4952,8 @@ fn engrave_grooves(
         }
         let Some(points) = loops.loop_at(index) else { continue };
         let Some(centre) = loops.centroid(index) else { continue };
-        let inner = inner_radius(points, centre);
+        let Some(region) = region_of_loops(&job.loops, &[ordinal]) else { continue };
+        let inner = region.max_inscribed_point().map_or(0., |(_, r)| r);
         if !(inner > 1e-9) || !(2.0 * inner < narrowest - 1e-9) {
             continue;
         }
@@ -4912,7 +4966,6 @@ fn engrave_grooves(
         // there reads the part's own underside (2.00 mm) instead of the groove's floor (0.10 mm) —
         // which then stated a groove 0.14 mm wide and 2 mm deep, and priced a cut four times the
         // model's depth. `max_inscribed_point` is inside the band by construction.
-        let Some(region) = region_of_loops(&job.loops, &[ordinal]) else { continue };
         let Some(probe_at) = region.max_inscribed_point().map(|(at, _)| at) else { continue };
         let Some(floor) = surface.and_then(|s| feature_floor(s, job, probe_at, radius)) else { continue };
         let blank_depth = floor.depth;
@@ -5264,6 +5317,11 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
     // walks the part's up-facing faces; the refusal half is also in `skipped`. See `PlanLevel`.
     let mut levels: Vec<PlanLevel> = Vec::new();
 
+    if let Some(part) = part_body
+        && let Some(rows) = plate::rows(s, job, site, part, &mut stock, q, cmd)?
+    {
+        return Ok(Attempt { ops: rows, skipped, levels, wants, warnings, stock_size, stock_from, base_stock, held_stock });
+    }
     plan_stage(s, cmd, "the facing pass", ops.len())?;
     // --- 1. the facing pass -------------------------------------------------
     //
@@ -7280,6 +7338,17 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                 Some(t) => (t.count, t.width, t.height),
                 None => OUTLINE_TABS,
             };
+            // A tab measured from the blank bottom can land entirely in
+            // Side A's kerf. Keep the default ligament above that kerf.
+            // Explicit dimensions remain the operator's, subject to the hold check.
+            let height = if site == 1 && !job.is_rotary() && ordinal == 0 && q.outline.as_ref().and_then(|o| o.tabs.as_ref()).is_none() {
+                let kerf = job.setup.operations.iter()
+                    .filter(|o| o.setup == 0 && o.op == "contour" && o.region.as_ref().is_some_and(|r| r.silhouette))
+                    .filter_map(|o| o.depth).fold(0.0, f64::max);
+                height + (floor_depth - skin_mm + kerf - job.stock.size[2]).max(0.)
+            } else {
+                height
+            };
             let tabs = (count > 0).then_some(solidcraft_doc::cam::CamTabs {
                 count,
                 width,
@@ -7295,11 +7364,8 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
             // mid-program. Cap setup A's silhouette contour at 2.0 mm above the shallowest
             // underside of the part along the silhouette perimeter so a full 360-degree solid web
             // (>= 1.20 mm hold rule) stays intact throughout setup B until setup B releases it.
-            let has_later_setup = usize::from(site) + 1 < job.setup.placements.len();
-            if ordinal == 0
-                && has_later_setup
-                && let Some(part) = part_map.as_ref()
-            {
+            let has_later_setup = release_policy(job, site) == ReleasePolicy::RetainForNextSetup;
+            if has_later_setup && let Some(part) = part_map.as_ref() {
                 let inset = Region::new(vec![ring.clone()]).inflate(-1.0);
                 let mut highest_underside = f64::NEG_INFINITY;
                 for lp in inset.loops() {
@@ -7329,8 +7395,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
             // would sever the part from the chuck stub; furthermore, if earlier facing already
             // cleared down to `sampled`, cutting an outline contour at `sampled` is 100% pure air.
             let outline_top = stock.highest_surface_in(&Region::new(vec![ring.clone()]));
-            let skip_outline = job.is_rotary()
-                || sampled <= (-outline_top) + MIN_CUT_MM;
+            let skip_outline = job.is_rotary() || (has_later_setup && (ordinal != 0 || stock_bottom <= 2.0 + 1e-6)) || sampled <= (-outline_top) + MIN_CUT_MM;
             if !skip_outline {
             let probe = CamOperation {
                 id: format!("plan-{}-contour", ops.len() + 1),
@@ -7832,6 +7897,10 @@ fn propose_auto_deburr(
     // Pass 1: filter by closure, reachability, dihedral angle window, floor clearance, and inner room.
     let mut candidates: Vec<crate::cmd::cam_edges::CutEdge> = Vec::new();
     for e in found {
+        if plate::already_bevelled(job, site, &e) {
+            skipped.push(PlanSkip { feature: format!("edge {}", e.id), why: "the CAD bevel already machines this rim".into(), ..PlanSkip::plain() });
+            continue;
+        }
         if !e.closed {
             skipped.push(PlanSkip {
                 feature: format!("edge {} ({}, z={:.2} mm)", e.id, e.kind.as_str(), e.above),
@@ -10162,7 +10231,11 @@ fn blank_levels(
             );
         }
         if let Some(at) = level_at
-            && let Some(groove) = engraved.iter().find(|e| e.region.contains(at))
+            && let Some(groove) = engraved.iter().find(|e| {
+                e.region.contains(at)
+                    && face.region.difference(&e.region).is_ok_and(|r| r.area().abs() < 1e-6)
+                    && stock.highest_surface_in(&face.region) <= z + 1e-5
+            })
         {
             ledger.push(PlanLevel {
                 face: index,
@@ -12278,6 +12351,7 @@ impl Plan {
                 let slot = op.spec.tool.unwrap_or_default();
                 used.entry(slot).or_default().push(op.spec.id.clone());
                 CamPlanOpView {
+                    setup: op.spec.setup,
                     id: op.spec.id.clone(),
                     kind: op.spec.op.clone(),
                     reason: op.reason(self),
@@ -12422,6 +12496,7 @@ impl Plan {
             .collect();
         let est_seconds: f64 = self.ops.iter().filter(|o| o.state == "proposed").map(|o| o.est_seconds).sum();
         CamPlanResult {
+            access: self.access.clone(),
             body: self.body.clone(),
             setup: self.setup as u64,
             face: self.face as u64,
@@ -12571,6 +12646,7 @@ impl PlanOp {
                     "cleared to the wall in one pass".to_string()
                 }
             ),
+            Target::Engrave { loops, .. } if loops.is_empty() => self.advisory.clone().unwrap_or_default(),
             Target::Engrave { loops, area, width, depth } => format!(
                 "loop {} is a modelled groove — {:.3} mm across at the surface, {:.1} mm² of it — so no mill in the rack \
                  can stand in it, and a cone follows the loop's own line instead: {tool} cuts a {:.3} mm groove {:.3} mm \
@@ -17174,4 +17250,101 @@ mod cam_wave3 {
         job.setup.rotary.as_mut().unwrap().tailstock = true;
         assert!(!cantilever_job(job));
     }
+}
+
+/// A part preview executes the same staging, rebuilding and settlement as two
+/// sequential accepts. Only the completed job is exchanged with the live job.
+struct PlanningContext {
+    session: Session,
+}
+
+impl PlanningContext {
+    fn stage(&mut self, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> {
+        let plan = build(&mut self.session, q, cmd)?;
+        if plan.ops.iter().any(|o| o.state == "proposed") {
+            self.session.cam_plan = Some(plan.clone());
+            plan_accept(&mut self.session, &json!({}))?;
+            let staged = self.session.cam.as_ref().ok_or_else(|| bad(cmd, "missing staged job"))?;
+            for op in plan.ops.iter().filter(|o| o.state == "proposed") {
+                if !staged.operations.iter().any(|o| o.id == op.spec.id) {
+                    return Err(bad(cmd, format!("{} was declined during staging; correct the cut before planning the next side", op.spec.id)));
+                }
+            }
+        }
+        Ok(plan)
+    }
+}
+
+fn coordinated(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> {
+    if q.setup.is_some() {
+        return Err(bad(cmd, "scope part selects the setups; omit setup"));
+    }
+    let axis = q.flip.as_ref().and_then(|f| f.axis.as_deref()).unwrap_or("auto").to_ascii_lowercase();
+    let mode = q.flip.as_ref().and_then(|f| f.mode.as_deref()).unwrap_or("auto");
+    if !matches!(mode, "auto" | "required" | "always" | "never") || !matches!(axis.as_str(), "auto" | "x" | "y") {
+        return Err(bad(cmd, "flip mode must be auto, required, always or never and axis must be auto, x or y"));
+    }
+    let mut a = q.clone();
+    a.scope = None;
+    a.flip = None;
+    if s.cam.is_none() {
+        build(s, &a, cmd)?;
+    }
+    let mut job = s.cam.clone().ok_or_else(|| bad(cmd, "create a CAM job first"))?;
+    if job.is_rotary() {
+        return Err(bad(cmd, "scope part requires a flat job; plan rotary indices individually"));
+    }
+    let report = super::cam_access::report(s, &job, &job.setup.operations, false);
+    if mode == "never" && report.flip_required {
+        return Err(bad(cmd, "this part requires a flip; use scope setup to plan one side"));
+    }
+    if mode == "never" || (!report.flip_required && mode == "auto" && job.setup.setup_count() == 1) {
+        return build(s, q, cmd);
+    }
+    if job.setup.operations.iter().any(|op| op.setup == 1) {
+        return Err(bad(cmd, "remove Side B operations before replanning both sides"));
+    }
+    job.setup.placements.resize_with(2, Default::default);
+    let b = &mut job.setup.placements[1];
+    b.flip = true;
+    if axis != "auto" {
+        b.flip_axis = axis;
+    }
+    let mut ctx = PlanningContext { session: s.scratch() };
+    ctx.session.cam = Some(job);
+    write_setup(&mut ctx.session);
+    a.setup = Some(0);
+    let mut result = ctx.stage(&a, cmd)?;
+    a.setup = Some(1);
+    a.face = None;
+    let second = ctx.stage(&a, cmd)?;
+    let staged = ctx.session.cam.take().ok_or_else(|| bad(cmd, "missing staged job"))?;
+    result.key = plan_key(q);
+    result.job = job_fingerprint(s);
+    result.access = super::cam_access::report(s, &staged, &staged.setup.operations, false);
+    result.stock_from = format!("Side A: {}. Side B: {}", result.stock_from, second.stock_from);
+    result.order.before.extend(second.order.before);
+    result.order.after.extend(second.order.after);
+    result.order.changes_before += second.order.changes_before;
+    result.order.changes_after += second.order.changes_after;
+    result.order.moved |= second.order.moved;
+    result.order.words = format!("Side A: {} Side B: {}", result.order.words, second.order.words);
+    result.loading.extend(second.loading);
+    result.ops.extend(second.ops);
+    result.levels.extend(second.levels);
+    result.skipped.extend(second.skipped);
+    result.warnings.extend(second.warnings);
+    result.prefix = None;
+    result.coordinated = Some(Box::new(staged));
+    Ok(result)
+}
+
+#[derive(PartialEq, Eq)]
+enum ReleasePolicy {
+    RetainForNextSetup,
+    Final,
+}
+
+fn release_policy(job: &CamJob, site: u8) -> ReleasePolicy {
+    if !job.is_rotary() && usize::from(site) + 1 < job.setup.setup_count() { ReleasePolicy::RetainForNextSetup } else { ReleasePolicy::Final }
 }

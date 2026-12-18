@@ -1220,6 +1220,9 @@ pub struct Session {
     /// `force` past a failed `cam.verify`, this is the check's verdict, its failure count and the
     /// failures themselves, and the setup sheet prints them beside the program it describes.
     pub cam_post_override: Option<crate::schema::cam::CamPostCheckView>,
+    /// Markers from the actual cutting files. Header comments can wrap to
+    /// several lines and the two sides may have different verification notes.
+    pub(crate) cam_post_resume: [Option<Vec<crate::cmd::cam::ResumePoint>>; 2],
     /// How the Manufacture viewport draws the simulated stock ([`cmd::cam::StockRender`]):
     /// the depth-buffered GPU path by default, the painter's flat quads when `cam.render` asks
     /// for them. View state: not part of the design, and the GPU path is only a request.
@@ -1794,6 +1797,7 @@ impl Session {
             cam_sim: None,
             cam_air: None,
             cam_post_override: None,
+            cam_post_resume: Default::default(),
             cam_plan: None,
             cam_render: cmd::cam::StockRender::default(),
             cam_view: cmd::cam::CamViewFlags::default(),
@@ -4136,6 +4140,7 @@ impl Session {
                     self.cam_sim = None;
                     self.cam_air = None;
                     self.cam_post_override = None;
+                    self.cam_post_resume = Default::default();
                 }
                 Err(e)
             }
@@ -4485,6 +4490,7 @@ impl Session {
             cam_sim: None,
             cam_air: None,
             cam_post_override: None,
+            cam_post_resume: Default::default(),
             cam_plan: None,
             cam_render: self.cam_render,
             cam_view: self.cam_view.clone(),

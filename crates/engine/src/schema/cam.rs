@@ -3623,6 +3623,8 @@ pub struct CamVerifyCounts {
 /// What `cam.verify` returns: the program's verdict and what it found.
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct CamVerifyResult {
+    #[serde(flatten)]
+    pub access: super::cam_plan::AccessReport,
     /// Estimated lateral bending at the worst engaged window per operation, independent of limit.
     pub flex: CamFlex,
     /// The worst **failure**, upper-cased: `GOUGE`, `MISSED_MATERIAL`, `COLLISION`,

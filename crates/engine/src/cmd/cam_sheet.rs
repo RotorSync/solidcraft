@@ -101,6 +101,15 @@ fn setup_sheet(s: &mut Session, p: &Value) -> Result<Value> {
     // the page is exactly what it always was — except for a program that was posted over a
     // failure, whose override is a fact about the file and is on the page either way.
     let mut sheet = sheet;
+    // A posted page uses its own file's markers even after the other side
+    // has been exported. Until a file exists, use the preview above.
+    let page = setup.unwrap_or(0);
+    if let Some(Some(points)) = s.cam_post_resume.get(usize::from(page)) {
+        (sheet.resume, sheet.resume_note) = resume_rows(points, page);
+    }
+    if let (Some(side), Some(points)) = (&mut sheet.second, &s.cam_post_resume[1]) {
+        side.resume = resume_rows(points, 1).0;
+    }
     // **What each program's cutting spends in air.** Measured here, where the session can build
     // the block each setup starts from, and put on the page rather than left to a caller: the
     // operator who prints this sheet is the one who pays for the waste.
@@ -302,7 +311,7 @@ pub fn sheet_of(
             flip: fold
                 .as_ref()
                 .map_or_else(|| "the blank is turned over".to_string(), |f| f.sheet_words()),
-            zero: zero_corner_words,
+            zero: format!("{} {}", zero_corner_words, super::cam_access::instructions(job)),
             z_note: format!(
                 "BY HAND, on the machine: touch Z0 on the new top face — the face that was on the plate. It stands at the \
                  same machine Z as the first side's top face (the same blank on the same plate), so the numbers should \
@@ -1284,6 +1293,10 @@ fn resume_views(
     provenance: Option<&cam_post::Provenance>,
 ) -> (Vec<CamSheetResumeView>, String) {
     let points = crate::cmd::cam::resume_points(job, setup, air, notes, provenance);
+    resume_rows(&points, setup)
+}
+
+fn resume_rows(points: &[crate::cmd::cam::ResumePoint], setup: u8) -> (Vec<CamSheetResumeView>, String) {
     if points.is_empty() {
         return (
             Vec::new(),

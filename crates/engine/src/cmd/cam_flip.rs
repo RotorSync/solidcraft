@@ -559,7 +559,7 @@ pub(crate) fn fold_words_of(job: &crate::cmd::cam::CamJob, index: usize) -> Opti
     // The blank's centre as **side A** clamped it: a blank turned about its own mid-line lands on
     // its own footprint, so the line is the same for both sides.
     let clamped = job.setup.placement(0).blank_xy.unwrap_or(job.blank.centre);
-    let centre = placement.blank_xy.unwrap_or(clamped);
+    let centre = if placement.flip && placement.pins.is_some() { clamped } else { placement.blank_xy.unwrap_or(clamped) };
     // Both spellings resolve here: an id off the plate's table, or two positions the operator
     // measured. A placement that names a hole this plate lacks reads as the clamp route, which is
     // what `cam.job` refuses to store in the first place.
@@ -1249,7 +1249,7 @@ fn judge_sites(a: &Site, b: &Site, j: &Judge) -> Verdict {
 /// the blank is actually clamped at (`at_centre`) rather than assumed good. The points are snapped
 /// to a tenth of a millimetre **before** they are judged, so the number the advice prints is the
 /// number the arithmetic used — an operator who types it back gets the same flip.
-fn defined_candidate(centre: [f64; 2], j: &Judge) -> Option<([Site; 2], Verdict)> {
+fn defined_candidate(centre: [f64; 2], j: &Judge, mirrors_y: bool) -> Option<([Site; 2], Verdict)> {
     let (hx, hy) = (j.blank[0] / 2.0 - j.wall, j.blank[1] / 2.0 - j.wall);
     // The hole needs its wall on both axes, and the corner it goes in needs to clear the cutter.
     if hx <= 0.0 || hy <= 0.0 || hx.hypot(hy) <= j.clearance + 1e-9 {
@@ -1263,48 +1263,52 @@ fn defined_candidate(centre: [f64; 2], j: &Judge) -> Option<([Site; 2], Verdict)
         let d = v - c;
         c + (d.abs() * 10.0).floor() / 10.0 * d.signum()
     };
-    let corners_at: [[f64; 2]; 4] = [
-        [centre[0] - hx, centre[1] - hy],
-        [centre[0] + hx, centre[1] - hy],
-        [centre[0] + hx, centre[1] + hy],
-        [centre[0] - hx, centre[1] + hy],
-    ];
-    let points: Vec<[f64; 2]> = corners_at.iter().map(|p| [snap_to(p[0], centre[0]), snap_to(p[1], centre[1])]).collect();
+    // Try axis-parallel chords, starting at the midline and moving
+    // towards either edge. at_centre checks both footprints and cutter clearance.
+    let mut candidates = Vec::new();
+    for scale in [0., 0.5, -0.5, 0.75, -0.75, 1., -1.] {
+        let site = |sign: f64| {
+            let (x, y) = if mirrors_y { (sign * hx, scale * hy) } else { (scale * hx, sign * hy) };
+            [snap_to(centre[0] + x, centre[0]), snap_to(centre[1] + y, centre[1])]
+        };
+        candidates.push([site(-1.), site(1.)]);
+    }
     let mut best: Option<([Site; 2], Verdict, f64)> = None;
-    for (i, pa) in points.iter().enumerate() {
-        for pb in points.iter().skip(i + 1) {
-            let sites = [Site::of_point(*pa), Site::of_point(*pb)];
-            let axis = FlipAxis::through(*pa, *pb);
-            let span = axis.span();
-            if span < j.min_span - 1e-9 {
-                continue;
-            }
-            let Ok(wall) = at_centre(axis, centre, j) else { continue };
-            let thin = wall_sentences(wall, centre, j, &sites[0], &sites[1]);
-            if j.strict && !thin.is_empty() {
-                continue;
-            }
-            // The sweep's own count is what says whether this is a one-off or a pair that would
-            // work at other centres too; it is reported, so the advice can say so.
-            let placements = sweep(axis, j).count;
-            let why = format!(
-                "accepted: the blank stays at ({:.1}, {:.1}) mm and the line through `{}` and `{}` runs corner to corner through it, so the {:.1} × {:.1} mm blank lands on its own footprint — {placements} blank centre(s) hold this pair",
-                centre[0], centre[1], sites[0].label, sites[1].label, j.blank[0], j.blank[1]
-            );
-            let v = Verdict {
-                accepted: true,
-                blank_xy: Some(centre),
-                flipped_xy: Some(axis.reflect(centre)),
-                placements,
-                wall: Some(wall),
-                wall_xy: Some(centre),
-                why,
-                problems: Vec::new(),
-                warnings: thin,
-            };
-            if best.as_ref().is_none_or(|(_, _, s)| span > *s) {
-                best = Some(([sites[0].clone(), sites[1].clone()], v, span));
-            }
+    for [pa, pb] in &candidates {
+        if !pin_axis_matches(*pa, *pb, mirrors_y) {
+            continue;
+        }
+        let sites = [Site::of_point(*pa), Site::of_point(*pb)];
+        let axis = FlipAxis::through(*pa, *pb);
+        let span = axis.span();
+        if span < j.min_span - 1e-9 {
+            continue;
+        }
+        let Ok(wall) = at_centre(axis, centre, j) else { continue };
+        let thin = wall_sentences(wall, centre, j, &sites[0], &sites[1]);
+        if j.strict && !thin.is_empty() {
+            continue;
+        }
+        // The sweep's own count is what says whether this is a one-off or a pair that would
+        // work at other centres too; it is reported, so the advice can say so.
+        let placements = sweep(axis, j).count;
+        let why = format!(
+            "accepted: the blank stays at ({:.1}, {:.1}) mm and the line through `{}` and `{}` agrees with the machining axis of the {:.1} × {:.1} mm blank — {placements} blank centre(s) hold this pair",
+            centre[0], centre[1], sites[0].label, sites[1].label, j.blank[0], j.blank[1]
+        );
+        let v = Verdict {
+            accepted: true,
+            blank_xy: Some(centre),
+            flipped_xy: Some(axis.reflect(centre)),
+            placements,
+            wall: Some(wall),
+            wall_xy: Some(centre),
+            why,
+            problems: Vec::new(),
+            warnings: thin,
+        };
+        if best.as_ref().is_none_or(|(_, _, s)| span > *s) {
+            best = Some(([sites[0].clone(), sites[1].clone()], v, span));
         }
     }
     best.map(|(s, v, _)| (s, v))
@@ -1701,6 +1705,21 @@ fn plan(s: &mut Session, p: &Value) -> Result<Value> {
     pairs.sort_by(|x, y| {
         y.accepted
             .cmp(&x.accepted)
+            .then_with(|| {
+                let compatible = |p: &CamFlipPairView| {
+                    let angle = p.angle_deg.rem_euclid(180.);
+                    let horizontal = angle.min(180. - angle) < 1e-6;
+                    let vertical = (angle - 90.).abs() < 1e-6;
+                    if job.is_none() && q.flip_axis.is_none() {
+                        horizontal || vertical
+                    } else if inputs.mirrors_y {
+                        horizontal
+                    } else {
+                        vertical
+                    }
+                };
+                compatible(y).cmp(&compatible(x))
+            })
             .then(y.placements.cmp(&x.placements))
             .then(y.span.total_cmp(&x.span))
             .then(x.pins[0].cmp(&y.pins[0]))
@@ -1711,7 +1730,15 @@ fn plan(s: &mut Session, p: &Value) -> Result<Value> {
     if q.pins.is_none() {
         chosen = pairs
             .iter()
-            .find(|p| p.accepted)
+            .find(|p| {
+                // The pair table still answers the physical plate sweep. Only
+                // recommend a pair the stock transform can actually represent.
+                let Some(a) = site_of_label(&p.pins[0], &inputs.holes) else { return false };
+                let Some(b) = site_of_label(&p.pins[1], &inputs.holes) else { return false };
+                p.accepted
+                    && (pin_axis_matches(a.at, b.at, inputs.mirrors_y)
+                        || (job.is_none() && q.flip_axis.is_none() && pin_axis_matches(a.at, b.at, !inputs.mirrors_y)))
+            })
             .and_then(|p| p.blank_xy.map(|c| (p.pins[0].clone(), p.pins[1].clone(), c)));
         chosen_sites = chosen.as_ref().and_then(|(a, b, _)| Some([site_of_label(a, &inputs.holes)?, site_of_label(b, &inputs.holes)?]));
     }
@@ -1726,7 +1753,10 @@ fn plan(s: &mut Session, p: &Value) -> Result<Value> {
     // limit any more: two positions in the blank's corner waste are, and the operator drills those
     // into a carrier, a sub-plate or a spoilboard and declares them.
     let defined_pair: Option<([Site; 2], Verdict)> = if q.pins.is_none() && accepted == 0 {
-        clamp_centre.and_then(|centre| defined_candidate(centre, &inputs.judge()))
+        clamp_centre.and_then(|centre| {
+            defined_candidate(centre, &inputs.judge(), inputs.mirrors_y)
+                .or_else(|| if job.is_none() && q.flip_axis.is_none() { defined_candidate(centre, &inputs.judge(), !inputs.mirrors_y) } else { None })
+        })
     } else {
         None
     };
@@ -1899,7 +1929,7 @@ fn plan(s: &mut Session, p: &Value) -> Result<Value> {
             .blank_xy
             .map(|c| registration_of(FlipAxis::through(sa.at, sb.at), c, &inputs.judge()));
         advice.push(format!(
-            "no pair of the plate's holes holds this {:.1} × {:.1} mm blank, but two positions you drill do: `{}` and `{}`, {:.1} mm in from two edges of the blank whose centre is ({:.1}, {:.1}) — {:.1} mm apart, each keeping {wall:.1} mm of blank around it and clear of the {:.1} mm cut area — so the fold lands the blank on its own footprint",
+            "no pair of the plate's holes holds this {:.1} × {:.1} mm blank, but two positions you drill do: `{}` and `{}`, {:.1} mm in from two edges of the blank whose centre is ({:.1}, {:.1}) — {:.1} mm apart, each keeping {wall:.1} mm of blank around it and clear of the {:.1} mm cut area — both placements fit on the plate",
             blank[0],
             blank[1],
             sa.label,
@@ -1913,8 +1943,9 @@ fn plan(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(r) = registrations {
             advice.push(r.sentence);
         }
+        let axis = if pin_axis_matches(sa.at, sb.at, true) { "x" } else { "y" };
         advice.push(format!(
-            "declare it and the flip is registered: `placements: [{{}}, {{flip: true, pins: [{{\"x\": {:.1}, \"y\": {:.1}}}, {{\"x\": {:.1}, \"y\": {:.1}}}]}}]` — {}",
+            "declare it and the flip is registered: `placements: [{{}}, {{flip: true, pins: [{{\"x\": {:.1}, \"y\": {:.1}}}, {{\"x\": {:.1}, \"y\": {:.1}}}], flip_axis: \"{axis}\"}}]` — {}",
             sa.at[0],
             sa.at[1],
             sb.at[0],
@@ -2333,7 +2364,7 @@ pub(crate) fn setup_views(job: &crate::cmd::cam::CamJob) -> Vec<CamSetupView> {
     let a_corners = corners(clamped, size);
     for index in 0..setup.setup_count() {
         let placement = setup.placement(index);
-        let centre = placement.blank_xy.unwrap_or(clamped);
+        let centre = if placement.flip && placement.pins.is_some() { clamped } else { placement.blank_xy.unwrap_or(clamped) };
         // **Both spellings resolve here.** An id off the plate's table and a position the operator
         // measured become the same two points, so everything below — the corners, the wall, the
         // sentences, the zero — reads one kind of thing. A placement that names a hole this plate
@@ -2581,3 +2612,14 @@ mod tests;
 #[path = "cam_fold_words_tests.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::float_cmp)]
 mod fold_words_tests;
+
+pub(crate) fn pin_axis_matches(a: [f64; 2], b: [f64; 2], mirrors_y: bool) -> bool {
+    let along = usize::from(!mirrors_y);
+    (a[along] - b[along]).abs() > 1e-6 && (a[1 - along] - b[1 - along]).abs() < 1e-6
+}
+#[test]
+fn wave12_pin_axis_matches_machining_mirror() {
+    assert!(pin_axis_matches([0., 0.], [2., 0.], true));
+    assert!(!pin_axis_matches([0., 0.], [2., 0.], false));
+    assert!(!pin_axis_matches([0., 0.], [2., 1.], true));
+}

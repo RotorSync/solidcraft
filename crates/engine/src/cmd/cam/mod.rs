@@ -1233,8 +1233,14 @@ impl CamJob {
                     .any(|kind| op.op.trim().eq_ignore_ascii_case(kind))
             })
             .filter_map(|op| op.cell)
+            .chain(self.micro_cell())
             .filter(|cell| cell.is_finite() && *cell > 0.0)
             .reduce(f64::min)
+    }
+
+    fn micro_cell(&self) -> Option<f64> {
+        self.tools.iter().filter(|t| t.tool.kind == cam_core::ToolType::Flat && t.tool.diameter <= DEFAULT_CELL_MM)
+            .map(|t| t.tool.radius()).filter(|r| *r > 0.).reduce(f64::min)
     }
 
     /// The tool an operation runs with: the one in `number`'s slot, or the job's first when the
@@ -2078,6 +2084,7 @@ use machinability::machinability_state;
 pub(crate) use machinability::refuse_degenerate_body;
 // The planner is a sibling module of `cam`, not a child: it reaches these two through the
 // crate rather than through `super`, so they are re-exported one step wider.
+pub(crate) use checks::ResumePoint;
 pub(super) use checks::*;
 pub(crate) use face::{face_refusal_reason, machinable_faces, operation_face};
 pub(crate) use job::{settle_rebuilt, start_stock};

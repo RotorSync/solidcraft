@@ -20,6 +20,10 @@ use crate::schema::cam::{CamFaceParam, CamJobView, CamToolParam};
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct CamPlanParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flip: Option<FlipParams>,
     /// Rough pocket strategy. Auto compares measured candidates.
     pub strategy: Option<String>,
     /// Entry mode for rough pockets.
@@ -293,6 +297,7 @@ pub struct CamPlanAcceptParams {
 /// One operation of the proposal.
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct CamPlanOpView {
+    pub setup: u8,
     /// The id the operation takes when it is accepted (`pocket-3`), and what `cam.plan.accept`
     /// names it by.
     pub id: String,
@@ -695,6 +700,8 @@ pub struct CamPlanLevelView {
 /// What `cam.plan` returns: the proposal, and nothing cut.
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct CamPlanResult {
+    #[serde(flatten)]
+    pub access: AccessReport,
     /// The body whose face was planned.
     pub body: String,
     /// Which setup the proposal is for: `0` is side A, `1` the blank turned over. Every row carries
@@ -1018,4 +1025,37 @@ pub struct CamOrderResult {
     /// The run order before and after, the tool changes each way, and why nothing moved when
     /// nothing did.
     pub order: CamPlanOrderView,
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct FlipParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axis: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AccessFeature {
+    pub side: String,
+    pub kind: String,
+    pub face: usize,
+    pub depth_mm: f64,
+    pub centre: Option<[f64; 2]>,
+    pub diameter_mm: Option<f64>,
+    pub islands: usize,
+    /// Slope measured from the machining plane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slope_deg: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AccessReport {
+    pub flip_required: bool,
+    pub required_setups: usize,
+    pub planned_setups: usize,
+    pub required_features: Vec<AccessFeature>,
+    pub unmachined_features: Vec<AccessFeature>,
+    pub part_complete: bool,
+    pub flip_instructions: Option<String>,
 }

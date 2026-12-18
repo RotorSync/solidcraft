@@ -16854,6 +16854,11 @@ fn carry_stock(job: &CamJob, previous: &StockModel, setup: u8, cmd: &'static str
             ),
         ));
     }
+    if let Some(sites) = crate::cmd::cam_flip::declared_sites(&job.machine, &placement)
+        && !crate::cmd::cam_flip::pin_axis_matches(sites[0].at, sites[1].at, placement.mirrors_y())
+    {
+        return Err(bad(cmd, "pin line must be parallel to the machining flip_axis"));
+    }
     if let Some(pins) = &placement.pins {
         let plate = &job.machine.bed.holes;
         match pins {
@@ -17577,6 +17582,7 @@ pub(crate) fn job_changed(s: &mut Session) {
     s.cam_sim = None;
     s.cam_air = None;
     s.cam_post_override = None;
+    s.cam_post_resume = Default::default();
 }
 
 /// The program changed under the plan that named its uncut features, so the names are spent.

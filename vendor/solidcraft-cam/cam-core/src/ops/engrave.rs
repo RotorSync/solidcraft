@@ -84,6 +84,16 @@ pub struct EngraveReport {
 
 /// Plan an engraving: every loop of the region, offset in by the flat at the point, at one depth.
 pub fn plan(req: &EngraveRequest<'_>) -> Result<EngraveReport> {
+    plan_at_z(req, 0.0)
+}
+
+/// Groove dimensions are local to the selected surface. Machine coordinates
+/// (including the first ramp and the bottom used for reach checks) are absolute.
+pub fn plan_at_z(req: &EngraveRequest<'_>, surface_z: f64) -> Result<EngraveReport> {
+    if !surface_z.is_finite() {
+        return Err(Error::config("engraving surface must be finite"));
+    }
+    let bottom = |depth: f64| surface_z - depth;
     let tool = req.tool;
     let settings = req.settings;
     if !tool.is_cone() {
@@ -191,8 +201,11 @@ pub fn plan(req: &EngraveRequest<'_>) -> Result<EngraveReport> {
             req.id
         )));
     }
-    check(&req.id, tool, &settings, -depth, Reach { clearance: 0.0, ..req.reach })?;
-    let levels = z_levels(-depth, settings.stepdown)?;
+    check(&req.id, tool, &settings, bottom(depth), Reach { clearance: 0.0, ..req.reach })?;
+    // Depth and width are local to the design face. The first ramp
+    // starts on whatever material still stands above that face.
+    let start_z = req.reach.surface.max(surface_z);
+    let levels: Vec<_> = z_levels(bottom(depth) - start_z, settings.stepdown)?.into_iter().map(|z| z + start_z).collect();
     let ramp = match req.entry {
         EntryMode::Plunge => false,
         EntryMode::Ramp => true,
@@ -222,7 +235,7 @@ pub fn plan(req: &EngraveRequest<'_>) -> Result<EngraveReport> {
     } else {
         inset.loops().to_vec()
     };
-    let mut b = PathBuilder::new(settings, -depth).with_arc_fitting(req.arcs);
+    let mut b = PathBuilder::new(settings, bottom(depth)).with_arc_fitting(req.arcs);
     b.retract()?;
     let mut cut = 0usize;
     let mut order: Vec<usize> = req.region.loop_order_from(None);
@@ -242,7 +255,7 @@ pub fn plan(req: &EngraveRequest<'_>) -> Result<EngraveReport> {
         let start = pts[0];
         let this_len: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
         b.hop_to(start)?;
-        let mut prev = 0.0_f64;
+        let mut prev = start_z;
         for z in &levels {
             if ramp && this_len > 1e-4 {
                 // Descend along this loop from `prev` to `*z`, capping ramp length to THIS loop's
@@ -360,6 +373,41 @@ mod tests {
         zs.dedup();
         assert_eq!(zs.len(), 1, "an engraving is one depth: {zs:?}");
         assert!((zs[0] + predicted).abs() < 1e-9, "{}", zs[0]);
+    }
+
+    #[test]
+    fn wave12_engrave_ramps_from_standing_stock() {
+        let tool = vbit();
+        let region = square(10.);
+        let mut req = over(&tool, &region);
+        req.depth = Some(0.1);
+        req.settings.stepdown = 0.1;
+        req.entry = EntryMode::Ramp;
+        req.reach.surface = -0.1;
+        let op = plan_at_z(&req, -0.4).expect("ramped groove").operation;
+        let mut ramps = Vec::new();
+        for pair in op.segments.windows(2) {
+            let a = pair[0].to();
+            let b = pair[1].to();
+            if b[2] < a[2] - 1e-8 && b[2] < -0.10000001 {
+                assert!((b[0] - a[0]).hypot(b[1] - a[1]) > 1e-8);
+                assert!(a[2] - b[2] <= 0.10000001);
+                ramps.push(a[2]);
+            }
+        }
+        assert!(ramps.len() >= 4 && (ramps[0] + 0.1).abs() < 1e-8);
+        assert!((op.min_z() + 0.5).abs() < 1e-8);
+    }
+
+    #[test]
+    fn wave12_engrave_respects_recessed_surface_z() {
+        let tool = vbit();
+        let region = square(10.0);
+        let mut request = over(&tool, &region);
+        request.depth = Some(0.1);
+        let report = plan_at_z(&request, -0.4).expect("recessed groove");
+        assert!((report.operation.min_z() + 0.5).abs() < 1e-9);
+        assert!((report.depth - 0.1).abs() < 1e-9);
     }
 
     #[test]

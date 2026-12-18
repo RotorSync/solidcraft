@@ -2334,7 +2334,7 @@ fn tool_radius_at_height(tool: &cam_core::Tool, dz: f64) -> f64 {
 
 /// Closest XY distance and interpolated Z from `pt` to a cutting segment (exact for both linear
 /// `Feed` and circular `Arc`, including vertical drill plunges).
-fn point_to_cut_seg_dist_and_z(pt: P2, from: [f64; 3], seg: &cam_core::model::Segment) -> Option<(f64, f64)> {
+pub(crate) fn point_to_cut_seg_dist_and_z(pt: P2, from: [f64; 3], seg: &cam_core::model::Segment) -> Option<(f64, f64)> {
     match seg {
         cam_core::model::Segment::Rapid { .. } => None,
         cam_core::model::Segment::Feed { to, .. } => {
@@ -3798,7 +3798,10 @@ pub(crate) fn part_under(s: &Session, job: &CamJob, setup: u8, cell_mm: Option<f
     // planned at (`CamOperation::cell`), and the target it follows is read at that cell; an
     // operation that states none gets the check's own default, which is every pass planned before
     // the control existed.
-    let cell = cell_mm.filter(|c| c.is_finite() && *c > 0.0).unwrap_or(DEFAULT_CELL_MM);
+    // A default cell can straddle both walls of a narrow glyph. Use the
+    // same micro-tool resolution here and in verification so a boundary
+    // sample cannot turn into a phantom island across the stroke.
+    let cell = cell_mm.filter(|c| c.is_finite() && *c > 0.0).unwrap_or_else(|| job.micro_cell().unwrap_or(DEFAULT_CELL_MM));
     // **One reading of the part per design state, setup and cell.** It is the same part for every
     // row of a plan, and it used to be tessellated again for each of them — the whole of a plan's
     // minutes on the operator's job. See [`super::PartTargets`].
@@ -6830,7 +6833,8 @@ pub(crate) fn plan_or_empty_rest(
                 req.reach =
                     Reach { surface: surf, clearance: wall_relief(job_tool), ..Reach::default() };
                 req.material = job.material.clone();
-                req.arcs = true;
+                // The arc fit tolerance can span a substantial fraction of a micro-tool.
+                req.arcs = job_tool.tool.diameter > 0.15;
                 req.radial_stock = stock_to_leave;
                 req.policy = policy;
                 // **The entry the operator asked for, not the one the planner would have picked.**
@@ -7662,7 +7666,7 @@ pub(crate) fn plan_or_empty_rest(
                 // The groove is the cutter's own: the shank runs down the middle of what it
                 // cuts, so there is no wall beside it for a shank to bear on.
                 req.reach = Reach { surface: highest_surface(stock, region), clearance: 0.0, ..Reach::default() };
-                match cam_core::ops::engrave::plan(&req) {
+                match cam_core::ops::engrave::plan_at_z(&req, face_z) {
                     Ok(r) => {
                         notes.push(format!(
                             "a {:.3} mm wide groove {:.3} mm deep: tool {} at a {} point, so the depth is \
