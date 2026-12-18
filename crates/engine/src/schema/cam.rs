@@ -839,6 +839,9 @@ pub struct CamToolpathSetParams {
     /// Reduce feed at concave wall turns unless the feed is pinned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corner_feed: Option<bool>,
+    /// Peel tight concave profile turns and roll tangentially around sharp convex vertices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corner_relief: Option<bool>,
     /// Prefer a straight outer wall away from tab transitions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smart_seam: Option<bool>,
@@ -1344,6 +1347,9 @@ pub struct CamAddParams {
     /// Reduce feed at concave wall turns unless the feed is pinned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corner_feed: Option<bool>,
+    /// Peel tight concave profile turns and roll tangentially around sharp convex vertices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corner_relief: Option<bool>,
     /// Prefer a straight outer wall away from tab transitions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smart_seam: Option<bool>,
@@ -2586,6 +2592,9 @@ pub struct CamOpView {
     /// Reduce feed at concave wall turns unless the feed is pinned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corner_feed: Option<bool>,
+    /// Peel tight concave profile turns and roll tangentially around sharp convex vertices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corner_relief: Option<bool>,
     /// Prefer a straight outer wall away from tab transitions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smart_seam: Option<bool>,

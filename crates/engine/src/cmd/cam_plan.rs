@@ -1267,6 +1267,7 @@ fn planned_op(kind: &str) -> CamOperation {
         op: kind.to_owned(),
         efficient_links: true,
         corner_feed: matches!(kind, "contour" | "pocket" | "rest"),
+        corner_relief: kind == "contour",
         smart_seam: kind == "contour",
         ..CamOperation::default()
     }
@@ -2908,6 +2909,19 @@ fn plan_accept(s: &mut Session, p: &Value) -> Result<Value> {
             ));
         }
     }
+    // Acceptance runs in plan order, regardless of the order of ids in the
+    // request. A partial batch may continue a chain from the live job, but
+    // never reprice an orphaned spring as a full-depth contour.
+    let mut previous = job.operations.last().map(|op| op.id.as_str());
+    for row in plan.ops.iter().filter(|row| wanted.contains(&row.spec.id)) {
+        if matches!(row.target, Target::Outline { .. })
+            && let Some(parent) = row.finishes.as_deref()
+            && previous != Some(parent)
+        {
+            return Err(bad(CMD, format!("Outline pass {} requires {} immediately before it. Accept the linked passes together.", row.spec.id, parent)));
+        }
+        previous = Some(&row.spec.id);
+    }
     // **A row that lets the part go is not taken into the job, by name.** The plan has always said
     // so — `hold.first_unheld` names the row and `hold.words` says every row after it cuts a part
     // that is no longer attached to the blank — and then `cam.plan.accept` took all of them anyway,
@@ -3526,6 +3540,28 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
     order.pinned = pinned;
     let planned_job = widened_rack.as_ref().unwrap_or(&plan);
     mitigate_finishes(s, planned_job, setup_body.as_ref(), &mut pass.ops, &pass.held_stock, &mut warnings, cmd);
+    // Mitigation can expand a single outline into three rows on the
+    // same cutter. Carry the new dependencies into the order and load sheet.
+    if order.after.len() < pass.ops.len() {
+        for child in &pass.ops {
+            if order.after.contains(&child.spec.id) {
+                continue;
+            }
+            if let Some(parent) = &child.spec.after {
+                for ids in [&mut order.before, &mut order.after] {
+                    if let Some(at) = ids.iter().position(|id| id == parent) {
+                        ids.insert(at + 1, child.spec.id.clone());
+                    }
+                }
+                for load in &mut loading {
+                    if load.cuts.contains(parent) {
+                        load.cuts.push(child.spec.id.clone());
+                    }
+                }
+            }
+        }
+        order.words = format!("{} operations, {} tool change(s), including wall finish and spring pass", pass.ops.len(), order.changes_after);
+    }
     let mut prefix = None;
     'deburr: {
         let Some(input) = &q.deburr else { break 'deburr };
@@ -3826,7 +3862,7 @@ fn mitigate_finishes(
     s: &Session,
     job: &CamJob,
     body: Option<&solidcraft_doc::ModelBody>,
-    ops: &mut [PlanOp],
+    ops: &mut Vec<PlanOp>,
     held: &StockModel,
     warnings: &mut Vec<String>,
     cmd: &'static str,
@@ -3855,7 +3891,11 @@ fn mitigate_finishes(
     };
     let Some(end) = ops.iter().rposition(|op| estimate(op).is_some_and(|(_, d)| modulus.is_some() || d > FLEX_LIMIT_MM)) else { return };
     let mut stock = held.clone();
-    for op in &mut ops[..=end] {
+    let mut reserved: std::collections::HashSet<_> = ops.iter().map(|o| o.spec.id.clone())
+        .chain(job.setup.operations.iter().map(|o| o.id.clone())).collect();
+    let mut extras = Vec::new();
+    let only_outline = ops.iter().filter(|op| matches!(op.target, Target::Outline { .. })).count() == 1;
+    for (index, op) in ops[..=end].iter_mut().enumerate() {
         if op.state != "proposed" {
             continue;
         }
@@ -3905,10 +3945,102 @@ fn mitigate_finishes(
                     ));
                     *op = candidate;
                 }
+                if only_outline && can_spring(job, op) {
+                    let Some([rough, finish, spring]) = spring_sequence(s, job, body, op, &stock, &mut reserved, cmd) else {
+                        warnings.push(format!("{} — kept one outline because the additional finish and spring cuts could not be certified.", op.spec.id));
+                        apply(&mut stock, op);
+                        continue;
+                    };
+                    warnings.push(format!("{} — {:.1} µm predicted flex. Leave 0.15 mm, finish the wall and repeat at zero offset with the same tabs.", op.spec.id, flex * 1000.));
+                    *op = rough;
+                    for row in [&*op, &finish, &spring] {
+                        apply(&mut stock, row);
+                    }
+                    extras.push((index + 1, [finish, spring]));
+                    continue;
+                }
             }
         }
         apply(&mut stock, op);
     }
+    for (at, rows) in extras.into_iter().rev() {
+        ops.splice(at..at, rows);
+    }
+}
+
+fn can_spring(job: &CamJob, op: &PlanOp) -> bool {
+    let spec = &op.spec;
+    matches!(op.target, Target::Outline { tabs: Some(_), .. })
+        && release_policy(job, spec.setup) == ReleasePolicy::Final
+        && spec.side.as_deref() == Some("outside")
+        && spec.corner_relief && spec.smart_seam && spec.corner_feed
+        && spec.cut.stock_to_leave.is_none() && spec.after.is_none()
+        && spec.cut_typed.is_empty() && job.setup.cut_typed.is_empty()
+        && job.tool_for(spec.tool).is_some_and(|t| t.tool.is_flat() && t.auto_rates && !t.settings.pin_feed)
+        && !job.setup.operations.iter().any(|o| o.setup == spec.setup && o.op == "contour" && o.side.as_deref() != Some("inside"))
+}
+
+/// Price the complete chain on its actual predecessor. Keep the original
+/// mitigated outline if any cut cannot be built or exceeds the power limit.
+fn spring_sequence(
+    s: &Session, job: &CamJob, body: Option<&solidcraft_doc::ModelBody>, op: &PlanOp, stock: &StockModel,
+    reserved: &mut std::collections::HashSet<String>, cmd: &'static str,
+) -> Option<[PlanOp; 3]> {
+    let mut live = stock.clone();
+    let mut preview = job.clone();
+    let mut rows = [op.clone(), op.clone(), op.clone()];
+    let mut parent = None;
+    for (i, row) in rows.iter_mut().enumerate() {
+        let mut spec = row.spec.clone();
+        row.leave = if i == 0 { 0.15 } else { 0. };
+        spec.cut.stock_to_leave = Some(row.leave);
+        row.stage = if i == 0 { "rough" } else { "finish" };
+        if i > 0 {
+            let suffix = if i == 1 { "finish" } else { "spring" };
+            spec.id = allocate_unique_id(&format!("{}-{suffix}", op.spec.id), reserved);
+            spec.after = parent.clone();
+            row.finishes = parent.clone();
+            row.advisory = Some(if i == 1 {
+                "Remove the 0.15 mm radial allowance with the roughing tabs intact."
+            } else {
+                "Repeat the finished wall once at zero offset to remove springback. Keep the tabs intact."
+            }.into());
+            row.alternatives.clear();
+        }
+        let (operation, placement) = plan_proposed_on_face(s, &preview, &spec, Some(&live), cmd).ok()?;
+        if operation.segments.is_empty() {
+            return None;
+        }
+        let m = numbers_of(&preview, &operation, &placement, preview.tool_for(spec.tool), map_cell_of(Some(&live)));
+        row.area = m.area;
+        install_measurement(row, spec, m);
+        if cam_verify::power_of(&job.material, "contour", row.tool_diameter, row.stepdown, row.stepover,
+            row.feed, Some(job.machine.spindle.power_w)).is_some_and(|p| p.fails())
+        {
+            return None;
+        }
+        take_target(&mut live, job, body, &row.target, &row.motion, row.tool_diameter, row.spec.tool);
+        // A final release can be the last cut even when attachment is
+        // indeterminate. It cannot become the penultimate cut on that basis.
+        if i < 2 && crate::cmd::cam::job::job_stock_attachment(s, &preview, row.spec.setup, &live).blocks_followup() {
+            return None;
+        }
+        if i == 2 {
+            // Matching the finish must actually have selected the light
+            // repeat. Do not propose another full contour if provenance failed.
+            let previous = preview.operations.last()?;
+            if row.feed >= previous.settings.feed || operation.segments.len() > previous.segments.len() {
+                return None;
+            }
+            // The separate flat at the top of a tab isn't another depth pass.
+            row.passes = 1;
+        }
+        parent = Some(row.spec.id.clone());
+        preview.placement.insert(row.spec.id.clone(), placement);
+        preview.operations.push(operation);
+        preview.setup.operations.push(row.spec.clone());
+    }
+    Some(rows)
 }
 
 fn cantilever_job(job: &CamJob) -> bool {
@@ -16982,6 +17114,180 @@ mod cam_wave3 {
         assert_eq!(load["slot"], 2);
         let row = plan["hold"]["rows"].as_array().unwrap().iter().find(|r| r["operation"] == load["cuts"][0]).unwrap();
         assert!(row["flex_um"].as_f64().is_some_and(|um| um > 0.));
+    }
+
+    fn flex_profile(flip: bool) -> Session {
+        let mut s = block();
+        let mut params = json!({"material":"aluminum_6061","stock":[54.,34.,8.],
+            "tools":[{"number":1,"diameter":2.,"shank":3.175,"flute_length":14.}]});
+        if flip {
+            params["placements"] = json!([{}, {"flip":true}]);
+            // This block's ordinal outline is entirely reserved for side B.
+            // Give side A a facing operation of its own.
+            params["stock"] = json!([54.,34.,8.5]);
+            params["face_allowance"] = json!(0.5);
+        }
+        s.execute("cam.job.create", &params).unwrap();
+        s.execute("cam.plan", &json!({"auto_load":false,"setup":0})).unwrap();
+        s
+    }
+
+    #[test]
+    fn wave13_partial_accept_requires_the_spring_predecessor() {
+        let mut s = flex_profile(false);
+        let ids: Vec<_> = s.cam_plan.as_ref().unwrap().ops.iter()
+            .filter(|o| o.spec.op == "contour").map(|o| o.spec.id.clone()).collect();
+        let [rough, finish, spring] = ids.as_slice() else { panic!("expected three outline rows") };
+        let err = s.execute("cam.plan.accept", &json!({"ids":[spring]})).unwrap_err();
+        assert!(err.to_string().contains(finish), "{err}");
+        assert!(s.cam.as_ref().unwrap().operations.is_empty());
+        s.execute("cam.plan.accept", &json!({"ids":[rough, finish]})).unwrap();
+        s.execute("cam.plan.accept", &json!({"ids":[spring]})).unwrap();
+        let job = s.cam.as_ref().unwrap();
+        assert_eq!(&job.operations.last().unwrap().id, spring);
+        assert!(job.operations[2].segments.len() < job.operations[1].segments.len());
+    }
+
+    #[test]
+    fn wave13_spring_respects_rack_and_rubbing_floor_without_corner_feed() {
+        let mut s = flex_profile(false);
+        s.execute("cam.plan.accept", &json!({})).unwrap();
+        let mut job = s.cam.as_ref().unwrap().clone();
+        let mut spring = job.setup.operations.pop().unwrap();
+        job.operations.pop();
+        job.placement.remove(&spring.id);
+        spring.corner_feed = false;
+        job.setup.operations.last_mut().unwrap().corner_feed = false;
+        job.material = "CPVC".into();
+        let t = &mut job.tools[0];
+        t.settings.rpm = Some(10_000.);
+        t.tool.flutes = 1;
+        t.settings.feed = 170.;
+        t.settings.pin_feed = false;
+        t.auto_rates = false;
+        let rate = |job: &CamJob| plan_proposed_on_face(&s, job, &spring, None, "cam.plan").unwrap().0.settings.feed;
+        assert_eq!(rate(&job), 170.);
+        job.tools[0].auto_rates = true;
+        // CPVC at D2, one tooth, 10k RPM. The 90% rate (153) is too low.
+        let chip = cam_verify::material_chipload("CPVC", 2.).unwrap().0;
+        let floor = (chip * cam_verify::CHIP_RUB_SHARE * 10_000.).ceil();
+        assert!(floor > 153. && floor < 170.);
+        assert_eq!(rate(&job), floor);
+        job.tools[0].settings.pin_feed = true;
+        assert_eq!(rate(&job), 170.);
+    }
+
+    #[test]
+    fn wave13_refresh_cut_keeps_the_paired_rough_allowance() {
+        let mut s = flex_profile(false);
+        s.execute("cam.plan.accept", &json!({})).unwrap();
+        let rough = s.cam.as_ref().unwrap().operations[0].id.clone();
+        for params in [json!({"id":rough,"refresh_cut":true}), json!({"refresh_cut":true})] {
+            s.execute("cam.toolpath.set", &params).unwrap();
+            let job = s.cam.as_ref().unwrap();
+            assert_eq!(job.setup.operations[0].cut.stock_to_leave, Some(0.15));
+            assert_eq!(job.placement[&rough].stock_to_leave, 0.15);
+            assert_eq!(job.operations.len(), 3);
+            assert!(job.operations[2].segments.len() < job.operations[1].segments.len());
+        }
+    }
+
+    #[test]
+    fn wave13_cantilevered_outer_profile_auto_adds_finish_and_tab_safe_spring_pass() {
+        let mut s = flex_profile(false);
+        let plan = s.cam_plan.as_ref().unwrap();
+        let profiles: Vec<_> = plan.ops.iter().filter(|o| matches!(o.target, Target::Outline { .. })).collect();
+        assert_eq!(profiles.len(), 3, "{:?}", plan.warnings);
+        assert_eq!(profiles.iter().map(|p| p.leave).collect::<Vec<_>>(), [0.15, 0., 0.]);
+        assert!(profiles[0].spec.tabs.is_some());
+        for p in &profiles {
+            assert_eq!(p.spec.tabs, profiles[0].spec.tabs);
+            assert!(p.spec.corner_relief && p.spec.smart_seam && p.spec.corner_feed);
+            assert_eq!(p.spec.cut.stock_to_leave, Some(p.leave));
+            assert_eq!(p.spec.depth, profiles[0].spec.depth);
+        }
+        assert!(profiles[2].feed < profiles[1].feed && profiles[2].motion.len() < profiles[1].motion.len(),
+            "{:?}", profiles.iter().map(|p| (p.feed, p.motion.len())).collect::<Vec<_>>());
+        assert_eq!(profiles[2].passes, 1);
+        let spring = profiles[2].spec.id.clone();
+        let motion = profiles[2].motion.clone();
+        assert!(plan.hold.first_unheld.is_none());
+        s.execute("cam.plan.accept", &json!({})).unwrap();
+        let job = s.cam.as_ref().unwrap();
+        assert_eq!(job.operations.iter().find(|p| p.id == spring).unwrap().segments, motion);
+        let v = s.execute("cam.verify", &json!({})).unwrap();
+        assert_eq!(v["verdict"], "OK", "{}", v["findings"]);
+        for count in ["gouge_moves", "clearance_moves", "fixture_moves", "obstacle_moves", "below_table_moves"] {
+            assert_eq!(v["checked"][count], 0);
+        }
+        assert!(!v["flex"]["operations"].as_array().unwrap().iter().any(|p| p["op"] == spring), "{}", v["flex"]);
+        let path = std::env::temp_dir().join("wave13-spring.nc");
+        let posted = s.execute("cam.gcode.export", &json!({"path":path,"preview":true})).unwrap();
+        assert_eq!(posted["readback"]["round_trip"], true);
+        assert_eq!(posted["readback"]["same_findings"], true);
+        s.execute("cam.plan", &json!({"auto_load":false})).unwrap();
+        assert!(!s.cam_plan.as_ref().unwrap().ops.iter().any(|op| op.state == "proposed" && op.spec.id.contains("-spring")));
+    }
+
+    #[test]
+    fn wave13_round_plug_requires_certified_attachment_before_spring() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":38,"width":10,"height":8,"body_name":"Neck"})).unwrap();
+        s.execute("solid.cylinder", &json!({"base":[38,5,0],"radius":12,"height":8,"body_name":"Nose"})).unwrap();
+        s.execute("solid.combine", &json!({"target":"Neck","tools":["Nose"],"operation":"join"})).unwrap();
+        s.selection = vec![crate::Sel::Body { name: "Neck".into() }];
+        s.execute("cam.job.create", &json!({"material":"CPVC","machine":"carvera_c1","stock":[64,38,8],
+            "tools":[{"number":1,"kind":"flat","diameter":2.,"shank":3.175,"flutes":1,"flute_length":20.}]})).unwrap();
+        // The default thin skin leaves an indeterminate sub-micron CAD overlap.
+        // No follow-up may be proposed on that evidence.
+        s.execute("cam.plan", &json!({"auto_load":false,"setup":0})).unwrap();
+        assert_eq!(s.cam_plan.as_ref().unwrap().ops.iter().filter(|p| p.spec.op == "contour").count(), 1);
+        s.execute("cam.plan", &json!({"auto_load":false,"setup":0,
+            "outline":{"skin_mm":0.5,"tabs":{"count":3,"width":4,"height":1.5,"start_deg":15.}}})).unwrap();
+        assert_eq!(s.cam_plan.as_ref().unwrap().ops.iter().filter(|p| p.spec.op == "contour").count(), 3);
+        s.execute("cam.plan.accept", &json!({})).unwrap();
+        let v = s.execute("cam.verify", &json!({})).unwrap();
+        assert_eq!(v["verdict"], "OK");
+        assert!(v["flex"]["max_um"].as_f64().unwrap() <= 30.);
+        let path = std::env::temp_dir().join("wave13-round-plug.nc");
+        let posted = s.execute("cam.gcode.export", &json!({"path":path,"preview":true})).unwrap();
+        assert!(posted["readback"]["planned_arcs"].as_u64().unwrap() > 0);
+        assert_eq!(posted["readback"]["same_findings"], true);
+        assert_eq!(posted["readback"]["round_trip"], true);
+    }
+
+    #[test]
+    fn wave13_nonfinal_flip_setup_never_gets_auto_spring_release() {
+        let s = flex_profile(true);
+        let job = s.cam.as_ref().unwrap();
+        assert!(release_policy(job, 0) == ReleasePolicy::RetainForNextSetup);
+        let plan = s.cam_plan.as_ref().unwrap();
+        assert!(plan.hold.first_unheld.is_none());
+        assert!(plan.ops.iter().all(|o| !matches!(o.target, Target::Outline { .. }) || o.spec.depth.unwrap() <= 6.5));
+        assert!(!plan.ops.iter().any(|o| o.spec.id.contains("-spring")));
+        // Exercise the policy directly even when the entire release is deferred.
+        let single = flex_profile(false);
+        let mut outline = single.cam_plan.as_ref().unwrap().ops.iter().find(|o| matches!(o.target, Target::Outline { .. })).unwrap().clone();
+        outline.spec.cut.stock_to_leave = None;
+        assert!(can_spring(single.cam.as_ref().unwrap(), &outline));
+        assert!(!can_spring(job, &outline));
+    }
+
+    #[test]
+    fn wave13_legacy_contour_defaults_preserve_pinned_output() {
+        let mut s = block();
+        s.execute("cam.job.create", &json!({"material":"CPVC","stock":[54.,34.,8.]})).unwrap();
+        let job = s.cam.as_ref().unwrap();
+        let mut spec: CamOperation = serde_json::from_value(json!({"id":"legacy","op":"contour","side":"outside","depth":2.})).unwrap();
+        assert!(!spec.corner_relief);
+        assert!(serde_json::to_value(&spec).unwrap().get("corner_relief").is_none());
+        let motion = |spec: &CamOperation| plan_proposed_on_face(&s, job, spec, None, "cam.plan").unwrap().0.segments;
+        let legacy = motion(&spec);
+        assert!(!legacy.iter().any(|s| matches!(s, cam_core::model::Segment::Arc { .. })));
+        spec.corner_relief = true;
+        assert_ne!(motion(&spec), legacy);
+        spec.corner_relief = false;
+        assert_eq!(motion(&spec), legacy);
     }
 
     #[test]

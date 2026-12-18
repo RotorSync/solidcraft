@@ -798,6 +798,7 @@ pub(super) fn prepare_add(
         lead_out: lead_doc(cmd, "lead_out", q.lead_out.as_ref())?,
         overlap: q.overlap.unwrap_or(0.0),
         corner_feed: q.corner_feed.unwrap_or_default(),
+        corner_relief: q.corner_relief.unwrap_or_default(),
         smart_seam: q.smart_seam.unwrap_or_default(),
         finish_leads: q.finish_leads.unwrap_or_default(),
         power_feed: None,
@@ -1343,6 +1344,7 @@ pub(super) fn toolpath_set(s: &mut Session, p: &Value) -> Result<Value> {
             || q.lead_out.is_some()
             || q.clear_lead_out
             || q.corner_feed.is_some()
+            || q.corner_relief.is_some()
             || q.smart_seam.is_some()
             || q.finish_leads.is_some()
             || q.overlap.is_some()
@@ -1429,6 +1431,7 @@ pub(super) fn toolpath_set(s: &mut Session, p: &Value) -> Result<Value> {
         && q.lead_out.is_none()
         && !q.clear_lead_out
         && q.corner_feed.is_none()
+        && q.corner_relief.is_none()
         && q.smart_seam.is_none()
         && q.finish_leads.is_none()
         && q.overlap.is_none()
@@ -1626,6 +1629,9 @@ pub(super) fn toolpath_set(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(v) = q.corner_feed {
         setup.operations[position].corner_feed = v;
     }
+    if let Some(v) = q.corner_relief {
+        setup.operations[position].corner_relief = v;
+    }
     if let Some(v) = q.smart_seam {
         setup.operations[position].smart_seam = v;
     }
@@ -1764,6 +1770,11 @@ fn cut_refresh(setup: &mut solidcraft_doc::cam::CamSetup, tools: &[JobTool], pos
             ),
         )
     })?;
+    // A linked outline's radial allowance defines the wall for the next
+    // cutter path. It is geometry, independent of the rack's cutting rates.
+    let paired_outline = op.op == "contour" && (op.after.is_some() || setup.operations.iter().any(|next| {
+        next.op == "contour" && next.setup == op.setup && next.after.as_deref() == Some(op.id.as_str())
+    }));
     let typed = op.cut_typed.clone();
     let stated: Vec<String> = op.cut.field_names();
     if !stated.is_empty() && stated.iter().all(|f| typed.contains(f)) {
@@ -1785,6 +1796,9 @@ fn cut_refresh(setup: &mut solidcraft_doc::cam::CamSetup, tools: &[JobTool], pos
     {
         let cut = &mut setup.operations[position].cut;
         for field in cut.field_names() {
+            if paired_outline && field == "stock_to_leave" {
+                continue;
+            }
             if !typed.iter().any(|t| t == &field) && cut.release(&field) {
                 released.push(field);
             }

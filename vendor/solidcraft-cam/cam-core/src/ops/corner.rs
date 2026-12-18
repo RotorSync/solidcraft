@@ -2,6 +2,55 @@
 //! Keep the loop intact until its signed turns have been classified.
 use crate::geom::P2;
 
+/// Tangent pre-cut across a material-wrapping turn. The loop returns to
+/// the first tangency so the original wall is still finished exactly once.
+pub(super) fn peel(pts: &[P2], side: f64, r: f64) -> Option<(P2, P2, P2)> {
+    let &[a, p, b, ..] = pts else { return None };
+    let u = (p - a).unit();
+    let mut w = (b - p).unit();
+    if -side * u.cross(w) < 1e-5 {
+        return None;
+    }
+    // Recover the virtual apex of a sampled fillet from its two
+    // tangents. A sharp vertex is the same construction with p == q.
+    let mut q = p;
+    let mut out = p.dist(b);
+    for pair in pts[2..].windows(2) {
+        let next = (pair[1] - pair[0]).unit();
+        if -side * w.cross(next) < 1e-5 || p.dist(pair[0]) > 2.8 * r
+            || out > r || u.dot(next) < -0.85 || -side * u.cross(next) <= 0.0
+        {
+            break;
+        }
+        q = pair[0];
+        w = next;
+        out = q.dist(pair[1]);
+    }
+    let sin = -side * u.cross(w);
+    let cos = u.dot(w);
+    if sin < 0.15 || cos < -0.85 {
+        return None;
+    }
+    let k = sin / (1.0 + cos);
+    let before = (q - p).cross(w) / u.cross(w);
+    let after = u.cross(q - p) / u.cross(w);
+    let path_radius = before.max(after) / k;
+    if path_radius > 1.4 * r || before.min(after) < -1e-6
+        || (p == q && cos > 0.7 && a.dist(b) > 2.0 * sin * 1.4 * r)
+    {
+        return None;
+    }
+    let trim = ((path_radius + 0.4 * r) * k).min(before + 0.45 * p.dist(a)).min(after + 0.45 * out);
+    let radius = trim / k;
+    if radius < 0.1 || trim - before.max(after) < 0.05
+        || (radius - path_radius) * ((1.0 + k * k).sqrt() - 1.0) < 0.005
+    {
+        return None;
+    }
+    let start = p - u * (trim - before);
+    Some((start, q + w * (trim - after), start - u.perp() * (side * radius)))
+}
+
 #[derive(Default)]
 pub(super) struct Schedule {
     total: f64,

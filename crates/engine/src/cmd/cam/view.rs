@@ -454,6 +454,7 @@ impl CamJobView {
                 lead_in: specs.get(op.id.as_str()).and_then(|s| s.lead_in.as_ref()).map(lead_view),
                 lead_out: specs.get(op.id.as_str()).and_then(|s| s.lead_out.as_ref()).map(lead_view),
                 corner_feed: specs.get(op.id.as_str()).filter(|s| s.corner_feed).map(|_| true),
+                corner_relief: specs.get(op.id.as_str()).filter(|s| s.corner_relief).map(|_| true),
                 smart_seam: specs.get(op.id.as_str()).filter(|s| s.smart_seam).map(|_| true),
                 finish_leads: specs.get(op.id.as_str()).filter(|s| s.finish_leads).map(|_| true),
                 overlap: specs.get(op.id.as_str()).map(|s| s.overlap).filter(|v| *v != 0.0),

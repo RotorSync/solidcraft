@@ -5786,12 +5786,13 @@ pub(crate) fn plan_or_empty_rest(
     if spec.corner_feed && !matches!(op.as_str(), "pocket" | "adaptive" | "rest" | "contour") {
         return Err(bad(cmd, "corner_feed needs a pocket, adaptive, rest or contour"));
     }
-    if (spec.smart_seam || spec.finish_leads) && op != "contour" {
-        return Err(bad(cmd, "smart_seam and finish_leads need a contour"));
+    if (spec.corner_relief || spec.smart_seam || spec.finish_leads) && op != "contour" {
+        return Err(bad(cmd, "corner_relief, smart_seam and finish_leads need a contour"));
     }
     let settings = op_settings(job_tool, spec, cmd)?;
     let thermal_active = spec.thermal_cut.is_some() && job_tool.allows_thermal_rates(spec);
-    let corner_min_feed = if spec.corner_feed {
+    // Spring cleanup also needs the material floor when corner scheduling is off.
+    let min_feed = if spec.corner_feed || (op == "contour" && spec.after.is_some()) {
         let diameter = job_tool.tool.diameter;
         let rpm = settings.rpm.unwrap_or(job_tool.tool.rpm);
         let teeth = f64::from(job_tool.tool.flutes);
@@ -5806,6 +5807,7 @@ pub(crate) fn plan_or_empty_rest(
     } else {
         None
     };
+    let corner_min_feed = min_feed.filter(|_| spec.corner_feed);
     let power_limited =
         spec.power_feed.is_some() && spec.power_feed == spec.cut.feed && !spec.cut_typed.iter().any(|name| name == "feed");
     let mut wall_settings = settings;
@@ -7064,6 +7066,7 @@ pub(crate) fn plan_or_empty_rest(
                 resolved_contour_side = Some(side);
                 let mut req = ContourRequest::new(&id, &job_tool.tool, wall_settings, outer, side, -floor);
                 req.corner_min_feed = corner_min_feed;
+                req.corner_relief = spec.corner_relief;
                 req.smart_seam = spec.smart_seam || spec.finish_leads;
                 req.overlap = spec.overlap;
                 // A profile cuts one side of its loop and leaves the other in air: there is no
@@ -7154,6 +7157,34 @@ pub(crate) fn plan_or_empty_rest(
                         });
                     if let Some(ae) = prior_leave {
                         req.radial_engagement = Some(ae);
+                    }
+                }
+                // A linked repeat of the exact same tabbed finish can start
+                // in its cleared kerf. Require the actual preceding motion and
+                // resolved wall as well as the document dependency. A changed
+                // tool, tab, setup, seam or entry restores normal depth planning.
+                if spec.corner_relief && side == Side::Outside && tabs.is_some() && stock_to_leave == 0.
+                    && !spec.finish_leads && lead_in.is_none() && lead_out.is_none()
+                    && let Some(parent) = spec.after.as_ref()
+                    && let Some(prev) = job.operations.last().filter(|p| &p.id == parent && !p.segments.is_empty())
+                    && let Some(prior) = job.setup.operations.iter().find(|s| s.id == prev.id)
+                    && prior.after.is_some()
+                    && let Some(place) = job.placement.get(parent)
+                    && place.face == face_index && place.depth == floor && place.planned == *region
+                    && place.contour_side == Some(side) && place.tool == job_tool.number
+                    && *prior == (solidcraft_doc::cam::CamOperation {
+                        id: prior.id.clone(), after: prior.after.clone(), reason: prior.reason.clone(), ..spec.clone()
+                    })
+                {
+                    req.reach.surface = -floor;
+                    if !job_tool.auto_rates || settings.pin_feed {
+                        req.settings.pin_feed = true;
+                    } else {
+                        let minimum = min_feed.unwrap_or_default();
+                        if minimum > req.settings.feed {
+                            return Err(bad(cmd, format!("Spring pass {id} requires at least {minimum} mm/min at this spindle speed")));
+                        }
+                        req.settings.feed = (0.9 * req.settings.feed).max(minimum);
                     }
                 }
                 if let Some(t) = tabs {

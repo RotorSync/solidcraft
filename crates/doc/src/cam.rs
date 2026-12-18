@@ -1758,6 +1758,9 @@ pub struct CamOperation {
     /// Reduce feed at concave wall turns unless the feed is pinned.
     #[serde(default, skip_serializing_if = "is_false")]
     pub corner_feed: bool,
+    /// Peel tight concave profile turns and roll tangentially around sharp convex vertices.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub corner_relief: bool,
     /// Clear pocket interiors with clipped parallel strokes.
     #[serde(default, skip_serializing_if = "is_false")]
     pub raster: bool,

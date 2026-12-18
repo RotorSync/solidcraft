@@ -109,6 +109,8 @@ pub struct ContourRequest<'a> {
     pub arcs: bool,
     /// Opt in to corner scheduling with this minimum cutting feed (mm/min).
     pub corner_min_feed: Option<f64>,
+    /// Restore analytic outside joins and pre-clear tight inside turns.
+    pub corner_relief: bool,
     /// Select a flat, keeping the original loop origin for tab projection.
     pub smart_seam: bool,
     /// Reject a candidate lead when a guarded flat cannot be found.
@@ -152,6 +154,7 @@ impl<'a> ContourRequest<'a> {
             material: "aluminum_6061".to_string(),
             arcs: true,
             corner_min_feed: None,
+            corner_relief: false,
             smart_seam: false,
             require_flat: false,
             policy: DirectionPolicy::default(),
@@ -320,6 +323,7 @@ pub fn plan(req: &ContourRequest<'_>) -> Result<Operation> {
             settings.feed,
             req.corner_min_feed.filter(|_| !settings.pin_feed),
         );
+        let joins = (req.corner_relief && req.arcs).then(|| Joins::new(req, &protected, material_inside == ccw));
         let legacy = start_distance(&spans, total);
         let overlap = req.overlap.clamp(0.0, total * 0.5);
         let ramped = !matches!(req.entry, EntryMode::Plunge) && req.lead_in.is_none();
@@ -397,8 +401,10 @@ pub fn plan(req: &ContourRequest<'_>) -> Result<Operation> {
             }
             // On the final pass, a ramped entry leaves an uncut wedge over `[s0, s0 + entry_len]`
             // unless the cutter continues flat at `*z` across the ramp zone after closing the loop.
-            // Intermediate levels have their ramp cleared by the next level's ramp.
-            let level_overlap = if is_final && entry_len > 0.0 {
+            // A ramp never peels. With relief, clear that wedge flat at
+            // EVERY level, so the last lap only deepens an existing peel by
+            // one stepdown. Ordinary profiles still defer cleanup to the end.
+            let level_overlap = if (is_final || joins.is_some()) && entry_len > 0.0 {
                 overlap.max(entry_len)
             } else {
                 overlap
@@ -412,6 +418,7 @@ pub fn plan(req: &ContourRequest<'_>) -> Result<Operation> {
                 entry_len,
                 &spans,
                 tab_top(req.tabs, req.depth),
+                joins.is_some(),
             );
             if schedule.active() {
                 for w in knots.windows(2) {
@@ -422,12 +429,12 @@ pub fn plan(req: &ContourRequest<'_>) -> Result<Operation> {
                     for (lo, hi, feed) in schedule.spans(*a, *d, settings.feed) {
                         let z_at = |s| za + (zd - za) * ((s - a) / (d - a));
                         b.set_feed(Some(feed));
-                        emit_knots(&mut b, &walk, &[(lo, z_at(lo)), (hi, z_at(hi))])?;
+                        emit_profile(&mut b, &walk, &[(lo, z_at(lo)), (hi, z_at(hi))], joins.as_ref())?;
                     }
                 }
                 b.set_feed(None);
             } else {
-                emit_knots(&mut b, &walk, &knots)?;
+                emit_profile(&mut b, &walk, &knots, joins.as_ref())?;
             }
             if let Some(lead) = req.lead_out {
                 // Leave from the actual endpoint, including the final ramp cleanup.
@@ -902,7 +909,7 @@ fn project_onto_loop(path: &[P2], p: P2) -> Option<f64> {
 
 /// Physical bridges plus the cutter-width strip swept by each tab transition.
 fn lead_guards(req: &ContourRequest<'_>, paths: &Region) -> Result<Vec<TabKeepout>> {
-    let Some(tabs) = req.tabs.filter(|_| req.lead_in.is_some() || req.lead_out.is_some()) else {
+    let Some(tabs) = req.tabs.filter(|_| req.corner_relief || req.lead_in.is_some() || req.lead_out.is_some()) else {
         return Ok(Vec::new());
     };
     let mut out = tab_keepouts_for(req.boundary, req.side, req.tool.diameter, req.radial_stock, req.depth, tabs);
@@ -1099,6 +1106,7 @@ fn knots_for(
     entry_len: f64,
     spans: &[(f64, f64)],
     tab_z: f64,
+    relief: bool,
 ) -> Vec<(f64, f64)> {
     let end = s0 + total + overlap;
     let mut knots: Vec<(f64, f64)> = vec![(s0, z_from), (s0 + entry_len, z_to)];
@@ -1107,7 +1115,10 @@ fn knots_for(
     if overlap > entry_len + 1e-9 {
         knots.push((s0 + total, z_to));
     }
-    if z_to < tab_z - 1e-9 {
+    // A peel depends on the length of its incident edges. Keep the
+    // same XY breaks above the tabs so lower levels cannot add a peel.
+    if relief || z_to < tab_z - 1e-9 {
+        let tab_z = tab_z.max(z_to);
         let ramp = tab_margin(spans);
         for (a, b) in spans {
             // Unroll the span so it lies after the start of this pass.
@@ -1143,6 +1154,10 @@ fn knots_for(
 }
 
 pub(super) fn emit_knots(b: &mut PathBuilder, walk: &Walk, knots: &[(f64, f64)]) -> Result<()> {
+    emit_profile(b, walk, knots, None)
+}
+
+fn emit_profile(b: &mut PathBuilder, walk: &Walk, knots: &[(f64, f64)], joins: Option<&Joins<'_>>) -> Result<()> {
     for w in knots.windows(2) {
         let (Some(&(d0, z0)), Some(&(d1, z1))) = (w.first(), w.get(1)) else {
             continue;
@@ -1154,6 +1169,10 @@ pub(super) fn emit_knots(b: &mut PathBuilder, walk: &Walk, knots: &[(f64, f64)])
         let Some(pts) = walk.sub(d0, d1) else {
             continue;
         };
+        if let Some(j) = joins {
+            j.emit(b, &pts, span, z0, z1)?;
+            continue;
+        }
         let mut acc = 0.0_f64;
         let mut prev: Option<P2> = None;
         for p in &pts {
@@ -1166,6 +1185,141 @@ pub(super) fn emit_knots(b: &mut PathBuilder, walk: &Walk, knots: &[(f64, f64)])
         }
     }
     Ok(())
+}
+
+/// The knots still own the seam, feed changes, Z and tab projection. Never
+/// replace a partial join crossing one of those boundaries.
+struct Joins<'a> {
+    boundary: &'a Region,
+    guards: &'a [TabKeepout],
+    inside: bool,
+    side: f64,
+    tool: f64,
+    offset: f64,
+    rolls: Vec<(P2, P2, P2)>,
+}
+
+impl<'a> Joins<'a> {
+    fn new(req: &ContourRequest<'a>, guards: &'a [TabKeepout], left: bool) -> Self {
+        let side = if left { 1.0 } else { -1.0 };
+        let tool = req.tool.radius();
+        let offset = tool + req.radial_stock;
+        let mut rolls = Vec::new();
+        for ring in req.boundary.loops() {
+            for (i, &c) in ring.iter().enumerate() {
+                let u = (c - ring[(i + ring.len() - 1) % ring.len()]).unit();
+                let v = (ring[(i + 1) % ring.len()] - c).unit();
+                if u.dot(v) > 0.98 || u.dot(v) < -0.999 {
+                    continue;
+                }
+                // Either winding of the source is possible. Only a complete
+                // matching round join on the oriented offset can be replaced.
+                let a = c - u.perp() * (offset * u.cross(v).signum());
+                let b = c - v.perp() * (offset * u.cross(v).signum());
+                rolls.push(if u.cross(v) * side > 0.0 { (a, b, c) } else { (b, a, c) });
+            }
+        }
+        rolls.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+        Self { boundary: req.boundary, guards, inside: req.side == Side::Inside, side, tool, offset, rolls }
+    }
+
+    fn clear(&self, c: P2, radius: f64) -> bool {
+        self.guards.iter().all(|g| dist_to_tab_keepout(c, g) > self.tool + radius + g.radius + 0.002)
+    }
+
+    fn roll(&self, pts: &[P2]) -> Option<(usize, P2, P2, P2)> {
+        let p = *pts.first()?;
+        let lo = self.rolls.partition_point(|a| a.0.x < p.x - 0.002);
+        for &(a, b, c) in &self.rolls[lo..] {
+            if a.x > p.x + 0.002 {
+                break;
+            }
+            if a.dist(p) > 0.002 {
+                continue;
+            }
+            let mut prev = a;
+            for (i, &q) in pts.iter().enumerate().skip(1) {
+                if (c.dist(q) - self.offset).abs() > 0.002 || (prev - c).cross(q - c) * self.side <= 0.0 {
+                    break;
+                }
+                prev = q;
+                if q.dist(b) > 0.002 {
+                    continue;
+                }
+                // For a minor sweep every radial vector is a positive
+                // combination of the endpoint radii. An edge behind both
+                // tangent planes through c cannot meet the swept disk. All
+                // other edges must lie outside the entire swept circle.
+                let safe = self.boundary.loops().iter().all(|ring| {
+                    ring.iter().zip(ring.iter().cycle().skip(1)).all(|(&x, &y)| {
+                        [x, y].iter().all(|&t| (t - c).dot(a - c) <= 1e-10 && (t - c).dot(b - c) <= 1e-10)
+                            || crate::geom::point_segment_distance(c, x, y) >= 2.0 * self.offset
+                    })
+                });
+                if safe && self.clear(c, self.offset) {
+                    return Some((i, a, b, c));
+                }
+                break;
+            }
+        }
+        None
+    }
+
+    fn emit(&self, path: &mut PathBuilder, pts: &[P2], span: f64, z0: f64, z1: f64) -> Result<()> {
+        let mut distance = 0.0;
+        let z = |d: f64| z0 + (z1 - z0) * (d / span).clamp(0.0, 1.0);
+        let mut i = 0;
+        let mut next_peel = 0.0;
+        while i < pts.len() {
+            let p = pts[i];
+            if i > 0 {
+                distance += pts[i - 1].dist(p);
+            }
+            if let Some((n, a, b, c)) = self.roll(&pts[i..]).filter(|&(n, a, b, _)| {
+                (i > 0 || p.dist(a) < 1e-8) && (i + n + 1 < pts.len() || pts[i + n].dist(b) < 1e-8)
+            })
+            {
+                path.feed(P3::at(a, z(distance)))?;
+                for w in pts[i..=i + n].windows(2) {
+                    distance += w[0].dist(w[1]);
+                }
+                path.helical_arc_to(a, b, z(distance), c, self.side < 0.0)?;
+                i += n + 1;
+                continue;
+            }
+            // A sloping tab shoulder or entry is never a peel. The entire
+            // orbit, including its cutter envelope, must fit on the waste side.
+            let peel = (z0 == z1 && i > 0 && i + 1 < pts.len() && distance >= next_peel)
+                .then(|| super::corner::peel(&pts[i - 1..], self.side, self.tool))
+                .flatten();
+            if let Some((a, b, c)) = peel.filter(|&(a, _, c)| {
+                self.inside == self.boundary.contains(c)
+                    && self.boundary.clearance(c) + 1e-8 >= self.offset + c.dist(a)
+                    && self.clear(c, c.dist(a))
+            })
+            {
+                let cw = self.side > 0.0;
+                path.feed(P3::at(a, z0))?;
+                path.arc_to(a, b, z0, c, cw)?;
+                // Keep the return close to the kerf on a larger fillet.
+                // Both turnarounds and their common tangent lie in the
+                // checked disk. No reversal, dwell or chord across the part.
+                let radius = (0.4 * self.tool).min(c.dist(a));
+                let ca = a + (c - a).unit() * radius;
+                let cb = b + (c - b).unit() * radius;
+                let back = ((c - a) + (c - b)).unit() * radius;
+                path.arc_to(b, cb + back, z0, cb, cw)?;
+                if ca.dist(cb) > 1e-8 {
+                    path.feed(P3::at(ca + back, z0))?;
+                }
+                path.arc_to(ca + back, a, z0, ca, cw)?;
+                next_peel = distance + self.tool.max(a.dist(b));
+            }
+            path.feed(P3::at(p, z(distance)))?;
+            i += 1;
+        }
+        Ok(())
+    }
 }
 
 /// Discretisation tolerance used when a boundary has to become a polygon.
@@ -1580,6 +1734,125 @@ mod tests {
             faced_feeds < full_feeds * 2 / 3,
             "starting at surface=-5 should skip the top 5 air passes: faced={faced_feeds}, full={full_feeds}"
         );
+    }
+
+    #[test]
+    fn wave13_ramp_cleanup_never_adds_a_full_depth_peel() {
+        let tool = six_mm_flat();
+        let part = Region::rect(Bounds::new(P2::new(-50., -10.), P2::new(50., 10.)));
+        let settings = Settings { stepdown: 1., ..Settings::default() };
+        let mut req = ContourRequest::new("ramp", &tool, settings, &part, Side::Inside, -3.);
+        req.entry = EntryMode::Ramp;
+        req.ramp_angle_deg = 1.;
+        req.corner_relief = true;
+        for scheduled in [false, true] {
+            req.corner_min_feed = scheduled.then_some(0.);
+            let op = plan(&req).unwrap();
+            // This inside rectangle has only concave joins. Each peel must
+            // retrace the same XY arcs on all three passes, including cleanup.
+            let at = |z: f64| op.segments.iter().filter_map(|s| match s {
+                Segment::Arc { arc, to, .. } if to[2] == z => Some((arc.center, arc.clockwise, to[0], to[1])),
+                _ => None,
+            }).collect::<Vec<_>>();
+            let upper = at(-1.);
+            assert!(!upper.is_empty());
+            assert_eq!(upper, at(-2.));
+            assert_eq!(upper, at(-3.));
+        }
+    }
+
+    #[test]
+    fn wave13_sampled_inside_fillet_gets_one_contained_peel() {
+        let tool = six_mm_flat();
+        let part = square(80.0);
+        let mut req = ContourRequest::new("inside", &tool, Settings::default(), &part, Side::Inside, -0.5);
+        req.corner_relief = true;
+        let mut pts = vec![P2::new(20.0, 37.0)];
+        pts.extend((0..=32).map(|i| P2::new(34.0, 34.0) + P2::polar(3.0, f64::from(32 - i) * std::f64::consts::PI / 64.0)));
+        pts.push(P2::new(37.0, 20.0));
+        let mut b = PathBuilder::new(req.settings, req.depth);
+        b.reenter(pts[0], 0.0).unwrap();
+        b.plunge_to(req.depth).unwrap();
+        Joins::new(&req, &[], true).emit(&mut b, &pts, 40.0, req.depth, req.depth).unwrap();
+        let segs = b.into_segments();
+        let arcs: Vec<_> = segs.iter().filter_map(|s| match s {
+            Segment::Arc { arc, to, .. } => {
+                let c = P2::new(arc.center[0], arc.center[1]);
+                let r = c.dist(P2::new(to[0], to[1]));
+                assert!(part.contains(c) && part.clearance(c) >= 3.0 + r - 1e-8);
+                Some(r)
+            }
+            _ => None,
+        }).collect();
+        assert_eq!(arcs.len(), 3);
+        assert!(arcs[0] > 3.0 && arcs[1] <= 1.201);
+    }
+
+    #[test]
+    fn wave13_sharp_outside_corner_rolls_around_tangentially() {
+        let tool = six_mm_flat();
+        let part = square(80.0);
+        let mut req = ContourRequest::new("square", &tool, Settings::default(), &part, Side::Outside, -0.5);
+        req.corner_relief = true;
+        req.smart_seam = true;
+        req.entry = EntryMode::Plunge;
+        for stock in [0.0, 0.15] {
+            req.radial_stock = stock;
+            let op = plan(&req).unwrap();
+            let mut rolls = 0;
+            let xy = |s: &Segment| P2::new(s.to()[0], s.to()[1]);
+            for w in op.segments.windows(4) {
+                if let Segment::Arc { arc, .. } = &w[2] {
+                    let c = P2::new(arc.center[0], arc.center[1]);
+                    let a = xy(&w[1]) - c;
+                    let b = xy(&w[2]) - c;
+                    assert!((a.norm() - 3.0 - stock).abs() < 1e-8 && (a.norm() - b.norm()).abs() < 1e-8);
+                    assert!(a.dot(b).abs() < 1e-8);
+                    let dir = if arc.clockwise { -1.0 } else { 1.0 };
+                    assert!((xy(&w[1]) - xy(&w[0])).unit().dot(a.perp().unit()) * dir > 0.999999);
+                    assert!((xy(&w[3]) - xy(&w[2])).unit().dot(b.perp().unit()) * dir > 0.999999);
+                    let mid = c + (a + b).unit() * a.norm();
+                    assert!(part.clearance(mid) >= 3.0 + stock - 1e-8);
+                    rolls += 1;
+                }
+            }
+            assert_eq!(rolls, 4);
+        }
+    }
+
+    #[test]
+    fn wave13_concave_corner_relief_peels_wedge_without_gouge_or_tab_hit() {
+        let tool = six_mm_flat();
+        let mut pts = vec![P2::new(-50.0, -5.0), P2::new(0.0, -5.0), P2::new(0.0, -15.0)];
+        pts.extend((-32..=32).map(|i| P2::new(20.0, 0.0) + P2::polar(15.0, f64::from(i) * std::f64::consts::PI / 64.0)));
+        pts.extend([P2::new(0.0, 15.0), P2::new(0.0, 5.0), P2::new(-50.0, 5.0)]);
+        let part = Region::new(vec![pts]);
+        let mut req = ContourRequest::new("neck", &tool, Settings::default(), &part, Side::Outside, -1.0);
+        req.material = "cpvc".into();
+        req.corner_relief = true;
+        req.smart_seam = true;
+        req.corner_min_feed = Some(0.4 * req.settings.feed);
+        req.tabs = Some(Tabs::new(2, 5.0, 0.5));
+        for stock in [0.0, 0.15] {
+            req.radial_stock = stock;
+            let guards = lead_guards(&req, &part.inflate(3.0 + stock)).unwrap();
+            let op = plan(&req).unwrap();
+            let mut peels = 0;
+            for seg in &op.segments {
+                if let Segment::Arc { arc, to, feed } = seg {
+                    let c = P2::new(arc.center[0], arc.center[1]);
+                    let r = c.dist(P2::new(to[0], to[1]));
+                    if r < 2.0 {
+                        assert!(!part.contains(c) && part.clearance(c) >= 3.0 + stock + r - 1e-8);
+                        assert!(guards.iter().all(|g| dist_to_tab_keepout(c, g) > g.radius + 3.0 + r));
+                        assert!(feed.unwrap() < req.settings.feed);
+                        assert!(c.x < -3.0 && c.y.abs() > 8.0);
+                        peels += 1;
+                    }
+                }
+            }
+            assert!(peels >= 6, "expected two three-arc peels, got {peels}");
+        }
     }
 
     #[test]
