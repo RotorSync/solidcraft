@@ -7947,3 +7947,22 @@ fn wave11_cam_toolpath_set_applies_adaptive_cut_overrides() {
         assert_eq!(op["cut"][key].as_f64(), Some(value), "{key}: {op}");
     }
 }
+
+#[test]
+fn wave15_mcp_calibration_forwarding() {
+    let mut s = server();
+    tool(&mut s, "execute", json!({"command":"solid.box","params":{"length":40,"width":30,"height":6,"body_name":"Plate"}}));
+    let result = tool(&mut s, "cam_prepare", json!({
+        "material":"CPVC","plan":false,"verify":false,"flex_fail_um":1000.,
+        "tools":[{"number":1,"diameter":3.175,"stickout_mm":18.,"core_ratio":0.7}]
+    }));
+    assert_eq!(result["job"]["flex_fail_um"], 1000.);
+    tool(&mut s, "cam_toolpath", json!({"op":"face"}));
+    let once = tool(&mut s, "cam_verify", json!({"flex_fail_um":0.001,"flex_tools":[{"tool":1,"stickout_mm":22.}]}));
+    assert_eq!(once["verdict"], "FLEX");
+    assert_eq!(once["flex"]["operations"][0]["stickout_mm"], 22.);
+    let saved = tool(&mut s, "cam_verify", json!({}));
+    assert_eq!(saved["flex"]["operations"][0]["stickout_mm"], 18.);
+    assert_eq!(saved["flex"]["operations"][0]["core_ratio"], 0.7);
+    assert_eq!(saved["failures"], 0);
+}

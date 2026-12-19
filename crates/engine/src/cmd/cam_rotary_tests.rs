@@ -483,6 +483,26 @@ fn rotary_slot(angles: &[f64], rough_y: f64, [finish_x, finish_y]: [f64; 2]) -> 
 }
 
 #[test]
+fn wave15_rotary_missing_target_keeps_flex_gate() {
+    let mut s = bar();
+    run(&mut s, "cam.job.create", json!({
+        "rotary":{"shape":"square","side":32.,"length":60.},
+        "placements":[{"a_deg":0.},{"a_deg":90.}],
+        "material":"cpvc","tool_diameter":3.175,"stickout_mm":18.,"flex_fail_um":0.001
+    }));
+    run(&mut s, "cam.toolpath.add", json!({"op":"face","setup":1,"skim":0.5}));
+    // Invalidate the comparison mesh while retaining the actual toolpath and stock.
+    s.cam.as_mut().unwrap().part_size[0] += 1.;
+    let report = run(&mut s, "cam.verify", json!({"setup":1}));
+    assert!(report["unknown"].as_array().is_some_and(|v| !v.is_empty()), "{report}");
+    let peak = &report["flex"]["operations"][0];
+    assert_eq!(peak["setup"], 1);
+    assert_eq!(peak["basis"], "measured");
+    assert!(peak["part_um"].as_f64().is_some_and(|v| v > 0.), "{peak}");
+    assert!(report["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "flex" && f["severity"] == "failure"), "{report}");
+}
+
+#[test]
 fn rotary_verify_carries_the_slot_back_to_a_zero() {
     let mut s = rotary_slot(&[0.0, 90.0, 0.0], 0.0, [5.0, 0.0]);
     for params in [json!({}), json!({"setup": "C", "cell_mm": 0.2})] {

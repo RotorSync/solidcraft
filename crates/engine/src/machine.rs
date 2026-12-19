@@ -205,6 +205,8 @@ pub struct BedHole {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Spindle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_compliance_um_per_n: Option<f64>,
     /// The lowest speed worth commanding, rpm. The firmware raises anything below the
     /// configured `spindle.min_rpm` silently, which changes the chipload a job was planned for,
     /// so a job below this is refused rather than quietly raised.
@@ -976,6 +978,9 @@ impl MachineProfile {
     pub fn problem(&self) -> Option<String> {
         if self.id.trim().is_empty() {
             return Some("no id".to_string());
+        }
+        if self.spindle.holder_compliance_um_per_n.is_some_and(|c| !c.is_finite() || c < 0.) {
+            return Some("spindle.holder_compliance_um_per_n must be finite and nonnegative".into());
         }
         if !(self.spindle.min_rpm.is_finite() && self.spindle.max_rpm.is_finite()) || self.spindle.min_rpm >= self.spindle.max_rpm {
             return Some(format!("spindle.min_rpm {} is not below spindle.max_rpm {}", self.spindle.min_rpm, self.spindle.max_rpm));

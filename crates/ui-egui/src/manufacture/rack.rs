@@ -19,6 +19,8 @@ pub(super) fn rack_field(ui: &mut egui::Ui, id: egui::Id, value: &mut String, wi
 /// `cam.tools.set` with the whole rack — never `cam.job.create`, which would drop the operations.
 #[derive(Clone, Default)]
 pub struct ToolRow {
+    /// Original mount, cleared when a library pick replaces the cutter.
+    pub(super) mounted_slot: Option<i64>,
     /// The ATC pocket, as typed: the `T` word the program changes to.
     pub slot: String,
     /// The tool's name, as the setup sheet prints it. Empty lets the library (or the engine) name
@@ -53,6 +55,7 @@ impl ToolRow {
     pub(super) fn of(t: &Value) -> ToolRow {
         let num = |v: &Value| v.as_f64().map(|n| trim(n)).unwrap_or_default();
         ToolRow {
+            mounted_slot: t["slot"].as_i64(),
             slot: t["slot"].as_i64().map(|n| n.to_string()).unwrap_or_default(),
             name: t["name"].as_str().unwrap_or_default().to_string(),
             kind: t["type_name"].as_str().unwrap_or_default().to_string(),
@@ -174,6 +177,7 @@ pub(super) fn add_pocket(app: &mut SolveApp) {
     let Some(slot) = (1..=slots).find(|n| !used.contains(n)) else { return };
     let mut row = rows.last().cloned().unwrap_or_default();
     row.slot = slot.to_string();
+    row.mounted_slot = None;
     row.name = format!("T{slot}");
     // The cutter is the previous row's, by hand: a library pick replaces it, and until then the
     // row is a real pocket the job can hold rather than a placeholder that cannot be planned.
@@ -208,8 +212,8 @@ pub(super) fn rack_params(rows: &[ToolRow], job: Option<&Value>) -> Value {
             // A pocket nobody typed into posts the numbers the job already holds. Posting the field
             // instead is what makes an edit to one pocket re-round another: 12 000.0175 rpm is
             // `12000.02` in a six-character cell, and the job would take the rounded figure.
-            match live {
-                Some(live) if !row.edited => {
+            let mut posted = match live {
+                Some(live) if !row.edited && row.mounted_slot == Some(slot) => {
                     let mut tool = serde_json::Map::new();
                     tool.insert("number".to_string(), json!(slot));
                     for key in [
@@ -234,7 +238,28 @@ pub(super) fn rack_params(rows: &[ToolRow], job: Option<&Value>) -> Value {
                     Value::Object(tool)
                 }
                 _ => typed_tool(row, slot),
+            };
+            if let Some(live) = live.filter(|_| row.mounted_slot == Some(slot)) {
+                let old = ToolRow::of(live);
+                // A material preset clears the numbers but keeps the physical cutter.
+                let preset = !row.library.is_empty() && row.diameter.is_empty() && row.shank.is_empty() && row.flutes.is_empty();
+                // Compare the values the numeric editors post, including leading/trailing zeros.
+                let same_size = |a: &str, b: &str| {
+                    a == b || a.trim().parse::<f64>().is_ok_and(|v| v.is_finite() && b.trim().parse::<f64>() == Ok(v))
+                };
+                let same_flutes = row.flutes == old.flutes
+                    || row.flutes.trim().parse::<u64>().is_ok_and(|v| old.flutes.trim().parse::<u64>() == Ok(v));
+                if row.library == old.library && row.kind == old.kind
+                    && (preset || (same_size(&row.diameter, &old.diameter) && same_size(&row.shank, &old.shank) && same_flutes))
+                {
+                    for k in ["flute_length", "overall_length", "stickout_mm", "substrate", "core_ratio", "holder_compliance_um_per_n"] {
+                        if let Some(value) = live.get(k).filter(|v| !v.is_null()) {
+                            posted[k] = value.clone();
+                        }
+                    }
+                }
             }
+            posted
         })
         .collect();
     Value::Array(tools)
@@ -841,4 +866,39 @@ pub(super) fn pair(ui: &mut egui::Ui, key: &str, values: &mut [String; 2], hint:
         }
     });
     committed
+}
+
+#[test]
+fn wave15_rack_calibration_preserved() {
+    let job = json!({"tools":[{"slot":1,"library":"a","diameter":3.175,"flute_length":10.,"overall_length":38.,
+        "stickout_mm":22.125,"substrate":"hss","core_ratio":0.7,"holder_compliance_um_per_n":0.},{"slot":2}]});
+    let mut rows = [ToolRow::of(&job["tools"][0]), ToolRow::of(&job["tools"][1])];
+    rows[1].edited = true;
+    let post = |rows: &[ToolRow]| rack_params(rows, Some(&job))[0].clone();
+    assert_eq!(post(&rows)["stickout_mm"], 22.125);
+    rows[0].edited = true;
+    rows[0].feed = "300".into();
+    assert_eq!(post(&rows)["holder_compliance_um_per_n"], 0.);
+    clear_numbers(&mut rows[0]);
+    assert_eq!(post(&rows)["core_ratio"], 0.7);
+    rows[0].mounted_slot = None;
+    assert!(post(&rows).get("stickout_mm").is_none());
+}
+
+#[test]
+fn wave15_formatted_dimensions_keep_mount() {
+    let job = json!({"tools":[{"slot":1,"diameter":3.175,"shank":4.,"flutes":1,"flute_length":12.,
+        "overall_length":38.,"stickout_mm":22.,"substrate":"hss","core_ratio":0.7,"holder_compliance_um_per_n":0.5}]});
+    let live = &job["tools"][0];
+    let mut row = ToolRow::of(live);
+    row.edited = true;
+    row.diameter = "3.1750".into();
+    row.shank = " 4.00 ".into();
+    row.flutes = "01".into();
+    let posted = rack_params(std::slice::from_ref(&row), Some(&job));
+    for key in ["flute_length", "overall_length", "stickout_mm", "substrate", "core_ratio", "holder_compliance_um_per_n"] {
+        assert_eq!(posted[0][key], live[key]);
+    }
+    row.diameter = "3.176".into();
+    assert!(rack_params(&[row], Some(&job))[0].get("stickout_mm").is_none());
 }

@@ -1920,7 +1920,7 @@ fn plan_key(q: &CamPlanParams) -> String {
 
 /// The job's own fingerprint: what makes a cached plan stale.
 fn job_fingerprint(s: &Session) -> String {
-    s.cam.as_ref().map(|j| serde_json::to_string(&j.setup).unwrap_or_default()).unwrap_or_default()
+    s.cam.as_ref().map(|j| serde_json::to_string(&(&j.setup, j.machine.spindle.holder_compliance_um_per_n)).unwrap_or_default()).unwrap_or_default()
 }
 
 /// **Why this row cannot carry an allowance**, in the operator's own terms.
@@ -2553,6 +2553,16 @@ struct StagedRows {
     released: Option<String>,
 }
 
+/// Materialize the original single cutter before the explicit rack takes precedence.
+fn setup_with_loads(job: &CamJob, loads: &[Loading]) -> solidcraft_doc::cam::CamSetup {
+    let mut setup = job.setup.clone();
+    if setup.tools.is_empty() {
+        setup.tools.push(setup.tool.clone());
+    }
+    setup.tools.extend(loads.iter().map(|l| l.tool.clone()));
+    setup
+}
+
 fn start_staging(
     s: &Session,
     job: &CamJob,
@@ -2567,10 +2577,7 @@ fn start_staging(
     // edge remapping, release-barrier checks, and hand-loaded checks succeed — so a failed accept
     // never mutates `s.cam` or the tool rack!
     let staged = if !mount.is_empty() {
-        let mut setup = job.setup.clone();
-        for l in mount {
-            setup.tools.push(l.tool.clone());
-        }
+        let setup = setup_with_loads(job, mount);
         crate::cmd::cam::job::plan_setup_over(s, &setup, Some(job), 0, Some(job.machine.clone()), cmd).map_err(|e| {
             EngineError::Other(format!(
                 "the cutters this plan would mount could not be added to the job, so nothing was accepted: {e}"
@@ -3467,10 +3474,7 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
         let (loads, notes) = choose_loads(job, &wants, cmd);
         warnings.extend(notes);
         if !loads.is_empty() {
-            let mut setup = job.setup.clone();
-            for l in &loads {
-                setup.tools.push(l.tool.clone());
-            }
+            let setup = setup_with_loads(job, &loads);
             match crate::cmd::cam::job::plan_setup_over(s, &setup, Some(job), 0, Some(job.machine.clone()), cmd) {
                 Ok(widened) => {
                     // The widened job is the same part with one more pocket: its face geometry is
@@ -3616,10 +3620,7 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
             .cloned()
             .collect();
         // choose_loads already resolved each proposed cutter on its final slot.
-        // Mirror CamSetup::tools(): the legacy singleton is used only when
-        // the explicit list is empty *after* appending the proposed mounts.
-        let legacy_replaced = job.setup.tools.is_empty() && !mount_for_deburr.is_empty();
-        let rack = job.tools.iter().filter(|_| !legacy_replaced).chain(mount_for_deburr.iter().map(|l| &l.job_tool));
+        let rack = job.tools.iter().chain(mount_for_deburr.iter().map(|l| &l.job_tool));
         let tool = match pick_auto_deburr_tool(rack, &cfg) {
             Ok(tool) => tool,
             Err(why) => {
@@ -3885,7 +3886,7 @@ fn milling_force(job: &CamJob, op: &PlanOp) -> Option<f64> {
 }
 
 fn tool_beam(tool: &JobTool) -> Option<crate::cmd::cam_hold::ToolBeam> {
-    crate::cmd::cam_hold::ToolBeam::new(tool.tool.diameter, tool.shank, tool.tool.flute_length, tool.overall_length, None, false)
+    tool.flex.beam(tool.tool.diameter, tool.shank, tool.tool.flute_length)
 }
 
 /// Only change a fresh, unpinned finish. Run after ordering and before deburr staging
@@ -17356,6 +17357,94 @@ mod cam_wave3 {
         }
     }
 
+    fn calibrated_face(projection: Option<f64>) -> Session {
+        let mut s = block();
+        s.execute("cam.job.create", &json!({
+            "material":"CPVC","tools":[{"number":1,"diameter":3.175,"flute_length":10.,"overall_length":38.,
+                "stickout_mm":projection,"substrate":"hss","core_ratio":0.75,"holder_compliance_um_per_n":0.5}]
+        })).unwrap();
+        s.execute("cam.toolpath.add", &json!({"op":"face"})).unwrap();
+        s
+    }
+
+    #[test]
+    fn wave15_calibration_validation() {
+        for (k, v) in [("stickout_mm", json!(5.)), ("stickout_mm", json!(39.)), ("substrate", json!("other")),
+            ("core_ratio", json!(0.39)), ("core_ratio", json!(1.01)), ("holder_compliance_um_per_n", json!(-1.))] {
+            let mut s = block();
+            let err = s.execute("cam.job.create", &json!({"tool_diameter":3.175,"overall_length":38.,(k):v})).unwrap_err();
+            assert!(err.to_string().contains(k), "{err}");
+        }
+        let mut s = calibrated_face(None);
+        assert!(s.execute("cam.job.set", &json!({"flex_fail_um":0.})).is_err());
+        assert!(s.execute("cam.verify", &json!({"flex_fail_um":-1.})).is_err());
+    }
+
+    #[test]
+    fn wave15_planner_verifier_calibration() {
+        let mut s = calibrated_face(Some(22.));
+        s.execute("cam.job.set", &json!({"material":"delrin"})).unwrap();
+        let tool = &s.cam.as_ref().unwrap().tools[0];
+        assert_eq!(tool.holder_start(), Some(22.));
+        let beam = tool_beam(tool).unwrap();
+        let v = s.execute("cam.verify", &json!({})).unwrap();
+        let p = &v["flex"]["operations"][0];
+        assert_eq!(p["substrate"], "hss");
+        assert_eq!(p["core_ratio"], 0.75);
+        let force = p["force_n"].as_f64().unwrap();
+        let total = p["tool_um"].as_f64().unwrap();
+        assert!((total - force * 1000. * beam.compliance).abs() < 1e-9);
+        assert!((total - p["beam_um"].as_f64().unwrap() - force * 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn wave15_calibration_cache_identity() {
+        let mut s = calibrated_face(None);
+        let verify = |s: &mut Session| s.execute("cam.verify", &json!({})).unwrap()["flex"]["operations"][0].clone();
+        let old = verify(&mut s);
+        assert_eq!(old["basis"], "estimated");
+        let key = job_fingerprint(&s);
+        s.execute("cam.tools.set", &json!({"tools":[{"number":1,"diameter":3.175,"flute_length":10.,"overall_length":38.,
+            "stickout_mm":13.,"substrate":"hss","core_ratio":0.75,"holder_compliance_um_per_n":0.5}]})).unwrap();
+        assert_ne!(key, job_fingerprint(&s));
+        let new = verify(&mut s);
+        assert_eq!(new["basis"], "measured");
+        assert_eq!(new["total_um"], old["total_um"]);
+        let once = s.execute("cam.verify", &json!({"flex_tools":[{"tool":1,"stickout_mm":22.}]})).unwrap();
+        assert_eq!(once["flex"]["operations"][0]["stickout_mm"], 22.);
+        assert_eq!(verify(&mut s), new);
+    }
+
+    #[test]
+    fn wave15_calibrated_export_policy() {
+        let mut s = calibrated_face(Some(13.));
+        let dir = tempfile::tempdir().unwrap();
+        let preview = json!({"path":dir.path().join("part.nc"),"preview":true});
+        let once = s.execute("cam.verify", &json!({"flex_fail_um":0.001})).unwrap();
+        assert_eq!(once["verdict"], "FLEX");
+        s.execute("cam.gcode.export", &preview).unwrap();
+        s.execute("cam.job.set", &json!({"flex_fail_um":0.001})).unwrap();
+        let check = s.execute("cam.verify", &json!({"limit":1})).unwrap();
+        assert!(check["failures"].as_u64().unwrap() > 0);
+        assert!(s.execute("cam.gcode.export", &preview).is_err());
+        s.execute("cam.job.set", &json!({"flex_fail_um":null})).unwrap();
+        s.execute("cam.gcode.export", &preview).unwrap();
+    }
+
+    #[test]
+    fn wave15_setup_sheet_calibration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("setup.html");
+        for (length, basis) in [(Some(22.), "measured"), (None, "estimated")] {
+            let mut s = calibrated_face(length);
+            let v = s.execute("cam.setup.sheet", &json!({"verify":false,"path":path})).unwrap();
+            assert_eq!(v["sheet"]["tools"][0]["flex"]["basis"], basis);
+            let phrase = if length.is_some() { "22.0 mm (measured)" } else { "estimated — confirm before cutting" };
+            assert!(v["text"].to_string().contains(phrase));
+            assert!(std::fs::read_to_string(&path).unwrap().contains(phrase));
+        }
+    }
+
     #[test]
     fn wave10_default_flute_limits_stickout() {
         let mut s = block();
@@ -17368,12 +17457,51 @@ mod cam_wave3 {
     }
 
     #[test]
-    fn wave10_auto_loaded_rougher_reports_flex() {
+    fn wave15_single_cutter_rejects_nonpositive_lengths() {
+        for field in ["flute_length", "overall_length"] {
+            for length in [0., -1.] {
+                let mut s = block();
+                let err = s.execute("cam.job.create", &json!({"tool_diameter":3.175,"stickout_mm":22.,(field):length})).unwrap_err();
+                assert!(err.to_string().contains(field), "{err}");
+                assert!(s.cam.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn wave15_auto_load_keeps_single_calibrated_cutter() {
+        let mut s = rougher_plate();
+        s.execute("cam.job.create", &json!({
+            "material":"aluminum_6061","stock":[60.,60.,10.],"loadable":["o-flute-bits/spiral-o-6-32mm-bright"],
+            "tool_number":1,"tool_diameter":3.175,"flute_length":14.,"rpm":12000.,"feed":400.,"plunge":150.,
+            "stepdown":1.5,"stepover":1.2,"stickout_mm":18.,"substrate":"hss","core_ratio":0.7,"holder_compliance_um_per_n":0.5
+        })).unwrap();
+        let setup = &s.cam.as_ref().unwrap().setup;
+        assert!(setup.tools.is_empty());
+        let original = setup.tool.clone();
+        let plan = s.execute("cam.plan", &json!({"auto_load":true})).unwrap();
+        assert_eq!(plan["needs_loading"][0]["slot"], 2);
+        s.execute("cam.plan.accept", &json!({})).unwrap();
+        let job = s.cam.as_ref().unwrap();
+        assert_eq!(job.setup.tools.len(), 2);
+        assert_eq!(job.setup.tools[0], original);
+        assert_eq!(job.tools[0].flex.length, 18.);
+        assert_eq!(job.tools[1].number, 2);
+        assert!(!job.tools[1].flex.measured);
+    }
+
+    fn rougher_plate() -> Session {
         let mut s = Session::default();
         s.execute("solid.box", &json!({"length":60,"width":60,"height":10,"body_name":"Plate"})).unwrap();
         s.execute("solid.box", &json!({"length":24,"width":24,"height":6,"corner":[18,18,5],"body_name":"Pocket"})).unwrap();
         s.execute("solid.combine", &json!({"target":"Plate","tools":["Pocket"],"operation":"cut"})).unwrap();
         s.selection = vec![crate::Sel::Body { name: "Plate".into() }];
+        s
+    }
+
+    #[test]
+    fn wave10_auto_loaded_rougher_reports_flex() {
+        let mut s = rougher_plate();
         s.execute("cam.job.create", &json!({
             "material":"aluminum_6061","stock":[60.,60.,10.],"loadable":["o-flute-bits/spiral-o-6-32mm-bright"],
             "tools":[{"number":1,"diameter":3.175,"flute_length":14.,"rpm":12000.,"feed":400.,"plunge":150.,"stepdown":1.5,"stepover":1.2}]

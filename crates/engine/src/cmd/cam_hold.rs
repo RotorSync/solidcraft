@@ -669,16 +669,51 @@ impl Sections {
 mod rotary_beam_tests {
     use super::*;
 
+    fn test_mount(length: Option<f64>, core: f64, holder: f64) -> ResolvedToolFlex {
+        let input = crate::schema::cam::CamFlexTool {
+            tool: 1, stickout_mm: length, substrate: None, core_ratio: Some(core), holder_compliance_um_per_n: Some(holder),
+        };
+        ResolvedToolFlex::resolve(&input, None, None, 10., Some(30.)).unwrap()
+    }
+
+    #[test]
+    fn wave15_core_ratio_analytic() {
+        let beam = |core| test_mount(Some(22.), core, 0.).beam(2.5, 4., 10.).unwrap().compliance;
+        let shank = 64. * (22_f64.powi(3) - 1000.) / (3. * 600000. * std::f64::consts::PI * 4_f64.powi(4));
+        assert!(((beam(0.4) - shank) / (beam(0.8) - shank) - 16.).abs() < 1e-10);
+    }
+
+    #[test]
+    fn wave15_holder_compliance_analytic() {
+        let b = test_mount(None, 0.8, 0.5).beam(2.5, 4., 10.).unwrap();
+        assert!((10. * (b.compliance - b.beam) * 1000. - 5.).abs() < 1e-10);
+    }
+
+    #[test]
+    fn wave15_calibration_precedence() {
+        let mut saved = crate::schema::cam::CamFlexTool {
+            tool: 1, stickout_mm: Some(18.), substrate: Some("hss".into()), core_ratio: Some(0.7), holder_compliance_um_per_n: None,
+        };
+        let runtime = crate::schema::cam::CamFlexTool {
+            tool: 1, stickout_mm: Some(22.), substrate: None, core_ratio: None, holder_compliance_um_per_n: None,
+        };
+        let resolve = |v: &crate::schema::cam::CamFlexTool| ResolvedToolFlex::resolve(v, Some(&runtime), Some(0.4), 10., None).unwrap();
+        assert_eq!(resolve(&saved).holder, 0.4);
+        saved.holder_compliance_um_per_n = Some(0.);
+        let m = resolve(&saved);
+        assert_eq!((m.length, m.hss, m.core, m.holder), (22., true, 0.7, 0.));
+    }
+
     #[test]
     fn wave10_uniform_carbide() {
-        let beam = ToolBeam::new(2.5, 2., 10., Some(30.), None, false).unwrap();
+        let beam = test_mount(None, 0.8, 0.).beam(2.5, 2., 10.).unwrap();
         let inertia = std::f64::consts::PI * 2_f64.powi(4) / 64.;
         assert!((beam.compliance - 13_f64.powi(3) / (3. * 600000. * inertia)).abs() < 1e-12);
     }
 
     #[test]
     fn wave10_stepped_beam() {
-        let beam = ToolBeam::new(2.5, 4., 10., None, Some(22.), true).unwrap();
+        let beam = ResolvedToolFlex { hss: true, ..test_mount(Some(22.), 0.8, 0.) }.beam(2.5, 4., 10.).unwrap();
         let i = std::f64::consts::PI * 2_f64.powi(4) / 64.;
         let expected = (1000. / i + (22_f64.powi(3) - 1000.) / (16. * i)) / (3. * 210000.);
         assert!((beam.compliance - expected).abs() < 1e-12);
@@ -783,25 +818,78 @@ pub(crate) fn milling_load(kc: f64, ap: f64, ae: f64, feed: f64, diameter: f64, 
     (rpm > 0. && diameter > 0. && f.is_finite() && f > 0.).then_some(f)
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct ToolBeam {
+/// Per mount, outside the sweep. Projection provenance is independent of the other defaults.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ResolvedToolFlex {
+    pub tool: i64,
     pub length: f64,
-    pub compliance: f64,
-    pub hss: bool,
     pub measured: bool,
+    pub hss: bool,
+    pub core: f64,
+    pub holder: f64,
 }
 
-impl ToolBeam {
-    pub fn new(d: f64, shank: f64, flute: f64, overall: Option<f64>, measured: Option<f64>, hss: bool) -> Option<Self> {
-        let length = measured.unwrap_or_else(|| (flute + 3.).min(overall.unwrap_or(f64::INFINITY)));
+impl ResolvedToolFlex {
+    pub fn resolve(
+        saved: &crate::schema::cam::CamFlexTool,
+        runtime: Option<&crate::schema::cam::CamFlexTool>,
+        machine_holder: Option<f64>,
+        flute: f64,
+        overall: Option<f64>,
+    ) -> Result<Self, &'static str> {
+        let projection = runtime.and_then(|v| v.stickout_mm).or(saved.stickout_mm);
+        if projection.is_some_and(|x| !x.is_finite() || x <= 0. || x < flute || overall.is_some_and(|o| x > o)) {
+            return Err("stickout_mm must be between the effective flute and overall lengths");
+        }
+        let substrate = runtime.and_then(|v| v.substrate.as_deref()).or(saved.substrate.as_deref()).unwrap_or("carbide");
+        if !matches!(substrate, "carbide" | "hss") {
+            return Err("substrate must be carbide or hss");
+        }
+        let core = runtime.and_then(|v| v.core_ratio).or(saved.core_ratio).unwrap_or(0.8);
+        if !(0.40..=1.).contains(&core) {
+            return Err("core_ratio must be between 0.40 and 1.0");
+        }
+        let holder = runtime.and_then(|v| v.holder_compliance_um_per_n)
+            .or(saved.holder_compliance_um_per_n).or(machine_holder).unwrap_or(0.);
+        if !holder.is_finite() || holder < 0. {
+            return Err("holder_compliance_um_per_n must be finite and nonnegative");
+        }
+        Ok(Self {
+            tool: saved.tool,
+            length: projection.unwrap_or_else(|| (flute + 3.).min(overall.unwrap_or(f64::INFINITY))),
+            measured: projection.is_some(), hss: substrate == "hss", core, holder,
+        })
+    }
+
+    pub fn view(self) -> crate::schema::cam::CamMountView {
+        crate::schema::cam::CamMountView {
+            stickout_mm: self.length,
+            basis: if self.measured { "measured" } else { "estimated" }.into(),
+            substrate: if self.hss { "hss" } else { "carbide" }.into(),
+            core_ratio: self.core,
+            holder_compliance_um_per_n: self.holder,
+        }
+    }
+
+    pub fn beam(self, d: f64, shank: f64, flute: f64) -> Option<ToolBeam> {
+        let length = self.length;
         if !(d > 0. && shank > 0. && flute > 0. && length > 0.) {
             return None;
         }
         let fluted = flute.min(length).powi(3);
-        let e = if hss { 210_000. } else { 600_000. };
-        let compliance = 64. / (3. * e * std::f64::consts::PI) * (fluted / (0.8 * d).powi(4) + (length.powi(3) - fluted) / shank.powi(4));
-        (compliance.is_finite() && compliance > 0.).then_some(Self { length, compliance, hss, measured: measured.is_some() })
+        let e = if self.hss { 210_000. } else { 600_000. };
+        let beam = 64. / (3. * e * std::f64::consts::PI)
+            * (fluted / (self.core * d).powi(4) + (length.powi(3) - fluted) / shank.powi(4));
+        let compliance = beam + self.holder / 1000.;
+        (compliance.is_finite() && compliance > 0.).then_some(ToolBeam { mount: self, compliance, beam })
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ToolBeam {
+    pub mount: ResolvedToolFlex,
+    pub compliance: f64,
+    pub beam: f64,
 }
 
 #[derive(Clone, Copy, Default)]

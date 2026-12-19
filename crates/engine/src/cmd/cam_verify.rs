@@ -41,7 +41,7 @@
 //!   unchanged.
 //!
 //! * **Collision.** The tool is more than its cutter: the flutes end at `tip + flute_length`, the
-//!   shank runs on to `tip + overall_length`, and the collet and holder sit above that, wider than
+//!   shank runs to the measured projection (otherwise the overall length), and the collet and holder sit above that, wider than
 //!   either. A cell whose material stands above the top of the flutes, within the shank's own
 //!   radius of the path, is the shank inside the work — the deep pocket on the short bit, and the
 //!   1 mm cutter on a 3.175 mm shank crowding a wall. The same test with the holder's radius and
@@ -751,6 +751,7 @@ pub struct ToolDims {
     /// The cutter's overall length, mm: the tip to the end of the shank, where the collet nut
     /// starts. `None` is a setup that never stated it, and then there is no holder to check.
     pub overall_length: Option<f64>,
+    pub stickout_mm: Option<f64>,
     /// The radius the collet nut and holder are checked at, mm.
     ///
     /// The widest collet the spindle takes is the only statement anyone makes about it: a nut is
@@ -818,7 +819,7 @@ impl ToolDims {
                 shank: self.shank_radius,
                 holder: self.holder_radius,
                 flute: self.flute_length,
-                overall: self.overall_length,
+                overall: self.stickout_mm.or(self.overall_length),
                 tip: self.tip,
                 tip_angle: self.tip_angle,
                 tip_diameter: self.tip_diameter,
@@ -2375,6 +2376,7 @@ fn program_for(job: &super::cam::CamJob, only: Option<u8>, lines: Option<&Lines>
             // tool's flute is the default rather than a number off its packet.
             flute_length: Some(t.tool.flute_length).filter(|l| l.is_finite() && *l > 0.0),
             overall_length: t.overall_length.filter(|l| l.is_finite() && *l > 0.0),
+            stickout_mm: t.calibration.stickout_mm,
             holder_radius: holder_radius.max(t.shank / 2.0),
             holder: holder.clone(),
             flutes: if t.tool.flutes > 1 || t.library.is_some() { Some(t.tool.flutes) } else { None },

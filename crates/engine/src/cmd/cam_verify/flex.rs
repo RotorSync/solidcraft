@@ -3,13 +3,14 @@ use super::{Bench, Field, Finding, Program, VerifyMove, power_for};
 use crate::cmd::cam_field::Removal;
 use crate::cmd::cam_hold::{DynamicSections, FLEX_LIMIT_MM, ToolBeam, milling_load};
 use crate::cmd::cam_stock::StockModel;
-use crate::schema::cam::{CamFlexPeak, CamFlexTool, CamWallSensitivity};
+use crate::schema::cam::{CamFlexPeak, CamWallSensitivity};
 
 pub(crate) struct FlexSetup<'a> {
     pub setup: u8,
     /// Per verification move. None excludes auxiliary geometry from wall telemetry only.
     pub walls: &'a [Option<bool>],
-    pub tools: &'a [CamFlexTool],
+    pub tools: &'a [crate::cmd::cam_hold::ResolvedToolFlex],
+    pub fail_um: Option<f64>,
     pub cantilever: bool,
     pub stock: Option<&'a StockModel>,
     pub modulus: Option<f64>,
@@ -77,15 +78,8 @@ impl<'a> Monitor<'a> {
             .tools
             .iter()
             .map(|t| {
-                let input = config.tools.iter().find(|v| v.tool == t.number);
-                ToolBeam::new(
-                    2. * t.radius,
-                    2. * t.shank_radius,
-                    t.flute_length?,
-                    t.overall_length,
-                    input.and_then(|v| v.stickout_mm),
-                    input.and_then(|v| v.substrate.as_deref()) == Some("hss"),
-                )
+                config.tools.iter().find(|v| v.tool == t.number)?
+                    .beam(2. * t.radius, 2. * t.shank_radius, t.flute_length?)
             })
             .collect();
         // Physical stock clips the load even when the workpiece cannot be modelled as a cantilever.
@@ -194,17 +188,20 @@ impl<'a> Monitor<'a> {
             let part_um = p.part.map(|v| v * 1000.);
             let tool_um = p.tool * 1000.;
             // A depth difference reconstructed from adjacent Z levels can drift by a few ulps.
-            if p.total() > FLEX_LIMIT_MM + 1e-12 {
+            let blocked = b.mount.measured && self.config.fail_um.is_some_and(|limit| total_um > limit);
+            if blocked || p.total() > FLEX_LIMIT_MM + 1e-12 {
+                let target = self.config.fail_um.filter(|_| blocked).map_or(FLEX_LIMIT_MM, |um| um / 1000.);
                 let severity = if total_um > 75. + 1e-9 { "severe " } else { "" };
+                let limit = if blocked { format!(" exceeds the measured-projection limit of {} µm", target * 1000.) } else { String::new() };
                 let work = part_um.map_or_else(|| "part unavailable".to_string(), |v| format!("part {v:.1}"));
                 findings.push(Finding {
-                    kind: "flex", severity: "warning", op, op_name: None, mover: p.index, line: p.line, at: p.at,
+                    kind: "flex", severity: if blocked { "failure" } else { "warning" }, op, op_name: None, mover: p.index, line: p.line, at: p.at,
                     into: p.total(), obstacle: None, fixture: None, part: None,
-                    why: format!("{id} — {severity}estimated flex {total_um:.1} µm (tool {tool_um:.1} + {work}), {:.1} mm stickout", b.length),
+                    why: format!("{id} — {severity}estimated flex {total_um:.1} µm{limit} (tool {tool_um:.1} + {work}), {:.1} mm stickout", b.mount.length),
                     fix: if part_um.is_some_and(|v| v > tool_um) {
                         "Support the free end or rough before thinning the neck. Leave 0.15 mm for a light finish and repeat at zero offset.".into()
                     } else {
-                        format!("Check actual projection, shorten stickout if clearance allows, or reduce axial engagement toward {:.3} mm at the same chip load.", p.ap*FLEX_LIMIT_MM/p.total())
+                        format!("Check actual projection, shorten stickout if clearance allows, or reduce axial engagement toward {:.3} mm at the same chip load.", p.ap*target/p.total())
                     },
                 });
             }
@@ -215,9 +212,14 @@ impl<'a> Monitor<'a> {
                 r#move: p.index,
                 at: p.at,
                 tool: self.program.tools[p.slot].number,
-                stickout_mm: b.length,
-                measured_stickout: b.measured,
-                substrate: if b.hss { "hss" } else { "carbide" }.into(),
+                stickout_mm: b.mount.length,
+                measured_stickout: b.mount.measured,
+                substrate: if b.mount.hss { "hss" } else { "carbide" }.into(),
+                basis: if b.mount.measured { "measured" } else { "estimated" }.into(),
+                core_ratio: b.mount.core,
+                holder_compliance_um_per_n: b.mount.holder,
+                beam_um: p.force * b.beam * 1000.,
+                holder_um: p.force * b.mount.holder,
                 force_n: p.force,
                 ap_mm: p.ap,
                 ae_mm: p.ae,

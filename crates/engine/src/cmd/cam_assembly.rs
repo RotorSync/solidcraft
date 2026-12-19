@@ -552,7 +552,7 @@ fn sections_of(g: &Geometry, holder: Option<&Holder>) -> Vec<Section> {
 
 /// The collet and holder, bottom to top, from the machine's own measured nose when it has one.
 ///
-/// `at` is where the tool's own end is above the tip, mm — the height the first body stands at.
+/// `at` is the measured projection above the tip, or the legacy overall length when unmeasured.
 /// A machine with no profile gets the single cylinder the check has always used: the widest collet
 /// it takes, open-ended above the tool. A machine with one gets its own bodies, each with the
 /// shape the model measured — a collar about the axis, a cartridge boss and a head block that are

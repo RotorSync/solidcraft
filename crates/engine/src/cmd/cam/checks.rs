@@ -38,19 +38,19 @@ pub(super) fn verify_state(s: &mut Session, p: &Value) -> Result<Value> {
     // as that setup sees it (the body turned over, for side B).
     let count = s.cam.as_ref().map_or(1, |j| j.setup.setup_count());
     let setup = setup_choice(q.setup.as_deref(), count, CMD)?;
+    if q.flex_fail_um.is_some_and(|v| !v.is_finite() || v <= 0.) {
+        return Err(bad(CMD, "flex_fail_um must be finite and positive"));
+    }
     let mut seen = std::collections::HashSet::new();
     for v in &q.flex_tools {
-        let Some(t) = s.cam.as_ref().and_then(|j| j.tool_for(Some(v.tool))) else {
+        if s.cam.as_ref().and_then(|j| j.tool_for(Some(v.tool))).is_none() {
             return Err(bad(CMD, format!("unknown flex tool T{}", v.tool)));
-        };
-        if !seen.insert(v.tool) || v.substrate.as_deref().is_some_and(|x| !matches!(x, "carbide" | "hss"))
-            || v.stickout_mm.is_some_and(|x| !x.is_finite() || x <= 0. || t.overall_length.is_some_and(|l| x > l)
-                || x < t.tool.flute_length)
-        {
-            return Err(bad(CMD, format!("T{} needs one flex entry, carbide or hss, and stickout between flute and overall length", v.tool)));
+        }
+        if !seen.insert(v.tool) {
+            return Err(bad(CMD, format!("duplicate flex entry for T{}", v.tool)));
         }
     }
-    let mut result = verify_configured(s, cell, stock, limit, setup, 0.0, true, &q.flex_tools, true)?;
+    let mut result = verify_configured(s, cell, stock, limit, setup, 0.0, true, &q.flex_tools, q.flex_fail_um, true)?;
     if let Some(wanted) = coarsened_from {
         result.limits.push(format!(
             "checked at {cell:.3} mm rather than the default {wanted:.3} mm so the {:.1} x {:.1} mm stock fits the \
@@ -158,7 +158,8 @@ fn rotary_verification_field(stock: &StockModel, cell_mm: f64) -> crate::cmd::ca
 /// names the operation the operator would name.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rotary_report(
-    inputs: &[crate::schema::cam::CamFlexTool],
+    inputs: &[crate::cmd::cam_hold::ResolvedToolFlex],
+    fail_um: Option<f64>,
     s: &Session,
     job: &CamJob,
     stock: [f64; 3],
@@ -167,16 +168,19 @@ pub(super) fn rotary_report(
     limits: &mut Vec<String>,
     only: Option<u8>,
     lift: f64,
-) -> std::result::Result<cam_verify::Report, String> {
-    let body = s
-        .world_state()
-        .map_err(|e| e.to_string())?
-        .bodies
-        .iter()
-        .find(|b| b.name == job.body)
-        .cloned()
-        .ok_or_else(|| format!("the body `{}` the job machines is not in the design any more, so no cut was compared with the part", job.body))?;
-    let triangles = part_triangles(&body, job, cell_mm, job.setup.stock.part_offset)?;
+    unknown: &mut Vec<String>,
+) -> cam_verify::Report {
+    // An unavailable target disables surface comparison only. Keep the indexed stock,
+    // workpiece compliance and measured-tool policy in the same sweep.
+    let triangles = s.world_state().map_err(|e| e.to_string()).and_then(|state| {
+        let body = state.bodies.iter().find(|b| b.name == job.body)
+            .ok_or_else(|| format!("the body `{}` the job machines is not in the design any more, so no cut was compared with the part", job.body))?;
+        part_triangles(body, job, cell_mm, job.setup.stock.part_offset)
+    }).inspect_err(|why| {
+        if !unknown.contains(why) {
+            unknown.push(why.clone());
+        }
+    }).ok();
     let axis_z = job.rotary_axis_z();
     // One index cuts one face. The stock the other indexes are there to remove stands in this
     // index's field and always should, so the uncut check would refuse every rotary job for the
@@ -230,16 +234,19 @@ pub(super) fn rotary_report(
             continue;
         }
         let a = job.setup.index_of(index);
-        let turned: Vec<[[f64; 3]; 3]> = triangles.iter().map(|t| t.map(|p| rotate_about_x(p, 0.0, axis_z, a))).collect();
-        let (target, note) = cam_verify::Target::build(&turned, stock, cell_mm)?;
-        // A rotary program is read against the same maps its passes were planned on.
-        let mut target = target.planned_at(job.finest_surface_cell().unwrap_or(cell_mm));
-        if let Some(note) = note {
-            limits.push(note);
-        }
         let (program, walls) = cam_verify::program_of_setup_at_lift(job, setup, lift);
-        let local_order: Vec<String> = program.ops.iter().map(|o| o.id.clone()).collect();
-        intend_cone_ops(&mut target, job, &local_order, limits);
+        let target = triangles.as_ref().and_then(|mesh| {
+            let turned: Vec<_> = mesh.iter().map(|t| t.map(|p| rotate_about_x(p, 0.0, axis_z, a))).collect();
+            let (target, note) = cam_verify::Target::build(&turned, stock, cell_mm)
+                .inspect_err(|why| unknown.push(format!("A{a}°: {why}"))).ok()?;
+            let mut target = target.planned_at(job.finest_surface_cell().unwrap_or(cell_mm));
+            if let Some(note) = note {
+                limits.push(note);
+            }
+            let local_order: Vec<String> = program.ops.iter().map(|o| o.id.clone()).collect();
+            intend_cone_ops(&mut target, job, &local_order, limits);
+            Some(target)
+        });
         // The machine under the work is the 4th axis, not a table: a chuck and a tailstock, checked
         // by `rotary_checks`, not a bed the blank rests on.
         //
@@ -283,11 +290,11 @@ pub(super) fn rotary_report(
         // Stock and motion are both already in the presented index frame.
         let cfg = cam_verify::FlexSetup {
             walls: &walls,
-            setup, tools: inputs, stock: physical.as_ref(),
+            setup, tools: inputs, fail_um, stock: physical.as_ref(),
             cantilever: job.setup.rotary.as_ref().is_some_and(|r| !r.tailstock),
             modulus: crate::cmd::cam_plan::axial_modulus(s, &job.material),
         };
-        let mut report = cam_verify::verify_flex(&program, stock, cell_mm, Some(&target), limit, &bench, false, start.as_ref(), &[], cfg);
+        let mut report = cam_verify::verify_flex(&program, stock, cell_mm, target.as_ref(), limit, &bench, false, start.as_ref(), &[], cfg);
         let map: Vec<usize> = program.ops.iter().map(|o| job.operations.iter().position(|g| g.id == o.id).unwrap_or(0)).collect();
         for f in &mut report.findings {
             f.op = map.get(f.op).copied().unwrap_or(0);
@@ -324,7 +331,7 @@ pub(super) fn rotary_report(
         }
         merged.ms += report.ms;
     }
-    Ok(merged)
+    merged
 }
 
 /// The part and the bench a program is judged against, built in one place.
@@ -905,6 +912,8 @@ fn declined_levels(skip: &solidcraft_doc::cam::CamSkip) -> Vec<cam_verify::Decli
 /// rehearsal of. `0.0` is the program that cuts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct VerifyCacheKey {
+    mounts: Vec<(i64, u64, bool, bool, u64, u64)>,
+    fail_bits: Option<u64>,
     revision: u64,
     doc_writes: u64,
     ops: Vec<(String, usize)>,
@@ -922,13 +931,13 @@ pub(crate) fn run_verify(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, lim
 }
 
 pub(crate) fn run_verify_ex(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: usize, setup: Option<u8>, lift: f64, measure_deburr: bool) -> Result<CamVerifyResult> {
-    verify_configured(s, cell_mm, stock, limit, setup, lift, measure_deburr, &[], true)
+    verify_configured(s, cell_mm, stock, limit, setup, lift, measure_deburr, &[], None, true)
 }
 
 // Settlement runs every verification check but consumes no public access
 // report. Its partial reply must never escape via the public cache.
 pub(super) fn verify_settlement(s: &Session, cell: f64, side: u8) -> Result<CamVerifyResult> {
-    verify_configured(s, cell, None, cam_verify::NO_LIMIT, Some(side), 0.0, false, &[], false)
+    verify_configured(s, cell, None, cam_verify::NO_LIMIT, Some(side), 0.0, false, &[], None, false)
 }
 
 // Validate the placement and registration with the standard carry first.
@@ -949,21 +958,33 @@ pub(super) fn verification_carry(s: &Session, job: &CamJob, side: u8, stock: [f6
 
 #[allow(clippy::too_many_arguments)]
 fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: usize, setup: Option<u8>,
-    lift: f64, measure_deburr: bool, inputs: &[crate::schema::cam::CamFlexTool], public: bool) -> Result<CamVerifyResult> {
+    lift: f64, measure_deburr: bool, inputs: &[crate::schema::cam::CamFlexTool], threshold: Option<f64>, public: bool) -> Result<CamVerifyResult> {
     const CMD: &str = "cam.verify";
     let started = std::time::Instant::now();
     let Some(job) = s.cam.as_ref() else {
         return Err(bad(CMD, "there is no CAM job to check: create one with `cam.job.create`"));
     };
-    if job.operations.is_empty() {
-        return Err(bad(CMD, "the CAM job has no toolpath to check: add one with `cam.toolpath.add`"));
-    }
     let blank = stock.unwrap_or(job.stock.size);
     let stock = stock.unwrap_or_else(|| job.stock_envelope());
     if stock.iter().any(|v| !v.is_finite() || *v <= 0.0) {
         return Err(bad(CMD, format!("stock must be three positive sizes in millimetres, not {stock:?}")));
     }
+    let cacheable = public && inputs.is_empty() && threshold.is_none();
+    let fail_um = threshold.or(job.setup.flex_fail_um);
+    let mounts = job.tools.iter().map(|t| {
+        let Some(runtime) = inputs.iter().find(|v| v.tool == t.number) else {
+            return Ok(t.flex);
+        };
+        crate::cmd::cam_hold::ResolvedToolFlex::resolve(
+            &t.calibration, Some(runtime), job.machine.spindle.holder_compliance_um_per_n, t.tool.flute_length, t.overall_length,
+        ).map_err(|why| bad(CMD, format!("T{}: {why}", t.number)))
+    }).collect::<Result<Vec<_>>>()?;
+    if job.operations.is_empty() {
+        return Err(bad(CMD, "the CAM job has no toolpath to check: add one with `cam.toolpath.add`"));
+    }
     let cache_key = VerifyCacheKey {
+        mounts: mounts.iter().map(|m| (m.tool, m.length.to_bits(), m.measured, m.hss, m.core.to_bits(), m.holder.to_bits())).collect(),
+        fail_bits: fail_um.map(f64::to_bits),
         revision: s.revision,
         doc_writes: s.doc_writes,
         ops: job.operations.iter().map(|o| (o.id.clone(), o.segments.len())).collect(),
@@ -975,7 +996,7 @@ fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: 
         lift_bits: lift.to_bits(),
         measure_deburr,
     };
-    if public && inputs.is_empty() && let Ok(cache) = job.verify_cache.lock()
+    if cacheable && let Ok(cache) = job.verify_cache.lock()
         && let Some((_, hit)) = cache.iter().find(|(k, _)| *k == cache_key)
     {
         return Ok(hit.clone());
@@ -998,14 +1019,14 @@ fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: 
     let have_spindle: bool;
     let plate: [f64; 2];
     let target_cell: Option<f64>;
-    let mut triangles: usize;
+    let triangles: usize;
     let mut report = if every_setup {
         limits.push(format!(
             "the whole job is checked one setup at a time: this is {count} programs written in {count} frames, and a side's cuts judged \
              against the other side's map are phantom gouges rather than defects. Each setup is judged against the part as that side sees it \
              (the blank turned over, for side B) on the stock that setup starts from, and this verdict is the worst of them"
         ));
-        let merged = verify_every_setup(inputs, s, job, stock, cell_mm, limit, lift, &mut unknown, &mut limits)?;
+        let merged = verify_every_setup(&mounts, fail_um, s, job, stock, cell_mm, limit, lift, &mut unknown, &mut limits)?;
         op_ids = merged.op_ids;
         tools = merged.tools;
         have_spindle = merged.spindle;
@@ -1061,14 +1082,7 @@ fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: 
             // One field per index, the part turned to meet it: a 2.5D field cannot hold a wall, and a
             // face cut at A90 is a wall in the part's own frame. `setup: Some(i)` is the post gate
             // checking just the program it is about to write; `None` is the whole job.
-            match rotary_report(inputs, s, job, stock, cell_mm, limit, &mut limits, setup, lift) {
-                Ok(report) => report,
-                Err(why) => {
-                    unknown.push(why);
-                    triangles = 0;
-                    cam_verify::verify_on_with(&program, stock, cell_mm, None, limit, &bench, lift <= 0.0)
-                }
-            }
+            rotary_report(&mounts, fail_um, s, job, stock, cell_mm, limit, &mut limits, setup, lift, &mut unknown)
         } else {
             // **An air cut removes nothing, and the check is told so.** Every other question this pass
             // asks — a gouge, a collision, a rapid into material, a cut below the table or through the
@@ -1091,7 +1105,7 @@ fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: 
             let declined: Vec<cam_verify::DeclinedLevel> =
                 job.setup.skipped.iter().chain(job.rebuild_declines.iter()).flat_map(declined_levels).collect();
             cam_verify::verify_observed(&program, stock, cell_mm, target.as_ref(), limit, &bench, lift <= 0.0, start.as_ref(), &declined,
-                cam_verify::FlexSetup { walls: &[], setup: setup.unwrap_or(0), tools: inputs, stock: None, cantilever: false, modulus: None },
+                cam_verify::FlexSetup { walls: &[], setup: setup.unwrap_or(0), tools: &mounts, fail_um, stock: None, cantilever: false, modulus: None },
                 edges.as_mut().map(|e| e as &mut dyn cam_verify::SweepObserver))
         };
         // **What the map could not place.** A shaped flank inside a cell of ground the raster cannot
@@ -1314,8 +1328,8 @@ fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: 
             (_, None) => limits.push(format!("T{} is not a library tool, so its cut is not compared with a material preset", t.number)),
             _ => {}
         }
-        if t.overall_length.is_none() {
-            limits.push(format!("T{}'s overall length is not stated, so its collet and holder were not checked", t.number));
+        if t.stickout_mm.or(t.overall_length).is_none() {
+            limits.push(format!("T{}'s overall length is not stated and no projection was measured, so its collet and holder were not checked", t.number));
         }
         match &t.holder {
             // The machine's nose, body by body: what the check swept instead of one cylinder.
@@ -1377,6 +1391,7 @@ fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: 
         // class of stop as a feed the controller clips — and, like every other failure here, it is
         // the gate `cam.post` refuses on rather than a second, private one.
         "power",
+        "flex",
     ];
     let verdict: String = if rotary_findings.iter().any(|f| f.severity == "failure") {
         "STOCK".to_string()
@@ -1442,7 +1457,7 @@ fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: 
         warnings
     );
     if !report.flex.is_empty() {
-        limits.push("Flex is an average milling load estimate using an equivalent 80% core. Unless supplied, projection assumes flute length plus 3 mm (bounded by overall length) and carbide. Axial thrust and vibration are excluded.".into());
+        limits.push("Flex is an average milling load estimate with per-tool calibration. Defaults are 80% core, carbide, flute length plus 3 mm (bounded by overall length) and machine holder compliance or zero. Axial thrust and vibration are excluded.".into());
     }
     let access = if public {
         super::super::cam_access::report(
@@ -1492,7 +1507,7 @@ fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: 
         limits,
         unknown,
     };
-    if public && inputs.is_empty() && let Ok(mut cache) = job.verify_cache.lock() {
+    if cacheable && let Ok(mut cache) = job.verify_cache.lock() {
         if cache.len() >= 8 {
             cache.remove(0);
         }
@@ -1537,7 +1552,8 @@ struct Merged {
 
 #[allow(clippy::too_many_arguments)]
 fn verify_every_setup(
-    inputs: &[crate::schema::cam::CamFlexTool],
+    inputs: &[crate::cmd::cam_hold::ResolvedToolFlex],
+    fail_um: Option<f64>,
     s: &Session,
     job: &CamJob,
     stock: [f64; 3],
@@ -1636,7 +1652,7 @@ fn verify_every_setup(
                 .flat_map(|k| declined_levels(k))
                 .collect();
             cam_verify::verify_observed(&program, stock, cell_mm, target.as_ref(), limit, &bench, lift <= 0.0, start.as_ref(), &declined,
-                cam_verify::FlexSetup { walls: &[], setup: side, tools: inputs, stock: None, cantilever: false, modulus: None },
+                cam_verify::FlexSetup { walls: &[], setup: side, tools: inputs, fail_um, stock: None, cantilever: false, modulus: None },
                 edges.as_mut().map(|e| e as &mut dyn cam_verify::SweepObserver))
         };
         if report.granular_cells > 0 {
@@ -2748,7 +2764,7 @@ pub(super) fn observed_deburr(job: &CamJob, cell: f64, full: bool) -> Option<Edg
         None,
         &[],
         cam_verify::FlexSetup {
-            walls: &[], setup: 0,
+            walls: &[], setup: 0, fail_um: None,
             tools: &[],
             stock: None,
             cantilever: false,

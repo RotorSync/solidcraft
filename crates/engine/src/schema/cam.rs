@@ -45,6 +45,7 @@ pub struct CamFaceParam {
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CamJobParams {
+    pub flex_fail_um: Option<f64>,
     /// The face to machine. Defaults to the selected face. Named either way `model.faces` prints
     /// it — the bare `index`, or the pair `{body, index}` — so a face read off the topology tool
     /// is the request, unmodified.
@@ -113,6 +114,10 @@ pub struct CamJobParams {
     /// Overall length, mm — tip to the end of the shank. Omitted, the simulator draws no shank.
     #[serde(default)]
     pub overall_length: Option<f64>,
+    pub stickout_mm: Option<f64>,
+    pub substrate: Option<String>,
+    pub core_ratio: Option<f64>,
+    pub holder_compliance_um_per_n: Option<f64>,
     /// Full included tip angle of a pointed cutter, degrees.
     #[serde(default)]
     pub tip_angle: Option<f64>,
@@ -465,6 +470,10 @@ pub struct CamToolParam {
     /// simulation draws the cutter to this length.
     #[serde(default)]
     pub overall_length: Option<f64>,
+    pub stickout_mm: Option<f64>,
+    pub substrate: Option<String>,
+    pub core_ratio: Option<f64>,
+    pub holder_compliance_um_per_n: Option<f64>,
     /// Full included angle of a pointed tip, degrees (default: the library tool's). A drill with
     /// none is drawn at the ISO 118° point; an engraving or chamfer bit with none is not drawn as
     /// a cone at all, because its angle is what a cone is.
@@ -538,6 +547,7 @@ pub struct CamToolParam {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CamJobSetParams {
+    pub flex_fail_um: Option<f64>,
     /// The blank, `[x, y, z]` mm. Every side has to be a positive number.
     #[serde(default)]
     pub stock: Option<[f64; 3]>,
@@ -2039,6 +2049,7 @@ pub struct CamExportParams {
 /// nothing it would have to compute for itself.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct CamJobView {
+    pub flex_fail_um: Option<f64>,
     /// The body being machined.
     pub body: String,
     /// The setups the job holds, in order: `a` always, `b` when the part is cut on both sides.
@@ -2275,6 +2286,7 @@ pub struct CamClearanceView {
 /// The cutter a job uses.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct CamToolView {
+    pub flex: CamMountView,
     pub id: String,
     /// The tool's name, as the setup sheet prints it: the library tool's own, or `T<slot>`.
     pub name: String,
@@ -2306,6 +2318,10 @@ pub struct CamToolView {
     /// Overall length, mm, tip to the end of the shank — what the simulator draws the tool to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overall_length: Option<f64>,
+    pub stickout_mm: Option<f64>,
+    pub substrate: Option<String>,
+    pub core_ratio: Option<f64>,
+    pub holder_compliance_um_per_n: Option<f64>,
     /// Full included tip angle, degrees, when the cutter has a point.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tip_angle: Option<f64>,
@@ -3223,10 +3239,22 @@ pub struct CamAirCutView {
     /// number a too-small lift is refused with, and the default a dry run with no number uses.
     pub minimum_lift_mm: f64,
 }
+/// Effective values. Only the projection determines measured versus estimated basis.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct CamMountView {
+    pub stickout_mm: f64,
+    pub basis: String,
+    pub substrate: String,
+    pub core_ratio: f64,
+    pub holder_compliance_um_per_n: f64,
+}
+
 /// Runtime measurements, keyed by mounted tool number. Never persisted in a design.
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CamFlexTool {
+    pub core_ratio: Option<f64>,
+    pub holder_compliance_um_per_n: Option<f64>,
     pub tool: i64,
     pub stickout_mm: Option<f64>,
     pub substrate: Option<String>,
@@ -3243,6 +3271,11 @@ pub struct CamFlexPeak {
     pub tool: i64,
     pub stickout_mm: f64,
     pub measured_stickout: bool,
+    pub basis: String,
+    pub core_ratio: f64,
+    pub holder_compliance_um_per_n: f64,
+    pub beam_um: f64,
+    pub holder_um: f64,
     pub substrate: String,
     pub force_n: f64,
     pub ap_mm: f64,
@@ -3289,6 +3322,7 @@ pub struct CamFlex {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CamVerifyParams {
+    pub flex_fail_um: Option<f64>,
     /// Optional tip-to-collet distances and substrates ("carbide" or "hss").
     #[serde(default)]
     pub flex_tools: Vec<CamFlexTool>,
@@ -4735,6 +4769,7 @@ pub struct CamSheetLoadingView {
 /// One row of the setup sheet's tool table.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct CamSheetToolView {
+    pub flex: CamMountView,
     /// The ATC pocket, `T1`..`T6`.
     pub slot: i64,
     /// The tool's name (the library's, or `T<slot>`).

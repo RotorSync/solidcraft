@@ -19,6 +19,10 @@ fn names_a_cutter(q: &CamJobParams) -> bool {
         || q.flutes.is_some()
         || q.flute_length.is_some()
         || q.overall_length.is_some()
+        || q.stickout_mm.is_some()
+        || q.substrate.is_some()
+        || q.core_ratio.is_some()
+        || q.holder_compliance_um_per_n.is_some()
         || q.tip_angle.is_some()
         || q.corner_radius.is_some()
         || q.tip_diameter.is_some()
@@ -57,6 +61,10 @@ fn inherited_rack(job: &CamJob, material: &str) -> Vec<CamToolParam> {
                 flutes: Some(t.tool.flutes),
                 flute_length: t.flute_length,
                 overall_length: t.overall_length,
+                stickout_mm: t.calibration.stickout_mm,
+                substrate: t.calibration.substrate.clone(),
+                core_ratio: t.calibration.core_ratio,
+                holder_compliance_um_per_n: t.calibration.holder_compliance_um_per_n,
                 tip_angle: t.tip_angle,
                 corner_radius: t.corner_radius,
                 tip_diameter: t.tip_diameter,
@@ -569,6 +577,9 @@ pub(crate) fn job_create(s: &mut Session, p: &Value) -> Result<Value> {
     // clearance are read from, so dropping them posted "1 flutes" and a check that said the shank
     // was never measured. A job that names a cutter of its own describes a new setup and inherits
     // nothing; a list of tools is the rack and replaces it.
+    if q.tools.is_some() && (q.stickout_mm.is_some() || q.substrate.is_some() || q.core_ratio.is_some() || q.holder_compliance_um_per_n.is_some()) {
+        return Err(bad(CMD, "supply calibration inside each tools entry when specifying a rack"));
+    }
     let inherited = match (&q.tools, names_a_cutter(&q)) {
         (None, false) => s.cam.as_ref().map(|job| inherited_rack(job, &material)),
         _ => None,
@@ -643,8 +654,12 @@ pub(crate) fn job_create(s: &mut Session, p: &Value) -> Result<Value> {
                 flutes: q.flutes.unwrap_or(1),
                 // The single-cutter form can describe the tool's shape too, when the caller knows
                 // it. Omitted stays `None`: the simulator draws what the job states and no more.
-                flute_length: q.flute_length.filter(|f| f.is_finite() && *f > 0.0),
-                overall_length: q.overall_length.filter(|f| f.is_finite() && *f > 0.0),
+                flute_length: q.flute_length,
+                overall_length: q.overall_length,
+                stickout_mm: q.stickout_mm,
+                substrate: q.substrate.clone(),
+                core_ratio: q.core_ratio,
+                holder_compliance_um_per_n: q.holder_compliance_um_per_n,
                 tip_angle: q.tip_angle.filter(|a| a.is_finite() && *a > 0.0 && *a < 180.0),
                 corner_radius: q.corner_radius.filter(|r| r.is_finite() && *r > 0.0),
                 tip_diameter: q.tip_diameter.filter(|d| d.is_finite() && *d > 0.0),
@@ -689,6 +704,7 @@ pub(crate) fn job_create(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let setup = solidcraft_doc::cam::CamSetup {
+        flex_fail_um: q.flex_fail_um,
         machine: profile.id.clone(),
         name: q.name.clone().unwrap_or_default(),
         body: body_name,
@@ -832,6 +848,7 @@ pub(crate) fn job_set(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Other("there is no CAM job to set up: run `cam.job.create` first, with the face to machine selected".to_string()));
     };
     if q.stock.is_none()
+        && p.get("flex_fail_um").is_none()
         && q.part_offset.is_none()
         && q.align.is_none()
         && q.margin.is_none()
@@ -852,6 +869,10 @@ pub(crate) fn job_set(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     let mut setup = job.setup.clone();
+    // Omit to retain the policy, explicit null clears it.
+    if p.get("flex_fail_um").is_some() {
+        setup.flex_fail_um = q.flex_fail_um;
+    }
     // **A margin on its own is not a request**: it is the number an alignment is derived at, and
     // with no alignment it would be a setting that moves nothing — the silent no-op this command's
     // "nothing to set" refusal exists to prevent. Refused by name, with the field that goes with it.
@@ -1367,6 +1388,10 @@ pub(super) fn tool_from_param(
         .unwrap_or_else(|| format!("T{}", p.number));
 
     Ok(solidcraft_doc::cam::CamTool {
+        stickout_mm: p.stickout_mm,
+        substrate: p.substrate.clone(),
+        core_ratio: p.core_ratio,
+        holder_compliance_um_per_n: p.holder_compliance_um_per_n,
         number: p.number,
         diameter,
         shank,
@@ -16051,7 +16076,19 @@ pub(super) fn resolve_tool(
         }
     }
 
+    let calibration = crate::schema::cam::CamFlexTool {
+        tool: t.number,
+        stickout_mm: t.stickout_mm,
+        substrate: t.substrate.clone(),
+        core_ratio: t.core_ratio,
+        holder_compliance_um_per_n: t.holder_compliance_um_per_n,
+    };
+    let flex = crate::cmd::cam_hold::ResolvedToolFlex::resolve(
+        &calibration, None, profile.spindle.holder_compliance_um_per_n, tool.flute_length, t.overall_length.or(lib_overall),
+    ).map_err(|why| bad(cmd, format!("{at}: {why}")))?;
     Ok(JobTool {
+        calibration,
+        flex,
         tool,
         number: t.number,
         shank,
@@ -16170,6 +16207,9 @@ pub(super) fn sketch_region(
 /// reopened from a design cannot be planned differently from the one that was set up. It reads
 /// the design and computes; it does not touch the session or the document.
 pub(super) fn plan_job(s: &Session, setup: &solidcraft_doc::cam::CamSetup, known: Option<MachineProfile>, cmd: &'static str) -> Result<CamJob> {
+    if setup.flex_fail_um.is_some_and(|v| !v.is_finite() || v <= 0.) {
+        return Err(bad(cmd, "flex_fail_um must be finite and positive"));
+    }
     let state = s.world_state()?;
     let body = state.bodies.iter().find(|b| b.name == setup.body).ok_or_else(|| bad(cmd, format!("there is no body named `{}`", setup.body)))?;
     let face = usize::try_from(setup.face).map_err(|_| bad(cmd, "the face index is too large"))?;

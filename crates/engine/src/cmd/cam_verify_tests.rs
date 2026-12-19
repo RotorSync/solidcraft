@@ -30,6 +30,7 @@ fn tool(flute: Option<f64>) -> ToolDims {
         radius: 3.175,
         shank_radius: 3.175,
         flute_length: flute,
+        stickout_mm: None,
         overall_length: None,
         holder_radius: 4.0,
         holder: None,
@@ -331,6 +332,7 @@ fn a_short_fluted_cutter_is_reported_with_its_shank_in_the_wall() {
             radius: 1.0,
             shank_radius: 1.5875,
             flute_length: Some(3.0),
+            stickout_mm: None,
             overall_length: None,
             holder_radius: 4.0,
             holder: None,
@@ -406,6 +408,7 @@ fn an_operation_cutting_harder_than_its_preset_is_a_load_finding() {
             radius: 3.175,
             shank_radius: 3.175,
             flute_length: Some(17.0),
+            stickout_mm: None,
             overall_length: None,
             holder_radius: 4.0,
             holder: None,
@@ -485,6 +488,22 @@ const DEEP: [f64; 3] = [40.0, 40.0, 40.0];
 /// The bench under `DEEP`: the table at the deep blank's own underside, the same plate and hole.
 fn deep_bench() -> Bench {
     Bench { table_z: Some(-DEEP[2]), material: "aluminum_6061".to_string(), ..bench() }
+}
+
+#[test]
+fn wave15_measured_holder_clearance() {
+    let mut dims = tool(None);
+    dims.radius = 1.;
+    dims.holder_radius = 4.;
+    dims.overall_length = Some(38.);
+    let mut p = Program {
+        moves: vec![move_of(0, [-10., 3., -25.], [10., 3., -25.], false, 1.)],
+        ops: one_op(1., 1.), tools: vec![dims], spindle: None,
+    };
+    let check = |p: &Program| verify_on(p, DEEP, 0.2, None, 24, &deep_bench());
+    assert!(check(&p).findings.is_empty());
+    p.tools[0].stickout_mm = Some(22.);
+    assert!(check(&p).findings.iter().any(|f| f.kind == "collision" && (f.into - 3.).abs() < 1e-8));
 }
 
 #[test]
@@ -1947,6 +1966,7 @@ fn a_ball_nose_is_swept_as_its_ball_not_as_the_cylinder_it_is_sold_by() {
         radius: 3.0,
         shank_radius: 3.0,
         flute_length: Some(12.0),
+        stickout_mm: None,
         overall_length: Some(20.0),
         holder_radius: 4.0,
         holder: None,
@@ -2044,6 +2064,7 @@ fn engraving_bit() -> ToolDims {
         radius: 1.5875,
         shank_radius: 1.5875,
         flute_length: Some(17.0),
+        stickout_mm: None,
         overall_length: Some(40.0),
         holder_radius: 4.0,
         holder: None,
@@ -3942,6 +3963,27 @@ mod wave10_tests {
     use crate::cmd::cam_stock::StockModel;
     use crate::schema::cam::CamFlexTool;
 
+    fn mount(length: Option<f64>) -> crate::cmd::cam_hold::ResolvedToolFlex {
+        let input = CamFlexTool { tool: 1, stickout_mm: length, substrate: None, core_ratio: None, holder_compliance_um_per_n: None };
+        crate::cmd::cam_hold::ResolvedToolFlex::resolve(&input, None, None, 10., Some(38.)).unwrap()
+    }
+
+    #[test]
+    fn wave15_calibrated_threshold() {
+        let p = slot(1);
+        let check = |length, fail_um| {
+            let tools = [mount(length)];
+            let cfg = FlexSetup { fail_um, walls: &[], setup: 0, tools: &tools, stock: None, cantilever: false, modulus: None };
+            verify_flex(&p, STOCK, 0.1, None, 50, &bench(), false, None, &[], cfg)
+        };
+        let peak = check(None, None).flex[0].total_um;
+        assert!(peak > 0. && peak < 30.);
+        for (length, threshold, fail) in [(None, peak / 2., false), (Some(13.), peak, false), (Some(13.), peak / 2., true)] {
+            let r = check(length, Some(threshold));
+            assert_eq!(r.findings.iter().any(|f| f.kind == "flex" && f.severity == "failure"), fail);
+        }
+    }
+
     fn slot(n: usize) -> Program {
         let mut cutter = tool(Some(10.));
         cutter.radius = 1.;
@@ -3963,7 +4005,7 @@ mod wave10_tests {
 
     fn run_with_walls(p: &Program, length: f64, setup: u8, free: bool, target: Option<&Target>, walls: &[Option<bool>]) -> Report {
         let stock = StockModel::blank(STOCK);
-        let tools = [CamFlexTool { tool: 1, stickout_mm: Some(length), substrate: None }];
+        let tools = [mount(Some(length))];
         verify_flex(
             p,
             STOCK,
@@ -3974,7 +4016,7 @@ mod wave10_tests {
             false,
             None,
             &[],
-            FlexSetup { walls, setup, tools: &tools, stock: Some(&stock), cantilever: free, modulus: Some(3500.) },
+            FlexSetup { fail_um: None, walls, setup, tools: &tools, stock: Some(&stock), cantilever: free, modulus: Some(3500.) },
         )
     }
 
@@ -4037,7 +4079,7 @@ mod wave10_tests {
         // Both a split verifier and a conservative solid envelope must account
         // for all five mm of flute contact without charging the void.
         for (start, stock) in [(Some(&split), None), (Some(&split), Some(&physical)), (None, Some(&physical))] {
-            let cfg = FlexSetup { walls: &[], setup: 0, tools: &[], stock, cantilever: stock.is_some(), modulus: Some(3500.) };
+            let cfg = FlexSetup { fail_um: None, walls: &[], setup: 0, tools: &[mount(None)], stock, cantilever: stock.is_some(), modulus: Some(3500.) };
             let r = verify_flex(&p, STOCK, 0.5, None, 50, &bench(), false, start, &[], cfg);
             let peak = &r.flex[0];
             assert_eq!(peak.ap_mm, 5.);
@@ -4054,7 +4096,7 @@ mod wave10_tests {
         let stock = StockModel::from_field(field);
         let p = slot(1);
         for (cantilever, modulus) in [(false, Some(3500.)), (true, None)] {
-            let cfg = FlexSetup { walls: &[], setup: 0, tools: &[], stock: Some(&stock), cantilever, modulus };
+            let cfg = FlexSetup { fail_um: None, walls: &[], setup: 0, tools: &[mount(None)], stock: Some(&stock), cantilever, modulus };
             let r = verify_flex(&p, STOCK, 0.1, None, 50, &bench(), false, None, &[], cfg);
             let peak = &r.flex[0];
             assert!((peak.ap_mm - 0.2).abs() < 1e-9);
@@ -4148,7 +4190,7 @@ mod wave10_tests {
             margin: 1.,
         });
         let before = verify_on_with(&p, STOCK, 0.1, Some(&map), 50, &b, false);
-        let cfg = FlexSetup { walls: &[], setup: 0, tools: &[], stock: None, cantilever: false, modulus: None };
+        let cfg = FlexSetup { fail_um: None, walls: &[], setup: 0, tools: &[mount(None)], stock: None, cantilever: false, modulus: None };
         let after = verify_flex(&p, STOCK, 0.1, Some(&map), 50, &b, false, None, &[], cfg);
         assert!(before.obstacle_moves > 0);
         let counts = |r: &Report| (r.gouge_cells, r.clearance_cells, r.obstacle_moves, r.failures);

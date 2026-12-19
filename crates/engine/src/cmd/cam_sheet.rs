@@ -209,6 +209,7 @@ pub fn sheet_of(
         .tools
         .iter()
         .map(|t| CamSheetToolView {
+            flex: t.flex.clone(),
             slot: t.slot,
             name: t.name.clone(),
             kind: t.type_name.clone(),
@@ -1742,6 +1743,7 @@ pub fn text_of(sheet: &CamSetupSheetView) -> Vec<String> {
             f3(t.stepover),
             t.name
         ));
+        labelled(&mut out, "     ", &mount_text(t), width);
         if let Some(lib) = &t.library {
             let preset = t.material.as_deref().map(|m| format!(" · {m} preset")).unwrap_or_default();
             labelled(&mut out, "     ", &format!("{lib}{preset}"), width);
@@ -2073,6 +2075,13 @@ pub fn text_of(sheet: &CamSetupSheetView) -> Vec<String> {
         }
     }
     out
+}
+
+fn mount_text(t: &CamSheetToolView) -> String {
+    let m = &t.flex;
+    let basis = if m.basis == "measured" { "measured" } else { "estimated — confirm before cutting" };
+    format!("Stickout {:?} mm ({basis}) · {} · core ratio {} · holder {} µm/N",
+        m.stickout_mm, m.substrate, m.core_ratio, m.holder_compliance_um_per_n)
 }
 
 /// `S2`, or `—` when this machine has no collet change it honours for the shank.
@@ -2417,6 +2426,7 @@ pub fn html_of(sheet: &CamSetupSheetView) -> String {
         h.push_str("<tr>");
         h.push_str(&format!("<td><b>T{}</b></td>", t.slot));
         h.push_str(&format!("<td>{}", esc(&t.name)));
+        h.push_str(&format!("<span class=\"tool-note\">{}</span>", esc(&mount_text(t))));
         if let Some(lib) = &t.library {
             let preset = t.material.as_deref().map(|m| format!(" · {m}")).unwrap_or_default();
             h.push_str(&format!("<span class=\"tool-note\">{}{}</span>", esc(lib), esc(&preset)));

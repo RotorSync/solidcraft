@@ -624,6 +624,8 @@ impl PlacedRegion {
 /// the numbers it runs at, and what the machine said about it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct JobTool {
+    pub calibration: crate::schema::cam::CamFlexTool,
+    pub(crate) flex: crate::cmd::cam_hold::ResolvedToolFlex,
     /// The cutter, as `cam-core` sees it. Its id is `T<number>`, which is the post's `T` word.
     pub tool: Tool,
     /// The ATC slot, `T1`..`T6` on the Carvera.
@@ -686,6 +688,11 @@ pub struct JobTool {
 }
 
 impl JobTool {
+    /// Only an actual projection can supersede legacy assembly placement.
+    pub(crate) fn holder_start(&self) -> Option<f64> {
+        self.calibration.stickout_mm.or(self.overall_length)
+    }
+
     /// Derived rates are a single prescription. Any override retires the entire tuple.
     pub(crate) fn allows_thermal_rates(&self, op: &solidcraft_doc::cam::CamOperation) -> bool {
         self.auto_rates && !self.settings.pin_feed && self.settings.rpm.is_none()
@@ -1660,7 +1667,7 @@ pub const COMMANDS: &[CommandSpec] = &[
              volumes the program must not enter — a clamp, a fixture plate, the chuck — in the job's own frame (X and Y \
              centred on the blank, Z = 0 at its top), each held to its own margin; an operation is routed around one, a \
              rapid over it, and a cut that has to enter one is refused naming it; tools?: [{number, library?, material?, \
-             diameter?, shank?, flutes?, flute_length?, overall_length?, rpm?, feed?, plunge?, stepdown?, stepover?, \
+             diameter?, shank?, flutes?, flute_length?, overall_length?, stickout_mm?, substrate?, core_ratio?, holder_compliance_um_per_n?, rpm?, feed?, plunge?, stepdown?, stepover?, \
              kind?, name?}] the job's rack, whole, one cutter per ATC pocket — omitted, the rack the job before this one \
              held is kept, so the flute count and the two lengths an operator set with `cam.tools.set` stay in the \
              pockets when a job is built again; a job that names a cutter of its own (`tool_diameter`, `flutes`, \

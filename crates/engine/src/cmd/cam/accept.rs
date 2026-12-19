@@ -40,6 +40,10 @@ const REASON_MIN_WORDS: usize = 2;
 ///
 /// One function for the post's gate, the accept command and the tests, so "accepted" is one rule.
 pub(crate) fn acceptance<'a>(accepted: &'a [CamAccepted], setup: u8, f: &CamFinding) -> Option<&'a CamAccepted> {
+    // A saved record may have bypassed the command that validates new acceptances.
+    if !is_leftover_kind(&f.kind) {
+        return None;
+    }
     accepted.iter().find(|a| a.setup == setup && a.accepts(f.kind.as_str(), f.op.as_str(), f.at, f.into_mm))
 }
 

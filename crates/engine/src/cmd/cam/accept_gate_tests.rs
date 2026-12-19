@@ -266,3 +266,16 @@ fn the_narrowing_box_is_read_from_both_spellings_the_reply_prints() {
     .expect("a place in a list reads the printed spelling too");
     assert!(entry.at_tol_mm.is_some());
 }
+
+#[test]
+fn wave15_persisted_records_only_waive_leftovers() {
+    for kind in ["flex", "collision", "gouge", "power", "missed_material", "unfinished_allowance"] {
+        let f = finding(kind, "failure", 1);
+        let saved: solidcraft_doc::cam::CamAccepted = serde_json::from_value(serde_json::json!({
+            "setup": 0, "kind": kind, "op": f.op, "at": f.at, "into_mm": f.into_mm, "reason": "saved decision"
+        })).unwrap();
+        let (blocking, accepted) = super::split_failures(&[f], &[saved], 0);
+        let expected = if matches!(kind, "missed_material" | "unfinished_allowance") { (0, 1) } else { (1, 0) };
+        assert_eq!((blocking.len(), accepted.len()), expected, "{kind}");
+    }
+}

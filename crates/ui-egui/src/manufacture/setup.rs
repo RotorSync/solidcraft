@@ -43,6 +43,7 @@ impl Default for SetupForm {
         // cutter written out, so an operator who changes nothing gets the job they always got.
         SetupForm {
             tools: vec![ToolRow {
+                mounted_slot: None,
                 slot: "1".to_string(),
                 name: String::new(),
                 kind: "flat".to_string(),

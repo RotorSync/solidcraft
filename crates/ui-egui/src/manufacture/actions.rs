@@ -234,6 +234,7 @@ pub(super) fn apply(app: &mut SolveApp, actions: Vec<Action>) {
                         // A new cutter: its numbers are the library's, so the row's overrides go and
                         // the preset that comes back fills them in.
                         row.library = id;
+                        row.mounted_slot = None;
                         row.name.clear();
                         row.kind.clear();
                         clear_numbers(row);

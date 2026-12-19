@@ -188,6 +188,11 @@ pub(super) fn trimmed(v: f64) -> String {
 /// to fit a change the new profile cannot make at all.
 pub(super) fn tool_view(job: &CamJob, t: &JobTool) -> CamToolView {
     CamToolView {
+        stickout_mm: t.calibration.stickout_mm,
+        substrate: t.calibration.substrate.clone(),
+        core_ratio: t.calibration.core_ratio,
+        holder_compliance_um_per_n: t.calibration.holder_compliance_um_per_n,
+        flex: t.flex.view(),
         id: t.tool.id.clone(),
         name: t.name.clone(),
         library: t.library.clone(),
@@ -570,6 +575,7 @@ impl CamJobView {
             })
             .collect();
         CamJobView {
+            flex_fail_um: job.setup.flex_fail_um,
             body: job.body.clone(),
             name: job.name.clone(),
             // The setups this job holds: side A always, side B when the part is cut on both

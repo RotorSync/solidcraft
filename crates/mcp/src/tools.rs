@@ -29,6 +29,21 @@ const VIEWS: &[&str] = &["iso", "home", "front", "back", "top", "bottom", "left"
 /// What `check_parameters` can report.
 const REPORTS: &[&str] = &["measure", "cylinders", "errors"];
 
+fn mount_override_schema() -> Value {
+    let mut props = mount_properties();
+    props["tool"] = json!({"type":"integer"});
+    json!({"type":"object","properties":props,"required":["tool"],"additionalProperties":false})
+}
+
+fn mount_properties() -> Value {
+    json!({
+        "stickout_mm": {"type":"number","exclusiveMinimum":0,"description":"Measured collet-to-tip projection in mm"},
+        "substrate": {"type":"string","enum":["carbide","hss"]},
+        "core_ratio": {"type":"number","minimum":0.4,"maximum":1.0},
+        "holder_compliance_um_per_n": {"type":"number","minimum":0}
+    })
+}
+
 /// The `expect` argument of `execute` and `batch`: what the design should measure once the
 /// call has gone through.
 fn expect_schema() -> Value {
@@ -779,7 +794,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "face_allowance": {"type": "number", "description": "Top facing skim allowance in mm"},
                     "corner": string("Blank placement corner on the bed, e.g. \"front_left\", \"back_left\", \"center\""),
                     "corner_margin": {"type": "number", "description": "Margin from the machine corner in mm"},
-                    "tools": {"type": "array", "items": {"type": "object"}, "description": "Optional custom tool rack entries (same format as cam.job.create)"},
+                    "flex_fail_um": {"type":"number","exclusiveMinimum":0,"description":"Save a failure limit for measured projections"},
+                    "tools": {"type": "array", "items": {"type": "object","properties":mount_properties()}, "description": "Optional custom tool rack entries (same format as cam.job.create)"},
                     "plan": {"type": "boolean", "description": "Run cam.plan after creating/updating the job (default true)"},
                     "auto_load": {"type": "boolean", "description": "Allow cam.plan to propose loading cutters from the library (default false)"},
                     "alternatives": {"type": "boolean", "description": "Include alternative tool proposals in cam.plan (default false)"},
@@ -864,6 +880,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "setup": {"anyOf": [{"type": "integer"}, {"type": "string"}], "description": "Setup index (0, 1) or label (\"a\", \"b\")"},
                     "cell_mm": {"type": "number", "description": "Optional verification grid cell size in mm (auto-fits large blanks when omitted)"},
                     "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of findings to return"},
+                    "flex_fail_um": {"type":"number","exclusiveMinimum":0,"description":"Failure limit for measured projections on this check only"},
+                    "flex_tools": {"type":"array","items":mount_override_schema()},
                     "accept_finding": {
                         "type": "object",
                         "description": "Optional finding to acknowledge via cam.verify.accept before verifying: {id, reason}",
@@ -1678,7 +1696,7 @@ fn cam_prepare(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<Value, Str
         }
     };
 
-    let mut create_params = pick(a, &["material", "machine", "stock", "margin", "face_allowance", "tools"]);
+    let mut create_params = pick(a, &["material", "machine", "stock", "margin", "face_allowance", "tools", "flex_fail_um"]);
     if let Some(body) = &body_name {
         if let Some(face) = a.get("face").and_then(Value::as_u64) {
             create_params["face"] = json!({"body": body, "index": face});
@@ -1842,7 +1860,7 @@ fn cam_verify(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<Value, Stri
         }
         exec(b, "cam.verify.accept", ap)?;
     }
-    exec(b, "cam.verify", pick(a, &["setup", "cell_mm", "limit"]))
+    exec(b, "cam.verify", pick(a, &["setup", "cell_mm", "limit", "flex_tools", "flex_fail_um"]))
 }
 
 /// `cam_export`: export verified G-code to `path`.

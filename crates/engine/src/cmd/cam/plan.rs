@@ -9319,7 +9319,7 @@ pub(crate) fn envelope_of(t: &JobTool, machine: &MachineProfile) -> Vec<cam_keep
             shank,
             holder,
             flute: valid(Some(t.tool.flute_length)),
-            overall: valid(t.overall_length),
+            overall: valid(t.holder_start()),
             tip: cam_assembly::Tip::Flat,
             tip_angle: None,
             tip_diameter: None,

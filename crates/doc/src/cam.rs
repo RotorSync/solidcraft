@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CamSetup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flex_fail_um: Option<f64>,
     /// The machine profile the job was planned for, as `machine.list` names it. Empty means
     /// "the session's active profile", which is what a setup that never chose one means.
     pub machine: String,
@@ -1292,6 +1294,14 @@ pub struct CamTool {
     /// it, and the drawing says so rather than inventing a length.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overall_length: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stickout_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub substrate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_compliance_um_per_n: Option<f64>,
     /// Full included angle of a pointed tip (`drill`, `engraving`, `chamfer`), degrees.
     ///
     /// `None` draws a drill at the ISO 118° point and says a V-bit has no angle to draw.
@@ -1377,6 +1387,10 @@ impl Default for CamTool {
             flutes: 0,
             flute_length: None,
             overall_length: None,
+            stickout_mm: None,
+            substrate: None,
+            core_ratio: None,
+            holder_compliance_um_per_n: None,
             tip_angle: None,
             corner_radius: None,
             tip_diameter: None,
@@ -2119,8 +2133,34 @@ impl CamSetup {
 mod tests {
     use super::*;
 
+    #[test]
+    fn wave15_legacy_tool_omits_calibration() {
+        let old = serde_json::to_value(setup()).unwrap();
+        assert!(old.get("flex_fail_um").is_none());
+        for k in ["stickout_mm", "substrate", "core_ratio", "holder_compliance_um_per_n"] {
+            assert!(old["tool"].get(k).is_none());
+        }
+        assert_eq!(serde_json::from_value::<CamSetup>(old).unwrap(), setup());
+    }
+
+    #[test]
+    fn wave15_calibration_roundtrip() {
+        let mut job = setup();
+        job.flex_fail_um = Some(20.);
+        job.tool.stickout_mm = Some(22.);
+        job.tool.substrate = Some("hss".into());
+        job.tool.core_ratio = Some(0.75);
+        job.tool.holder_compliance_um_per_n = Some(0.);
+        for rack in [vec![], vec![job.tool.clone(), CamTool::default()]] {
+            job.tools = rack;
+            let saved = serde_json::to_string(&job).unwrap();
+            assert_eq!(serde_json::from_str::<CamSetup>(&saved).unwrap(), job);
+        }
+    }
+
     fn setup() -> CamSetup {
         CamSetup {
+            flex_fail_um: None,
             machine: "carvera_c1".to_string(),
             name: "end cap".to_string(),
             body: "Body1".to_string(),
@@ -2539,6 +2579,10 @@ mod tests {
                 flutes: 2,
                 flute_length: Some(25.0),
                 overall_length: Some(50.0),
+                stickout_mm: None,
+                substrate: None,
+                core_ratio: None,
+                holder_compliance_um_per_n: None,
                 tip_angle: None,
                 corner_radius: None,
                 tip_diameter: None,
