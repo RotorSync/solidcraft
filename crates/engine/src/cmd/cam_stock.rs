@@ -3827,9 +3827,270 @@ fn cells(w: f64, h: f64, cell: f64) -> usize {
     ((w / cell).ceil().max(2.0) as usize) * ((h / cell).ceil().max(2.0) as usize)
 }
 
+// One continuous path in stock-frame XY. Never chord the output to sample
+// material: the same parameter interpolates both the arc and its axial travel.
+struct Stroke {
+    a: P2,
+    b: P2,
+    arc: Option<cam_core::geom::Arc>,
+    length: f64,
+}
+
+impl Stroke {
+    fn new(from: [f64; 3], segment: &cam_core::model::Segment) -> Self {
+        let to = segment.to();
+        let a = P2::new(from[0], from[1]);
+        let b = P2::new(to[0], to[1]);
+        let arc = if let cam_core::model::Segment::Arc { arc, .. } = segment {
+            let c = P2::new(arc.center[0], arc.center[1]);
+            let sign = if arc.clockwise { -1. } else { 1. };
+            let start = (a - c).angle();
+            let sweep = if a.dist(b) < 1e-8 { std::f64::consts::TAU }
+                else { (sign * ((b - c).angle() - start)).rem_euclid(std::f64::consts::TAU) };
+            Some(cam_core::geom::Arc::new(c, a.dist(c), start, sign * sweep))
+        } else {
+            None
+        };
+        Self { a, b, length: arc.as_ref().map_or_else(|| a.dist(b), |c| c.length()), arc }
+    }
+
+    fn sample(&self, t: f64) -> (P2, P2) {
+        match &self.arc {
+            Some(c) => (c.point_at(t), c.tangent_at(t)),
+            None => (self.a.lerp(self.b, t), (self.b - self.a).unit()),
+        }
+    }
+}
+
+impl StockModel {
+    // Private flat-tip replay. Only newly swept material contributes, and
+    // depth intervals on the far side of a rotary void stay separate.
+    fn contact(&self, cleared: &mut [f64], p: P2, tangent: P2, r: f64, d: f64) -> u8 {
+        let mut sides = [0.; 2];
+        for j in self.rows(p.y - r, p.y + r) {
+            for i in self.cols(p.x - r, p.x + r) {
+                let [x, y] = self.field.cell_centre(i, j);
+                let delta = P2::new(x, y) - p;
+                if delta.dot(delta) > r * r { continue; }
+                let idx = j * self.field.nx + i;
+                if cleared[idx] >= d { continue; }
+                let side = usize::from(tangent.cross(delta) > 0.);
+                self.for_each_cell_interval(idx, |lo, hi| {
+                    sides[side] += (hi.min(d) - lo.max(cleared[idx])).max(0.);
+                });
+                cleared[idx] = d;
+            }
+        }
+        let peak = sides[0].max(sides[1]);
+        if peak < 1e-6 { 0 } else if sides[0].min(sides[1]) > 0.15 * peak { 2 } else { 1 }
+    }
+
+    /// Separate screening scenario: outward normal reaction at the mean
+    /// milling force. Workpiece X load is axial and does not bend the beam.
+    pub(crate) fn wall_sensitivity(&self, motion: &[cam_core::model::Segment], force: f64, modulus: f64) -> Option<f64> {
+        let beam = crate::cmd::cam_hold::DynamicSections::new(self, self.field(), true);
+        let mut worst: Option<f64> = None;
+        for pair in motion.windows(2) {
+            let from = pair[0].to();
+            if !pair[1].is_cut() || (from[2] - pair[1].to()[2]).abs() > 1e-8 { continue; }
+            let path = Stroke::new(from, &pair[1]);
+            if path.length <= 1e-9 { continue; }
+            let n = path.arc.as_ref().map_or(1, |arc| (arc.sweep.abs() / 0.1).ceil() as usize).max(1);
+            for i in 0..=n {
+                let (at, tangent) = path.sample(i as f64 / n as f64);
+                if let Some([dy, _]) = beam.flex_vector_at_x(at.x, force * tangent.x, 0., modulus) {
+                    worst = Some(worst.unwrap_or_default().max(dy * tangent.x));
+                }
+            }
+        }
+        worst
+    }
+
+    pub(crate) fn schedule_transitions(&self, segments: &mut Vec<cam_core::model::Segment>, r: f64, base: f64, floor: f64, direction: Option<&mut cam_core::direction::DirectionReport>) {
+        use cam_core::model::Segment;
+        let cap = (0.8 * base).max(floor);
+        if cap >= base || r <= 0. || segments.is_empty() { return; }
+        let [cw, ch] = self.field.cell_size();
+        let pitch = (r * 0.25).max(cw.max(ch) * 1.5);
+        let mut cleared = vec![0.; self.field.depth.len()];
+        let mut out = Vec::with_capacity(segments.len());
+        let mut prev = segments[0].to();
+        let mut old_cut = 0;
+        let mut new_cut = 0;
+        let mut non_wall = Vec::new();
+        for run in segments.split_inclusive(|s| !s.is_cut()) {
+            let mut distance = 0.;
+            let mut next = 0.;
+            let mut state = None;
+            let mut candidate = None;
+            let mut events = Vec::new();
+            let mut from = prev;
+            for seg in run.iter().take_while(|s| s.is_cut()) {
+                let path = Stroke::new(from, seg);
+                let to = seg.to();
+                if path.length <= 1e-9 {
+                    self.contact(&mut cleared, path.b, P2::new(0., 0.), r, -from[2].min(to[2]));
+                } else {
+                    while next < distance + path.length {
+                        let t = (next - distance) / path.length;
+                        let (p, tangent) = path.sample(t);
+                        let contact = self.contact(&mut cleared, p, tangent, r, -(from[2] + t * (to[2] - from[2])));
+                        // Debounce single-cell flicker. Backdate confirmed changes.
+                        if state.is_none() || state == Some(contact) {
+                            state = Some(contact);
+                            candidate = None;
+                        } else if candidate == Some(contact) {
+                            events.push(next - pitch);
+                            state = Some(contact);
+                            candidate = None;
+                        } else {
+                            candidate = Some(contact);
+                        }
+                        if next + pitch <= next { return; }
+                        next += pitch;
+                    }
+                }
+                distance += path.length;
+                from = to;
+            }
+            let zones = cam_core::ops::transition_zones(&events, distance, r);
+            let mut s = 0.;
+            let mut z = 0;
+            for seg in run {
+                let path = Stroke::new(prev, seg);
+                let to = seg.to();
+                let end = s + path.length;
+                let first = out.len();
+                // Do not re-segment a peel or a corner already at a lower rate.
+                let eligible = match seg {
+                    Segment::Feed { feed, air_reentry, .. } => !air_reentry && *feed > cap,
+                    Segment::Arc { feed, .. } => feed.unwrap_or(base) > cap,
+                    Segment::Rapid { .. } => false,
+                };
+                if !eligible || path.length <= 1e-9 || zones.is_empty() {
+                    out.push(seg.clone());
+                } else {
+                    let mut pos = s;
+                    while pos < end {
+                        while z < zones.len() && zones[z].1 <= pos { z += 1; }
+                        // Snap outwards rather than creating sub-resolution
+                        // motion that the post could round to a zero-length arc.
+                        let eps = 2. * cam_core::emit::MOVE_RESOLUTION_MM;
+                        let (slow, stop) = match zones.get(z) {
+                            Some(&(lo, _)) if lo >= end => (false, end),
+                            Some(&(lo, _)) if lo > pos + eps && end > pos + 2. * eps => (false, lo.min(end - eps)),
+                            Some(&(_, hi)) if hi < end - eps && end > pos + 2. * eps => (true, hi.max(pos + eps)),
+                            Some(_) => (true, end),
+                            None => (false, end),
+                        };
+                        let mut piece = seg.clone();
+                        let target = match &mut piece {
+                            Segment::Feed { to, feed, .. } => {
+                                if slow { *feed = feed.min(cap); }
+                                to
+                            }
+                            Segment::Arc { to, feed, .. } => {
+                                if slow { *feed = Some(feed.unwrap_or(base).min(cap)); }
+                                to
+                            }
+                            Segment::Rapid { to } => to,
+                        };
+                        if stop < end {
+                            let t = (stop - s) / path.length;
+                            let (p, _) = path.sample(t);
+                            *target = [p.x, p.y, prev[2] + t * (to[2] - prev[2])];
+                        }
+                        out.push(piece);
+                        pos = stop;
+                    }
+                }
+                if seg.is_cut() {
+                    let after = new_cut + out.len() - first;
+                    if direction.as_ref().is_some_and(|d| d.non_wall_cuts.binary_search(&old_cut).is_ok()) {
+                        non_wall.extend(new_cut..after);
+                    }
+                    old_cut += 1;
+                    new_cut = after;
+                }
+                s = end;
+                prev = to;
+            }
+        }
+        if let Some(report) = direction {
+            report.non_wall_cuts = non_wall;
+        }
+        *segments = out;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave14_arc_and_tab_ramp_geometry_and_slower_corner_feed_survive() {
+        use cam_core::model::{ArcSpec, Segment};
+        let stock = StockModel::blank([20., 20., 4.]);
+        let a = Segment::Rapid { to: [-14., 0., -1.] };
+        let tab = Segment::Feed { to: [-7., 0., -0.5], feed: 180., air_reentry: false };
+        let arc = Segment::Arc { to: [7., 0., -0.5], arc: ArcSpec::new([0., 0.], true), feed: Some(180.) };
+        let mut path = vec![a, tab, arc];
+        stock.schedule_transitions(&mut path, 1., 500., 350., None);
+        assert_eq!(path.last().unwrap().to(), [7., 0., -0.5]);
+        for s in path.iter().skip(1) {
+            let [x,y,z] = s.to();
+            match s {
+                Segment::Feed { feed, .. } => {
+                    assert_eq!(*feed, 180.);
+                    assert!((z + 1. - (x + 14.) / 14.).abs() < 1e-10);
+                }
+                Segment::Arc { arc, feed, .. } => {
+                    assert!(arc.clockwise && (x.hypot(y) - 7.).abs() < 1e-10);
+                    assert_eq!(*feed, Some(180.));
+                }
+                _ => panic!("unexpected rapid"),
+            }
+        }
+    }
+
+    #[test]
+    fn wave14_split_stock_and_two_transition_zones_are_local() {
+        use cam_core::model::Segment;
+        let mut stock = StockModel::blank([40., 8., 4.]);
+        for k in 0..stock.field.depth.len() {
+            let x = stock.field.cell_centre(k % stock.field.nx, k / stock.field.nx)[0];
+            if !(6.0..=10.0).contains(&x.abs()) {
+                stock.split_intervals.insert(k, vec![(0., 0.2), (2., 4.)]);
+                stock.field.depth[k] = 0.2;
+            }
+        }
+        let pass = |n: i32| {
+            let mut path = vec![Segment::Rapid { to: [-18., 0., -1.] }];
+            for i in 1..=n {
+                path.push(Segment::Feed { to: [-18. + 36. * f64::from(i) / f64::from(n), 0., -1.], feed: 500., air_reentry: false });
+            }
+            let copy = path.clone();
+            path.extend(copy);
+            stock.schedule_transitions(&mut path, 1., 500., 450., None);
+            let mut changes = Vec::new();
+            let mut last = 500.;
+            let mut first = true;
+            for pair in path.windows(2) {
+                if let Segment::Feed { feed, .. } = pair[1] {
+                    if !first { assert_eq!(feed, 500.); }
+                    if feed != last {
+                        changes.push((pair[0].to()[0], feed));
+                        last = feed;
+                    }
+                } else { first = false; }
+            }
+            changes
+        };
+        let changes = pass(1);
+        assert_eq!(changes, pass(144));
+        assert_eq!(changes.iter().filter(|(_, f)| *f == 450.).count(), 4, "{changes:?}");
+        assert!(changes.iter().all(|(x, _)| x.abs() > 3.));
+    }
 
     #[test]
     fn wave8_ordinary_resampling_matches_interval_merge() {

@@ -393,7 +393,9 @@ pub fn plan(req: &ContourRequest<'_>) -> Result<Operation> {
                 // **The lead is where the cutter comes down.** It is cut at depth, descending from
                 // the floor of the pass before to this one across its own length, so the wall is
                 // met along the curve rather than plunged into at the seam.
+                let first = b.segments().len();
                 emit_descent(&mut b, &approach, cut_to, *z)?;
+                b.mark_non_wall_from(first);
             } else if entry_len <= 0.0 {
                 // Explicit `EntryMode::Plunge` without a lead-in: descend from `cut_to` into uncut
                 // stock at the plunge feed rate (never at cutting feed).
@@ -442,7 +444,9 @@ pub fn plan(req: &ContourRequest<'_>) -> Result<Operation> {
                     .point_at((s0 + level_overlap).rem_euclid(total))
                     .ok_or_else(|| Error::geometry("missing contour exit tangent"))?;
                 let retreat = lead_out_pieces(exit, tangent, lead, lead.side.unwrap_or(default_lead_side));
+                let first = b.segments().len();
                 emit_descent(&mut b, &retreat, *z, *z)?;
+                b.mark_non_wall_from(first);
             }
             cut_to = *z;
         }
@@ -450,6 +454,7 @@ pub fn plan(req: &ContourRequest<'_>) -> Result<Operation> {
 
     b.retract()?;
     b.validate()?;
+    report.non_wall_cuts = b.non_wall_cuts();
     Ok(finish_with(
         &req.id,
         OpType::Contour,
@@ -1300,6 +1305,7 @@ impl<'a> Joins<'a> {
             {
                 let cw = self.side > 0.0;
                 path.feed(P3::at(a, z0))?;
+                let first = path.segments().len();
                 path.arc_to(a, b, z0, c, cw)?;
                 // Keep the return close to the kerf on a larger fillet.
                 // Both turnarounds and their common tangent lie in the
@@ -1313,6 +1319,7 @@ impl<'a> Joins<'a> {
                     path.feed(P3::at(ca + back, z0))?;
                 }
                 path.arc_to(ca + back, a, z0, ca, cw)?;
+                path.mark_non_wall_from(first);
                 next_peel = distance + self.tool.max(a.dist(b));
             }
             path.feed(P3::at(p, z(distance)))?;
@@ -1759,6 +1766,31 @@ mod tests {
             assert_eq!(upper, at(-2.));
             assert_eq!(upper, at(-3.));
         }
+    }
+
+    #[test]
+    fn wave14_peel_and_leads_are_not_wall_cuts() {
+        let tool = six_mm_flat();
+        let part = square(80.);
+        let mut req = ContourRequest::new("inside", &tool, Settings::default(), &part, Side::Inside, -0.5);
+        req.corner_relief = true;
+        req.smart_seam = true;
+        req.lead_in = Some(Lead::arc(2.));
+        req.lead_out = Some(Lead::arc(2.));
+        let op = plan(&req).unwrap();
+        let cuts: Vec<_> = op.segments.iter().filter(|s| s.is_cut()).collect();
+        let excluded = &op.direction.as_ref().unwrap().non_wall_cuts;
+        // Air re-entry can precede the first lead segment.
+        let first = cuts.iter().position(|s| s.to()[2] < 0.).unwrap();
+        assert!(excluded.contains(&first) && excluded.contains(&(cuts.len() - 1)), "{excluded:?}");
+        let mut arcs = 0;
+        for (i, seg) in cuts.iter().enumerate() {
+            if matches!(seg, Segment::Arc { .. }) {
+                assert!(excluded.contains(&i));
+                arcs += 1;
+            }
+        }
+        assert!(arcs >= 3 && excluded.len() < cuts.len());
     }
 
     #[test]

@@ -3958,6 +3958,10 @@ mod wave10_tests {
     }
 
     fn run(p: &Program, length: f64, setup: u8, free: bool, target: Option<&Target>) -> Report {
+        run_with_walls(p, length, setup, free, target, &vec![Some(false); p.moves.len()])
+    }
+
+    fn run_with_walls(p: &Program, length: f64, setup: u8, free: bool, target: Option<&Target>, walls: &[Option<bool>]) -> Report {
         let stock = StockModel::blank(STOCK);
         let tools = [CamFlexTool { tool: 1, stickout_mm: Some(length), substrate: None }];
         verify_flex(
@@ -3970,8 +3974,42 @@ mod wave10_tests {
             false,
             None,
             &[],
-            FlexSetup { setup, tools: &tools, stock: Some(&stock), cantilever: free, modulus: Some(3500.) },
+            FlexSetup { walls, setup, tools: &tools, stock: Some(&stock), cantilever: free, modulus: Some(3500.) },
         )
+    }
+
+    #[test]
+    fn wave14_waste_peel_retains_scalar_load_without_a_wall_peak() {
+        let mut p = slot(2);
+        p.ops[0].kind = "contour".into();
+        p.moves[1].to[1] = 3.;
+        let all = run(&p, 13., 0, true, None);
+        let filtered = run_with_walls(&p, 13., 0, true, None, &[Some(false), None]);
+        assert!(all.flex[0].radial_wall_error_um.unwrap().abs() > 0.);
+        assert_eq!(all.flex[0].total_um, filtered.flex[0].total_um);
+        assert_eq!(filtered.flex[0].radial_wall_error_um, Some(0.));
+        assert_eq!(filtered.flex[0].directional.as_ref().unwrap().r#move, 0);
+        let waste = run_with_walls(&p, 13., 0, true, None, &[None, None]);
+        assert_eq!(all.flex[0].total_um, waste.flex[0].total_um);
+        assert!(waste.flex[0].directional.is_none());
+    }
+
+    #[test]
+    fn wave14_signed_wall_sensitivity_retains_scalar_and_skips_tailstock() {
+        let mut p = slot(4);
+        p.ops[0].kind = "contour".into();
+        for m in &mut p.moves {
+            m.from[1] = 0.3 * m.from[0];
+            m.to[1] = 0.3 * m.to[0];
+        }
+        let r = run(&p, 13., 0, true, None);
+        let peak = &r.flex[0];
+        let axis = peak.directional.as_ref().unwrap();
+        assert!(peak.radial_wall_error_um.unwrap() < 0.);
+        assert!(axis.stiffness_n_mm[1] >= axis.stiffness_n_mm[0]);
+        assert!(axis.outward_um > 0.);
+        assert!((peak.total_um - peak.tool_um - peak.part_um.unwrap()).abs() < 1e-9);
+        assert!(run(&p, 13., 0, false, None).flex[0].directional.is_none());
     }
 
     #[test]
@@ -3999,7 +4037,7 @@ mod wave10_tests {
         // Both a split verifier and a conservative solid envelope must account
         // for all five mm of flute contact without charging the void.
         for (start, stock) in [(Some(&split), None), (Some(&split), Some(&physical)), (None, Some(&physical))] {
-            let cfg = FlexSetup { setup: 0, tools: &[], stock, cantilever: stock.is_some(), modulus: Some(3500.) };
+            let cfg = FlexSetup { walls: &[], setup: 0, tools: &[], stock, cantilever: stock.is_some(), modulus: Some(3500.) };
             let r = verify_flex(&p, STOCK, 0.5, None, 50, &bench(), false, start, &[], cfg);
             let peak = &r.flex[0];
             assert_eq!(peak.ap_mm, 5.);
@@ -4016,7 +4054,7 @@ mod wave10_tests {
         let stock = StockModel::from_field(field);
         let p = slot(1);
         for (cantilever, modulus) in [(false, Some(3500.)), (true, None)] {
-            let cfg = FlexSetup { setup: 0, tools: &[], stock: Some(&stock), cantilever, modulus };
+            let cfg = FlexSetup { walls: &[], setup: 0, tools: &[], stock: Some(&stock), cantilever, modulus };
             let r = verify_flex(&p, STOCK, 0.1, None, 50, &bench(), false, None, &[], cfg);
             let peak = &r.flex[0];
             assert!((peak.ap_mm - 0.2).abs() < 1e-9);
@@ -4110,7 +4148,7 @@ mod wave10_tests {
             margin: 1.,
         });
         let before = verify_on_with(&p, STOCK, 0.1, Some(&map), 50, &b, false);
-        let cfg = FlexSetup { setup: 0, tools: &[], stock: None, cantilever: false, modulus: None };
+        let cfg = FlexSetup { walls: &[], setup: 0, tools: &[], stock: None, cantilever: false, modulus: None };
         let after = verify_flex(&p, STOCK, 0.1, Some(&map), 50, &b, false, None, &[], cfg);
         assert!(before.obstacle_moves > 0);
         let counts = |r: &Report| (r.gouge_cells, r.clearance_cells, r.obstacle_moves, r.failures);

@@ -3,10 +3,12 @@ use super::{Bench, Field, Finding, Program, VerifyMove, power_for};
 use crate::cmd::cam_field::Removal;
 use crate::cmd::cam_hold::{DynamicSections, FLEX_LIMIT_MM, ToolBeam, milling_load};
 use crate::cmd::cam_stock::StockModel;
-use crate::schema::cam::{CamFlexPeak, CamFlexTool};
+use crate::schema::cam::{CamFlexPeak, CamFlexTool, CamWallSensitivity};
 
 pub(crate) struct FlexSetup<'a> {
     pub setup: u8,
+    /// Per verification move. None excludes auxiliary geometry from wall telemetry only.
+    pub walls: &'a [Option<bool>],
     pub tools: &'a [CamFlexTool],
     pub cantilever: bool,
     pub stock: Option<&'a StockModel>,
@@ -35,6 +37,11 @@ impl Peak {
 
 #[derive(Default)]
 struct Window {
+    // A window may straddle the tangent point of a peel or lead. Keep
+    // those chips in the scalar load but out of the wall force estimate.
+    wall_volume: f64,
+    wall_distance: f64,
+    wall_ap: f64,
     volume: f64,
     ap: f64,
     distance: f64,
@@ -49,6 +56,10 @@ pub(super) struct Monitor<'a> {
     beams: Vec<Option<ToolBeam>>,
     part: Option<DynamicSections>,
     peaks: Vec<Option<Peak>>,
+    // Keep the scalar load window unchanged. Resolve each engaged heading
+    // separately so opposite sides of a small arc cannot cancel.
+    headings: Vec<([f64; 3], usize, [f64; 2])>,
+    walls: Vec<Option<(f64, CamWallSensitivity)>>,
     kc: f64,
     cw: f64,
     ch: f64,
@@ -85,6 +96,8 @@ impl<'a> Monitor<'a> {
             config,
             beams,
             part,
+            headings: Vec::new(),
+            walls: vec![None; program.ops.len()],
             peaks: vec![None; program.ops.len()],
             kc,
             cw,
@@ -129,6 +142,34 @@ impl<'a> Monitor<'a> {
                 } else {
                     Some(0.)
                 };
+                if self.config.cantilever && w.wall_ap > 0. && !self.headings.is_empty()
+                    && let (Some(beam_part), Some(e), Some(slot)) =
+                        (&self.part, self.config.modulus, self.walls.get_mut(m.op))
+                {
+                    let ae = (w.wall_volume / (w.wall_ap * w.wall_distance.max(self.cw.max(self.ch)))).min(d);
+                    let force = milling_load(self.kc, w.wall_ap, ae, self.rate, d, self.rpm).unwrap_or_default();
+                    for &(at, index, [nx, ny]) in &self.headings {
+                        let Some([yy, yz]) = beam_part.flex_vector_at_x(at[0], 1., 0., e) else { continue };
+                        // Workpiece load along feed. Tool compliance in XY is
+                        // isotropic, so its tangential displacement projects to zero.
+                        let Some(Some(left)) = self.config.walls.get(index) else { continue };
+                        let ty = if *left { nx } else { -nx };
+                        let signed = -ny * yy * force * ty * 1000.;
+                        if slot.as_ref().is_some_and(|(best, _)| best.abs() >= signed.abs()) { continue; }
+                        let Some([_, zz]) = beam_part.flex_vector_at_x(at[0], 0., 1., e) else { continue };
+                        let spread = (yy - zz).hypot(2. * yz);
+                        let weak = (yy + zz + spread) / 2.;
+                        let stiff = (yy + zz - spread) / 2.;
+                        if stiff <= 0. { continue; }
+                        *slot = Some((signed, CamWallSensitivity {
+                            at, r#move: index, normal_xy: [nx, ny], force_n: force,
+                            outward_um: (beam.compliance + ny * ny * yy) * force * 1000.,
+                            stiffness_n_mm: [weak.recip(), stiff.recip()],
+                            weak_axis_deg: (spread > weak * 1e-9).then(|| 0.5 * (2. * yz).atan2(yy - zz).to_degrees()),
+                            assumption: "Feed-directed workpiece load, local contour normal. Sensitivity, not calibrated ovality.".into(),
+                        }));
+                    }
+                }
                 let chip = self.rate / self.rpm / f64::from(self.program.tools[m.slot].thermal_flutes().max(1));
                 let next = Peak { at: w.at, index: w.index, slot: m.slot, line: w.line, force, ap: w.ap, ae, chip, tool, part };
                 if next.total().is_finite() && peak.is_none_or(|old| old.total() < next.total()) {
@@ -136,6 +177,7 @@ impl<'a> Monitor<'a> {
                 }
             }
         }
+        self.headings.clear();
         if let Some(b) = &mut self.part {
             b.refresh();
         }
@@ -183,6 +225,8 @@ impl<'a> Monitor<'a> {
                 tool_um,
                 part_um,
                 total_um,
+                radial_wall_error_um: self.walls[op].as_ref().map(|v| v.0),
+                directional: self.walls[op].take().map(|v| v.1),
             });
         }
         rows
@@ -201,6 +245,10 @@ impl Removal for Monitor<'_> {
         if volume > 0. && self.current.is_some() {
             self.removed += volume;
             self.window.ap = self.window.ap.max(ap);
+            if self.current.is_some_and(|m| matches!(self.config.walls.get(m.index), Some(Some(_)))) {
+                self.window.wall_ap = self.window.wall_ap.max(ap);
+                self.window.wall_volume += volume;
+            }
         }
     }
 
@@ -213,6 +261,17 @@ impl Removal for Monitor<'_> {
         };
         let w = &mut self.window;
         if self.removed > 0. {
+            if self.config.cantilever && (from[2] - to[2]).abs() < 1e-9
+                && self.program.ops[m.op].kind == "contour"
+                && let Some(Some(left)) = self.config.walls.get(m.index)
+            {
+                let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+                let len = dx.hypot(dy);
+                if len > 1e-9 {
+                    let s = if *left { 1. } else { -1. } / len;
+                    self.headings.push((to, m.index, [dy * s, -dx * s]));
+                }
+            }
             w.volume += std::mem::take(&mut self.removed);
             let outboard = if from[0] > to[0] { from } else { to };
             if w.distance == 0. || outboard[0] >= w.at[0] {
@@ -224,7 +283,11 @@ impl Removal for Monitor<'_> {
         if w.volume > 0. {
             let dx = to[0] - from[0];
             let dy = to[1] - from[1];
-            w.distance += (dx * dx + dy * dy).sqrt();
+            let distance = (dx * dx + dy * dy).sqrt();
+            w.distance += distance;
+            if matches!(self.config.walls.get(m.index), Some(Some(_))) {
+                w.wall_distance += distance;
+            }
             if w.distance >= m.radius.max(2. * self.cw.max(self.ch)) {
                 self.flush();
             }
@@ -237,6 +300,9 @@ impl super::Report {
         for peak in &mut other.flex {
             peak.op_index = operation(peak.op_index);
             peak.r#move += base_moves;
+            if let Some(wall) = &mut peak.directional {
+                wall.r#move += base_moves;
+            }
         }
         self.flex.append(&mut other.flex);
     }

@@ -190,6 +190,27 @@ impl Schedule {
     }
 }
 
+/// Merge immersion changes on an open, continuous cutting path. Unlike
+/// periodic corners, the far end may be on a different level entirely.
+pub fn transition_zones(events: &[f64], length: f64, radius: f64) -> Vec<(f64, f64)> {
+    let mut zones: Vec<(f64, f64)> = Vec::new();
+    for &at in events {
+        let lo = (at - radius).max(0.);
+        let hi = (at + 0.5 * radius).min(length);
+        if let Some(last) = zones.last_mut().filter(|last| lo - last.1 < radius) {
+            last.1 = last.1.max(hi);
+        } else if lo < hi {
+            zones.push((lo, hi));
+        }
+    }
+    zones
+}
+
+#[test]
+fn wave14_transition_hysteresis_is_local() {
+    assert_eq!(transition_zones(&[3., 3.1, 5., 12.], 15., 1.), [(2., 5.5), (11., 12.5)]);
+}
+
 fn bridge_short_runs(changes: &[(f64, f64)], total: f64, radius: f64, base: f64) -> Vec<(f64, f64)> {
     let mut zones: Vec<(f64, f64, f64)> = Vec::new();
     for (i, &(lo, rate)) in changes.iter().enumerate() {

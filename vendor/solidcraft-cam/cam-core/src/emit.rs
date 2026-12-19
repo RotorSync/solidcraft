@@ -65,6 +65,7 @@ pub struct PathBuilder {
     /// the first target XY is known so the op opens directly over its first feature at `retract_z`
     /// instead of detouring through stock origin `(0, 0)`.
     pending_retract: bool,
+    non_wall: Vec<usize>,
 }
 
 impl PathBuilder {
@@ -79,6 +80,7 @@ impl PathBuilder {
             last_feed: None,
             feed_override: None,
             pending_retract: false,
+            non_wall: Vec::new(),
         }
     }
 
@@ -113,6 +115,17 @@ impl PathBuilder {
 
     pub fn xy(&self) -> Option<P2> {
         self.pos.map(P3::xy)
+    }
+
+    pub(crate) fn mark_non_wall_from(&mut self, start: usize) {
+        self.non_wall.extend(start..self.segs.len());
+    }
+
+    pub(crate) fn non_wall_cuts(&self) -> Vec<usize> {
+        if self.non_wall.is_empty() { return Vec::new(); }
+        self.segs.iter().enumerate().filter(|(_, seg)| seg.is_cut()).enumerate()
+            .filter_map(|(cut, (idx, _))| self.non_wall.binary_search(&idx).ok().map(|_| cut))
+            .collect()
     }
 
     pub fn segments(&self) -> &[Segment] {

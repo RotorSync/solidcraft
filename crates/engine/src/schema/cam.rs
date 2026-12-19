@@ -842,6 +842,12 @@ pub struct CamToolpathSetParams {
     /// Peel tight concave profile turns and roll tangentially around sharp convex vertices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corner_relief: Option<bool>,
+    /// Schedule contour feed from changes in remaining stock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition_feed: Option<bool>,
+    /// Parallel only. one_way_climb or compensated_bidirectional. Empty restores legacy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_mode: Option<String>,
     /// Prefer a straight outer wall away from tab transitions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smart_seam: Option<bool>,
@@ -1350,6 +1356,12 @@ pub struct CamAddParams {
     /// Peel tight concave profile turns and roll tangentially around sharp convex vertices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corner_relief: Option<bool>,
+    /// Schedule contour feed from changes in remaining stock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition_feed: Option<bool>,
+    /// Parallel only. one_way_climb or compensated_bidirectional. Empty restores legacy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_mode: Option<String>,
     /// Prefer a straight outer wall away from tab transitions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smart_seam: Option<bool>,
@@ -2595,6 +2607,12 @@ pub struct CamOpView {
     /// Peel tight concave profile turns and roll tangentially around sharp convex vertices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corner_relief: Option<bool>,
+    /// Schedule contour feed from changes in remaining stock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition_feed: Option<bool>,
+    /// Parallel only. one_way_climb or compensated_bidirectional. Empty restores legacy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_mode: Option<String>,
     /// Prefer a straight outer wall away from tab transitions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smart_seam: Option<bool>,
@@ -3234,10 +3252,34 @@ pub struct CamFlexPeak {
     /// Unavailable for a severed or unresolved unsupported workpiece.
     pub part_um: Option<f64>,
     pub total_um: f64,
+    /// Signed relative wall displacement under a feed-directed workpiece load
+    /// of the estimated mean force. Positive leaves stock. Sensitivity only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radial_wall_error_um: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub directional: Option<CamWallSensitivity>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct CamWallSensitivity {
+    pub at: [f64; 3],
+    pub r#move: usize,
+    pub force_n: f64,
+    pub normal_xy: [f64; 2],
+    /// Separate outward cutter reaction scenario at the same force.
+    pub outward_um: f64,
+    /// Effective transverse principal stiffness (weak, strong).
+    pub stiffness_n_mm: [f64; 2],
+    /// Weak axis in the active setup, from +Y toward +Z, modulo 180 degrees.
+    pub weak_axis_deg: Option<f64>,
+    pub assumption: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct CamFlex {
+    /// Largest absolute signed feed-load sensitivity, retaining its sign.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radial_wall_error_um: Option<f64>,
     pub target_um: f64,
     pub max_um: f64,
     pub operations: Vec<CamFlexPeak>,

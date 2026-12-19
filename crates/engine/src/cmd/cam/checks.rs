@@ -237,7 +237,7 @@ pub(super) fn rotary_report(
         if let Some(note) = note {
             limits.push(note);
         }
-        let program = cam_verify::program_of_setup_at_lift(job, setup, lift);
+        let (program, walls) = cam_verify::program_of_setup_at_lift(job, setup, lift);
         let local_order: Vec<String> = program.ops.iter().map(|o| o.id.clone()).collect();
         intend_cone_ops(&mut target, job, &local_order, limits);
         // The machine under the work is the 4th axis, not a table: a chuck and a tailstock, checked
@@ -280,7 +280,9 @@ pub(super) fn rotary_report(
         };
         let physical = carry.then(|| StockModel::carried_from_rotary(job, &prior, a, setup));
         let start = physical.as_ref().map(|stock| rotary_verification_field(stock, cell_mm));
+        // Stock and motion are both already in the presented index frame.
         let cfg = cam_verify::FlexSetup {
+            walls: &walls,
             setup, tools: inputs, stock: physical.as_ref(),
             cantilever: job.setup.rotary.as_ref().is_some_and(|r| !r.tailstock),
             modulus: crate::cmd::cam_plan::axial_modulus(s, &job.material),
@@ -1089,7 +1091,7 @@ fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: 
             let declined: Vec<cam_verify::DeclinedLevel> =
                 job.setup.skipped.iter().chain(job.rebuild_declines.iter()).flat_map(declined_levels).collect();
             cam_verify::verify_observed(&program, stock, cell_mm, target.as_ref(), limit, &bench, lift <= 0.0, start.as_ref(), &declined,
-                cam_verify::FlexSetup { setup: setup.unwrap_or(0), tools: inputs, stock: None, cantilever: false, modulus: None },
+                cam_verify::FlexSetup { walls: &[], setup: setup.unwrap_or(0), tools: inputs, stock: None, cantilever: false, modulus: None },
                 edges.as_mut().map(|e| e as &mut dyn cam_verify::SweepObserver))
         };
         // **What the map could not place.** A shaped flank inside a cell of ground the raster cannot
@@ -1456,6 +1458,8 @@ fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: 
     let result = CamVerifyResult {
         access,
         flex: crate::schema::cam::CamFlex {
+            radial_wall_error_um: report.flex.iter().filter_map(|p| p.radial_wall_error_um)
+                .max_by(|a, b| a.abs().total_cmp(&b.abs())),
             target_um: crate::cmd::cam_hold::FLEX_LIMIT_MM * 1000.,
             max_um: report.flex.iter().map(|p| p.total_um).fold(0., f64::max),
             operations: report.flex,
@@ -1632,7 +1636,7 @@ fn verify_every_setup(
                 .flat_map(|k| declined_levels(k))
                 .collect();
             cam_verify::verify_observed(&program, stock, cell_mm, target.as_ref(), limit, &bench, lift <= 0.0, start.as_ref(), &declined,
-                cam_verify::FlexSetup { setup: side, tools: inputs, stock: None, cantilever: false, modulus: None },
+                cam_verify::FlexSetup { walls: &[], setup: side, tools: inputs, stock: None, cantilever: false, modulus: None },
                 edges.as_mut().map(|e| e as &mut dyn cam_verify::SweepObserver))
         };
         if report.granular_cells > 0 {
@@ -2744,7 +2748,7 @@ pub(super) fn observed_deburr(job: &CamJob, cell: f64, full: bool) -> Option<Edg
         None,
         &[],
         cam_verify::FlexSetup {
-            setup: 0,
+            walls: &[], setup: 0,
             tools: &[],
             stock: None,
             cantilever: false,

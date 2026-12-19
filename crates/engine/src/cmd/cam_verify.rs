@@ -157,6 +157,25 @@ use crate::machine::Holder;
 mod flex;
 pub(crate) use flex::FlexSetup;
 
+/// Attribute each verification chord through its source segment. Keep-out
+/// routing may insert rapids, so contour provenance counts only cutting moves.
+fn contour_sides(op: &cam_core::model::Operation, sources: &[u32], out: &mut Vec<Option<bool>>) {
+    use cam_core::direction::{DirectionPolicy, MaterialSide};
+    let Some(report) = op.direction.as_ref().filter(|_| op.kind.as_str() == "contour") else {
+        out.resize(out.len() + sources.len(), None);
+        return;
+    };
+    let left = DirectionPolicy::new(report.spindle, report.requested).material_side() == MaterialSide::Left;
+    let mut cut = 0;
+    let sides: Vec<_> = op.segments.iter().map(|s| {
+        if !s.is_cut() { return None; }
+        let wall = report.non_wall_cuts.binary_search(&cut).is_err();
+        cut += 1;
+        wall.then_some(left)
+    }).collect();
+    out.extend(sources.iter().map(|&idx| sides.get(idx as usize).copied().flatten()));
+}
+
 /// How far, mm, below the part's own surface a cut has to go before it is a gouge. Two hundredths
 /// of a millimetre is a tenth of the coarsest cell the check runs at, and well under the 0.05 mm
 /// a machine repeats to: a cut within it is on the surface, not in it.
@@ -2257,7 +2276,7 @@ fn estimate(tris: &[[[f64; 3]; 3]], cell: f64) -> f64 {
 /// [`super::cam::PATH_CHORD`] — so a finding's move index is the index in that same list and the
 /// geometry judged is the geometry played back.
 pub(crate) fn program_of(job: &super::cam::CamJob) -> Program {
-    program_for(job, None, None, 0.0)
+    program_for(job, None, None, 0.0, None)
 }
 
 /// One setup's program, as the machine runs it at that index: the moves stay in the frame the
@@ -2265,7 +2284,7 @@ pub(crate) fn program_of(job: &super::cam::CamJob) -> Program {
 /// rotary job as one A0 field would read a face cut at A90 as a cut straight down through the
 /// part, because a height map cannot hold a wall.
 pub(crate) fn program_of_setup(job: &super::cam::CamJob, setup: u8) -> Program {
-    program_for(job, Some(setup), None, 0.0)
+    program_for(job, Some(setup), None, 0.0, None)
 }
 
 /// One setup's program with every move `lift` mm higher: the program an **air cut** writes.
@@ -2277,8 +2296,10 @@ pub(crate) fn program_of_setup(job: &super::cam::CamJob, setup: u8) -> Program {
 /// a rapid into material, a cut below the table and a through cut all disappear exactly as they
 /// do from the file, while the findings that are about the bench (a clamp the tool still runs
 /// into, a feed the machine cannot run) survive because the lift does not move the bench.
-pub(crate) fn program_of_setup_at_lift(job: &super::cam::CamJob, setup: u8, lift: f64) -> Program {
-    program_for(job, Some(setup), None, lift)
+pub(crate) fn program_of_setup_at_lift(job: &super::cam::CamJob, setup: u8, lift: f64) -> (Program, Vec<Option<bool>>) {
+    let mut walls = Vec::new();
+    let program = program_for(job, Some(setup), None, lift, Some(&mut walls));
+    (program, walls)
 }
 
 /// The program of one setup, with every move attributed to the **line of the posted file** it is
@@ -2292,7 +2313,7 @@ pub(crate) fn program_of_setup_at_lift(job: &super::cam::CamJob, setup: u8, lift
 /// `lift` is the **air cut** the caller is about to write, mm: every move is `Z + lift`, which is
 /// the program that file commands. `0.0` is the program that cuts.
 pub(crate) fn program_of_setup_lines(job: &super::cam::CamJob, setup: Option<u8>, lines: Option<&Lines>, lift: f64) -> Program {
-    program_for(job, setup.filter(|_| !job.is_rotary()), lines, lift)
+    program_for(job, setup.filter(|_| !job.is_rotary()), lines, lift, None)
 }
 
 /// The operation ids of the program [`program_of_setup_lines`] builds for `setup`, in that program's
@@ -2325,7 +2346,7 @@ fn max_chipload_of(t: &super::cam::JobTool) -> Option<f64> {
     library.tool(id)?.max_chipload()
 }
 
-fn program_for(job: &super::cam::CamJob, only: Option<u8>, lines: Option<&Lines>, lift: f64) -> Program {
+fn program_for(job: &super::cam::CamJob, only: Option<u8>, lines: Option<&Lines>, lift: f64, mut walls: Option<&mut Vec<Option<bool>>>) -> Program {
     // The holder is checked at the machine's own measured nose when its profile carries one, and
     // at the widest collet the spindle takes when it does not: a nut is wider than the bore it
     // grips and nothing publishes its outside diameter, so that fallback is a lower bound drawn
@@ -2470,6 +2491,9 @@ fn program_for(job: &super::cam::CamJob, only: Option<u8>, lines: Option<&Lines>
                 }
                 m.end = super::cam::rotate_about_x(m.end, 0.0, axis_z, -a);
             }
+        }
+        if let Some(out) = walls.as_deref_mut() {
+            contour_sides(op, &mine_segs, out);
         }
         view_segs.extend(mine_segs);
         views.extend(mine);

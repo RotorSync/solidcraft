@@ -3808,6 +3808,38 @@ pub(super) fn op_settings(tool: &JobTool, spec: &solidcraft_doc::cam::CamOperati
 
 #[cfg(test)]
 #[test]
+fn wave14_stepped_contour_throttles_the_replacement_traces() {
+    use cam_core::model::{OpType, Segment};
+    let mut s = crate::Session::default();
+    s.execute("solid.box", &serde_json::json!({"length":40,"width":20,"height":8,"body_name":"Block"})).unwrap();
+    s.selection = vec![crate::Sel::Body { name: "Block".into() }];
+    s.execute("cam.job.create", &serde_json::json!({"material":"CPVC","stock":[50.,30.,8.5],"face_allowance":0.5,
+        "tools":[{"number":1,"library":"o-flute-bits/spiral-o-3-175-17mm"}]})).unwrap();
+    let job = s.cam.as_ref().unwrap();
+    // Only the left half of the loop crosses a floor. Both trace pieces
+    // enter and leave a previously cleared strip across the stock.
+    let q = [[-25.,-15.,-2.], [0.,-15.,-2.], [0.,15.,-2.], [-25.,15.,-2.]];
+    let (part, _) = cam_verify::Target::build(&[[q[0],q[1],q[2]], [q[0],q[2],q[3]]], [50.,30.,8.5], 0.2).unwrap();
+    let mut stock = StockModel::blank([50.,30.,8.5]);
+    stock.cut_along(&[P2::new(-25.,0.), P2::new(25.,0.)], 5., 7.);
+    let plan = |transition_feed| {
+        let spec = solidcraft_doc::cam::CamOperation {
+            id: "step".into(), op: "contour".into(), side: Some("outside".into()), depth: Some(6.),
+            transition_feed, ..Default::default()
+        };
+        plan_operation(job, &spec, None, None, Some(&part), Some(&stock), None, "cam.plan").unwrap().0
+    };
+    let plain = plan(false);
+    let slowed = plan(true);
+    assert_eq!(slowed.kind, OpType::Trace);
+    assert_eq!(plain.min_z(), slowed.min_z());
+    let capped = |op: &Operation| op.segments.iter().filter(|s| matches!(s,
+        Segment::Feed { feed, .. } if (*feed - 0.8 * op.settings.feed).abs() < 1e-6)).count();
+    assert!(capped(&slowed) > capped(&plain));
+}
+
+#[cfg(test)]
+#[test]
 fn wave9_persisted_thermal_rates_yield_to_rack_and_operation_pins() {
     let mut s = crate::Session::default();
     s.execute("solid.box", &serde_json::json!({"length":40,"width":20,"height":8,"body_name":"Block"})).unwrap();
@@ -6166,13 +6198,23 @@ pub(crate) fn plan_or_empty_rest(
     if spec.corner_feed && !matches!(op.as_str(), "pocket" | "adaptive" | "rest" | "contour") {
         return Err(bad(cmd, "corner_feed needs a pocket, adaptive, rest or contour"));
     }
+    use cam_core::ops::finish::ParallelMode;
+    let parallel = match spec.parallel_mode.as_deref() {
+        None => None,
+        Some("one_way_climb") if op == "parallel" => Some(ParallelMode::OneWayClimb),
+        Some("compensated_bidirectional") if op == "parallel" => Some(ParallelMode::CompensatedBidirectional),
+        Some(_) => return Err(bad(cmd, "parallel_mode needs a parallel pass and one_way_climb or compensated_bidirectional")),
+    };
+    if spec.transition_feed && op != "contour" {
+        return Err(bad(cmd, "transition_feed needs a contour"));
+    }
     if (spec.corner_relief || spec.smart_seam || spec.finish_leads) && op != "contour" {
         return Err(bad(cmd, "corner_relief, smart_seam and finish_leads need a contour"));
     }
     let settings = op_settings(job_tool, spec, cmd)?;
     let thermal_active = spec.thermal_cut.is_some() && job_tool.allows_thermal_rates(spec);
     // Spring cleanup also needs the material floor when corner scheduling is off.
-    let min_feed = if spec.corner_feed || (op == "contour" && spec.after.is_some()) {
+    let min_feed = if spec.transition_feed || parallel.is_some() || spec.corner_feed || (op == "contour" && spec.after.is_some()) {
         let diameter = job_tool.tool.diameter;
         let rpm = settings.rpm.unwrap_or(job_tool.tool.rpm);
         let teeth = f64::from(job_tool.tool.flutes);
@@ -7462,7 +7504,7 @@ pub(crate) fn plan_or_empty_rest(
                 let side = resolve_contour_side(spec.side.as_deref(), release_ring, needs_depth, &id, cmd)?;
                 resolved_contour_side = Some(side);
                 let mut req = ContourRequest::new(&id, &job_tool.tool, wall_settings, outer, side, -floor);
-                req.corner_min_feed = corner_min_feed;
+                req.corner_min_feed = corner_min_feed.filter(|_| !spec.transition_feed || job_tool.auto_rates);
                 req.corner_relief = spec.corner_relief;
                 req.smart_seam = spec.smart_seam || spec.finish_leads;
                 req.overlap = spec.overlap;
@@ -7748,6 +7790,11 @@ pub(crate) fn plan_or_empty_rest(
                 // The raster runs along X. A rotated raster is a refinement this build does not
                 // plan yet; it is stated here rather than silently defaulted at the cutter.
                 req.angle_deg = 0.0;
+                req.parallel_mode = parallel;
+                if !cam_core::ops::allows_plunge(&job.material) {
+                    req.parallel_ramp_deg = Some(ramp_angle);
+                }
+                req.parallel_min_feed = min_feed.filter(|_| job_tool.auto_rates && !settings.pin_feed);
                 // **The pencil's threshold: the least material a corner is worth a line for.** A
                 // document that states none walks every concave cell, which is what every pencil
                 // pass did before the control existed. Judged here as well as in `cam.toolpath.add`
@@ -8655,6 +8702,15 @@ pub(crate) fn plan_or_empty_rest(
                         }
                     }
                 }
+            }
+            // A stepped contour is now the merged trace path. Apply the
+            // feed caps once to the segments that will actually be posted.
+            if spec.transition_feed && job_tool.tool.is_flat() && job_tool.auto_rates
+                && !job_tool.settings.pin_feed && !operation.settings.pin_feed
+                && !spec.cut_typed.iter().any(|s| s == "feed")
+                && let (Some(live), Some(minimum)) = (stock, min_feed)
+            {
+                live.schedule_transitions(&mut operation.segments, job_tool.tool.radius(), operation.settings.feed, minimum, operation.direction.as_mut());
             }
             // The plan is what runs, so the plan is what is checked: an operation that
             // reaches past the stock or the machine's Z travel never becomes part of the job. The

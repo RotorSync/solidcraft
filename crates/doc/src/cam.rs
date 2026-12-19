@@ -1761,6 +1761,12 @@ pub struct CamOperation {
     /// Peel tight concave profile turns and roll tangentially around sharp convex vertices.
     #[serde(default, skip_serializing_if = "is_false")]
     pub corner_relief: bool,
+    /// Limit feed near changes of contour immersion in remaining stock.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub transition_feed: bool,
+    /// Optional travel policy for parallel surface finishing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_mode: Option<String>,
     /// Clear pocket interiors with clipped parallel strokes.
     #[serde(default, skip_serializing_if = "is_false")]
     pub raster: bool,

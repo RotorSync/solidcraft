@@ -264,6 +264,9 @@ pub struct DirectionReport {
     /// the number that forces it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forced: Vec<ForcedPass>,
+    /// Runtime provenance only. Cut ordinals ignore rapid rerouting.
+    #[serde(skip)]
+    pub non_wall_cuts: Vec<usize>,
 }
 
 impl DirectionReport {
@@ -283,6 +286,7 @@ impl DirectionReport {
             conventional_mm: 0.0,
             mixed_mm: 0.0,
             forced: Vec::new(),
+            non_wall_cuts: Vec::new(),
         }
     }
 

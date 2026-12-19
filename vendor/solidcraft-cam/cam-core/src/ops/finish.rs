@@ -64,6 +64,37 @@ pub const PENCIL_MIN_MM: f64 = 0.01;
 /// says how much of the part it left for it rather than pretending to have cut it.
 pub const PARALLEL_MAX_SLOPE: f64 = 1.732_050_807_568_877_2;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ParallelMode {
+    OneWayClimb,
+    CompensatedBidirectional,
+}
+
+/// An uphill flank to the left is conventional for M3. A flat or a
+/// purely longitudinal slope supplies no evidence of a cutting side.
+fn climb_at(req: &FinishRequest<'_>, p: P3, left: P2) -> Option<bool> {
+    let cross = match req.map.gradient_at(p.x, p.y) {
+        Some((dx, dy)) if dx.is_finite() && dy.is_finite() => dx * left.x + dy * left.y,
+        _ => {
+            // At the outermost row the central stencil can fall outside
+            // the map. Use a one-sided slope where the other sample exists.
+            let h = req.map.cell_mm();
+            let top = |d: f64| req.map.top_at(p.x + left.x * d, p.y + left.y * d);
+            let z = top(0.)?;
+            match (top(h), top(-h)) {
+                (Some(a), Some(b)) => (a - b) / (2. * h),
+                (Some(a), None) => (a - z) / h,
+                (None, Some(b)) => (z - b) / h,
+                _ => return None,
+            }
+        }
+    };
+    if !cross.is_finite() || cross.abs() < 1e-5 {
+        return None;
+    }
+    Some((cross < 0.) == (req.policy.rotation == crate::direction::SpindleRotation::Clockwise))
+}
+
 /// What one finishing operation plans from: the surface, the cutter, and the numbers the job
 /// states.
 #[derive(Clone, Debug)]
@@ -95,6 +126,10 @@ pub struct FinishRequest<'a> {
     /// reason the map's cell is: an operator deciding whether a corner is worth a pass needs the
     /// number the decision was made at, not the fact that one was made.
     pub pencil_min_mm: Option<f64>,
+    pub parallel_mode: Option<ParallelMode>,
+    pub parallel_min_feed: Option<f64>,
+    /// A mandatory entry ramp for materials that cannot plunge.
+    pub parallel_ramp_deg: Option<f64>,
     pub policy: DirectionPolicy,
     pub reach: Reach,
 }
@@ -117,6 +152,9 @@ impl<'a> FinishRequest<'a> {
             stock_to_leave: 0.0,
             angle_deg: 0.0,
             pencil_min_mm: None,
+            parallel_mode: None,
+            parallel_min_feed: None,
+            parallel_ramp_deg: None,
             policy: DirectionPolicy::default(),
             reach: Reach::default(),
         }
@@ -610,7 +648,8 @@ pub fn plan_waterline(req: &FinishRequest<'_>) -> Result<(Operation, FinishRepor
 /// [`FinishReport::steep_left_mm2`] and left to the constant-Z pass, which is the pass that can
 /// follow a wall.
 ///
-/// **The rows are joined along the surface, never by lifting out of the cut.** A `hop_to` at the
+/// One-way cuts withdraw vertically under feed before returning at clearance.
+/// **Alternating rows normally join along the surface.** A `hop_to` at the
 /// end of a row lifts the cutter straight up from cut depth to the clearance plane, and the cusp
 /// the riser beside it left standing is inside the ball's radius and above its flank at that
 /// offset: the machine then takes a G0 up through up to a couple of tenths of material at every
@@ -678,6 +717,7 @@ pub fn plan_parallel(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport
     // diagonal across the gap is a cut nobody asked for.
     let mut cursor_row: Option<usize> = None;
     let rows = (((v1 - v0) / stepover).ceil().max(1.0)) as usize;
+    let one_way = req.parallel_mode == Some(ParallelMode::OneWayClimb);
     let mut flip = false;
     for row in 0..=rows {
         #[allow(clippy::cast_precision_loss)]
@@ -731,8 +771,31 @@ pub fn plan_parallel(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport
         if !run.is_empty() {
             runs.push(run);
         }
-        for r in runs {
+        for mut r in runs {
+            if one_way {
+                // A lone boundary sample has no cutting stroke or tangent.
+                if r.len() < 2 { continue; }
+                // An isolated run can be on the opposite flank from the
+                // previous one. A neutral vote keeps the default +u travel.
+                let mut vote = 0.;
+                for pair in r.windows(2) {
+                    if let Some(climb) = climb_at(req, pair[0], v) {
+                        let mm = pair[0].xy().dist(pair[1].xy());
+                        vote += if climb { mm } else { -mm };
+                    }
+                }
+                if vote < -1e-9 {
+                    r.reverse();
+                }
+            }
             let Some(start) = r.first().copied() else { continue };
+            let mut dense = Vec::with_capacity(r.len());
+            dense.push(start);
+            let mut prev = start;
+            for q in r.iter().skip(1) {
+                collect_surface_segment(&mut dense, req, &profile, prev, *q, 0);
+                prev = *q;
+            }
             // **Join the row to the one before it along the surface.** The alternative here —
             // `hop_to` — lifts vertically out of the cut, through the cusp the previous row left
             // standing beside it. The join is a feed polyline sampled no coarser than the rows are,
@@ -740,7 +803,7 @@ pub fn plan_parallel(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport
             // ball cuts that cusp on its way across instead of goring it at rapid rate.
             let mut joined = false;
             let next_to_cursor = matches!(cursor_row, Some(rr) if rr == row || rr + 1 == row);
-            if next_to_cursor {
+            if !one_way && next_to_cursor {
                 if let Some(prev) = cursor {
                     if let Some(points) = join_along_surface(req, &profile, prev, start, join_sample) {
                         let mut at = prev;
@@ -762,32 +825,42 @@ pub fn plan_parallel(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport
                 if cursor.is_some() {
                     report.retracts += 1;
                 }
-                b.hop_to(start.xy())?;
-                b.feed_to(start, settings.plunge)?;
+                if let Some(angle) = req.parallel_ramp_deg.filter(|_| one_way && start.z < 0.) {
+                    ramp_to_run(&mut b, start, &dense, angle)?;
+                } else {
+                    b.hop_to(start.xy())?;
+                    b.feed_to(start, settings.plunge)?;
+                }
             }
             first_z.get_or_insert(start.z);
             last_z = start.z;
-            let mut dense = Vec::with_capacity(r.len());
-            dense.push(start);
-            let mut prev = start;
-            for q in r.iter().skip(1) {
-                collect_surface_segment(&mut dense, req, &profile, prev, *q, 0);
-                prev = *q;
-            }
             let simplified = simplify_3d(&dense, 0.003);
             let mut emit_prev = start;
             let mut len = 0.0;
+            let mut rate = settings.feed;
+            if req.parallel_mode == Some(ParallelMode::CompensatedBidirectional) && !settings.pin_feed {
+                let left = if flip { v * -1. } else { v };
+                if let Some(floor) = req.parallel_min_feed.filter(|_| r.iter().all(|&p| climb_at(req, p, left) == Some(false)))
+                {
+                    rate = rate.min((0.9 * rate).max(floor));
+                }
+            }
             for &q in simplified.iter().skip(1) {
-                b.feed(q)?;
+                b.feed_to(q, rate)?;
                 len += span(emit_prev, q);
                 emit_prev = q;
+            }
+            if one_way {
+                // Lift through the remaining cusp under feed. The next hop
+                // traverses only at safe Z, including between disjoint runs.
+                b.feed_to(P3::at(emit_prev.xy(), settings.safe_z), settings.plunge)?;
             }
             report.length_mm += len;
             report.passes += 1;
             cursor = Some(emit_prev);
             cursor_row = Some(row);
         }
-        flip = !flip;
+        flip = !one_way && !flip;
     }
     if report.passes == 0 {
         return Err(Error::geometry(format!(
@@ -803,6 +876,42 @@ pub fn plan_parallel(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport
     report.leftover_mm = worst_leftover(req);
     let op = finish_with(&req.id, OpType::Parallel, tool, settings, b.into_segments(), None);
     Ok((op, report))
+}
+
+/// Enter along the run itself. The final leg is the lowest, so every
+/// previous leg clears the same refined cutter envelope. Never extend a
+/// short run into a gap, or substitute a plunge if the surface rises too fast.
+fn ramp_to_run(b: &mut PathBuilder, start: P3, dense: &[P3], angle: f64) -> Result<()> {
+    let settings = *b.settings();
+    let slope = angle.min(crate::entry::DEFAULT_RAMP_ANGLE_DEG).to_radians().tan();
+    let max_leg = (0.5 * settings.stepdown).min(-start.z) / slope;
+    let mut end = start.xy();
+    for p in dense.iter().skip(1) {
+        let d = start.xy().dist(p.xy());
+        if p.z > start.z + d * slope + 1e-9 {
+            break;
+        }
+        if d >= max_leg {
+            end = start.xy().lerp(p.xy(), max_leg / d);
+            break;
+        }
+        end = p.xy();
+    }
+    let drop = slope * end.dist(start.xy());
+    let legs = (-start.z / drop).ceil();
+    if !legs.is_finite() || !(1.0..=512.).contains(&legs) || start.xy().dist(end) < 0.01 {
+        return Err(Error::geometry(format!("parallel: insufficient clear run for a gentle entry ramp at {start:?} ({} samples, {drop} drop)", dense.len())));
+    }
+    let legs = legs as u32;
+    let xy = |n| if n % 2 == 0 { start.xy() } else { end };
+    b.hop_to(xy(legs))?;
+    // Z0 is the top of the uncut stock. All downward travel below it
+    // has an XY component, even after posting to machine resolution.
+    b.feed_to(P3::at(xy(legs), 0.), settings.plunge)?;
+    for n in (0..legs).rev() {
+        b.feed_to(P3::at(xy(n), start.z + f64::from(n) * drop), settings.plunge)?;
+    }
+    Ok(())
 }
 
 /// **The points of a join from `from` to `to` along the part's surface, or `None` where the join
@@ -1662,6 +1771,93 @@ mod tests {
         // The map is 40 mm wide but the wall only runs |y| = 15: a ring found on the map's border
         // is the padding artifact that cut 7 mm into the plateau, not a wall.
         assert!(deepest_y <= 16.0, "a ring ran out to y = {deepest_y:.1} mm: {report:?}");
+    }
+
+    #[test]
+    fn wave14_aluminum_one_way_ramps_every_run_in_stock() {
+        let map = HeightMap::from_fn(square(), 0.2, |x, _| if x.abs() < 1. { f64::NEG_INFINITY } else { -2. });
+        let tool = ball(3.);
+        let mut req = FinishRequest::new("metal", &tool, Settings { stepover: 1., ..Settings::default() }, &map, -3.);
+        req.parallel_mode = Some(ParallelMode::OneWayClimb);
+        assert!(!crate::ops::allows_plunge("aluminum"));
+        req.parallel_ramp_deg = Some(2.);
+        let (op, report) = plan_parallel(&req).unwrap();
+        let mut arrivals = 0;
+        for w in op.segments.windows(2) {
+            let (a, b) = (w[0].to(), w[1].to());
+            if b[2] < a[2] && b[2] < 0. {
+                let dx = (a[0] - b[0]).abs();
+                assert!(w[1].is_cut() && dx > 0. && a[1] == b[1] && a[0] * b[0] > 0.);
+                assert!(a[2] - b[2] <= dx * 2_f64.to_radians().tan() + 1e-9);
+                arrivals += usize::from(b[2] == -2.);
+            }
+        }
+        assert!(report.passes > 10);
+        assert_eq!(arrivals, report.passes);
+    }
+
+    #[test]
+    fn wave14_opposite_dome_flanks_each_climb() {
+        let map = HeightMap::from_fn(square(), 0.2, |x, y| -0.2 - 0.003 * (x*x + y*y));
+        let tool = ball(3.);
+        let mut req = FinishRequest::new("dome", &tool, Settings { stepover: 1., ..Settings::default() }, &map, -8.);
+        req.parallel_mode = Some(ParallelMode::OneWayClimb);
+        for cw in [true, false] {
+            use crate::direction::SpindleRotation;
+            req.policy.rotation = if cw { SpindleRotation::Clockwise } else { SpindleRotation::CounterClockwise };
+            let (op, _) = plan_parallel(&req).unwrap();
+            let mut seen = [false; 2];
+            for w in op.segments.windows(2).filter(|w| w[1].is_cut()) {
+                let (a, b) = (w[0].to(), w[1].to());
+                if a[1].abs() > 1. && a[0] != b[0] {
+                    assert_eq!((b[0] - a[0]) * a[1] > 0., cw, "{w:?}");
+                    seen[usize::from(a[1] > 0.)] = true;
+                }
+            }
+            assert_eq!(seen, [true, true]);
+        }
+    }
+
+    #[test]
+    fn wave14_parallel_side_safe_returns_floor_and_legacy() {
+        use crate::direction::SpindleRotation;
+        use crate::model::Segment;
+        let slope = HeightMap::from_fn(square(), 0.2, |_, y| -4. + 0.05 * y);
+        let flat = HeightMap::from_fn(square(), 0.2, |_, _| -4.);
+        let dome = fillet_map(8.);
+        let tool = ball(4.);
+        let settings = Settings { feed: 500., stepover: 1., ..Settings::default() };
+        let mut req = FinishRequest::new("p", &tool, settings, &slope, -8.);
+        let legacy = plan_parallel(&req).unwrap().0;
+        req.parallel_mode = Some(ParallelMode::OneWayClimb);
+        for cw in [true, false] {
+            req.policy.rotation = if cw { SpindleRotation::Clockwise } else { SpindleRotation::CounterClockwise };
+            let (op, report) = plan_parallel(&req).unwrap();
+            assert_eq!(report.retracts + 1, report.passes);
+            assert!(report.passes > 5);
+            for w in op.segments.windows(2).filter(|w| w[1].is_cut()) {
+                let dx = w[1].to()[0] - w[0].to()[0];
+                assert!(dx == 0. || (dx < 0.) == cw, "{w:?} cw={cw}");
+            }
+        }
+        req.policy.rotation = SpindleRotation::Clockwise;
+        req.parallel_mode = Some(ParallelMode::CompensatedBidirectional);
+        req.parallel_min_feed = Some(480.);
+        let op = plan_parallel(&req).unwrap().0;
+        assert!(op.segments.iter().any(|s| matches!(s, Segment::Feed { feed, .. } if *feed == 480.)));
+        assert!(op.segments.iter().any(|s| matches!(s, Segment::Feed { feed, .. } if *feed == 500.)));
+        req.settings.pin_feed = true;
+        assert_eq!(legacy.segments, plan_parallel(&req).unwrap().0.segments);
+        req.settings.pin_feed = false;
+        req.parallel_mode = None;
+        assert_eq!(legacy, plan_parallel(&req).unwrap().0);
+        req.map = &flat;
+        assert_eq!(climb_at(&req, P3::new(0., 0., -4.), P2::new(0., 1.)), None);
+        req.map = &dome;
+        req.parallel_mode = Some(ParallelMode::OneWayClimb);
+        let (_, report) = plan_parallel(&req).unwrap();
+        assert_eq!(report.links, 0);
+        assert_eq!(report.retracts + 1, report.passes);
     }
 
     #[test]

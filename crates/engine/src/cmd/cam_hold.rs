@@ -685,6 +685,35 @@ mod rotary_beam_tests {
     }
 
     #[test]
+    fn wave14_transverse_principal_axes_and_incremental_updates() {
+        // A uniform circular section has equal moments about every diameter.
+        let circle = Moments { area: std::f64::consts::PI, yy: std::f64::consts::FRAC_PI_4,
+            zz: std::f64::consts::FRAC_PI_4, ..Moments::default() };
+        let [a, b, c] = circle.inverse_bending();
+        assert_eq!((a, b), (c, 0.));
+        let stock = StockModel::blank([30., 12., 3.]);
+        let mut beam = DynamicSections::new(&stock, stock.field(), true);
+        let sample = |b: &DynamicSections, y, z| b.flex_vector_at_x(11.23, y, z, 3500.).unwrap();
+        assert_eq!(sample(&beam, 0., 0.), [0., 0.]);
+        let weak = sample(&beam, 0., 1.)[1];
+        assert!((weak / sample(&beam, 1., 0.)[0] - 16.).abs() < 1e-8);
+        assert!((beam.flex_at_x(11.23, 1., 3500.).unwrap() - weak).abs() < 1e-10);
+        let mut cut = stock.clone();
+        cut.cut_disc(cam_core::geom::P2::new(-5., 4.), 4., 2.);
+        for (k, &d) in cut.field().depth.iter().enumerate().filter(|(_, d)| **d > 0.) {
+            beam.remove(k, std::iter::once((0., d)));
+        }
+        beam.refresh();
+        let full = DynamicSections::new(&cut, cut.field(), true);
+        let coupled = sample(&beam, 1., 0.)[1];
+        assert!(coupled.abs() > 1e-9);
+        assert!((coupled - sample(&beam, 0., 1.)[0]).abs() < 1e-12);
+        for (a, b) in sample(&beam, 2., -3.).into_iter().zip(sample(&full, 2., -3.)) {
+            assert!((a - b).abs() < 1e-10);
+        }
+    }
+
+    #[test]
     fn wave10_incremental_matches_full_section_scan() {
         let stock = StockModel::blank([60., 12., 8.]);
         let mut beam = DynamicSections::new(&stock, stock.field(), true);
@@ -728,6 +757,7 @@ mod rotary_beam_tests {
         neck(&mut beam, 5., 8.);
         beam.refresh();
         assert!(load(&beam).is_none());
+        assert!(beam.flex_vector_at_x(19.123, 5., 0., 3500.).is_none());
     }
 
     #[test]
@@ -808,6 +838,16 @@ impl Moments {
         self.yz += da * y * z;
     }
 
+    // Bending about Z resists displacement in Y. Use the centred Gram
+    // matrix in displacement coordinates, including the signed product.
+    fn inverse_bending(self) -> [f64; 3] {
+        let iy = self.zz - self.sz * self.sz / self.area;
+        let iz = self.yy - self.sy * self.sy / self.area;
+        let iyz = self.yz - self.sy * self.sz / self.area;
+        let det = iy * iz - iyz * iyz;
+        [iy / det, -iyz / det, iz / det]
+    }
+
     fn minimum(self) -> f64 {
         if self.area <= 1e-9 {
             return 0.;
@@ -863,6 +903,8 @@ pub(crate) struct DynamicSections {
     slices: Vec<Moments>,
     inverse: Vec<f64>,
     tree: Vec<[f64; 3]>,
+    transverse: Vec<[f64; 3]>,
+    bending: Vec<[[f64; 3]; 3]>,
     dirty: Vec<bool>,
     touched: Vec<usize>,
     stop: usize,
@@ -903,6 +945,8 @@ impl DynamicSections {
             stop: count,
             slices,
             inverse: vec![0.; count],
+            transverse: vec![[0.; 3]; count],
+            bending: vec![[[0.; 3]; 3]; count + 1],
             tree: vec![[0.; 3]; count + 1],
             dirty: vec![true; count],
             touched: (0..count).collect(),
@@ -958,12 +1002,20 @@ impl DynamicSections {
                 self.stop = self.stop.min(i);
                 continue;
             }
+            let tensor = self.slices[i].inverse_bending();
+            let old = std::mem::replace(&mut self.transverse[i], tensor);
             let inv = moment.recip();
             let w = (inv - self.inverse[i]) * self.dx;
             self.inverse[i] = inv;
             let x = (i as f64 + 0.5) * self.dx;
             let mut k = i + 1;
             while k < self.tree.len() {
+                for (j, row) in self.bending[k].iter_mut().enumerate() {
+                    let dw = (tensor[j] - old[j]) * self.dx;
+                    row[0] += dw;
+                    row[1] += x * dw;
+                    row[2] += (x * x + self.dx * self.dx / 12.) * dw;
+                }
                 let sums = &mut self.tree[k];
                 sums[0] += w;
                 sums[1] += x * w;
@@ -971,6 +1023,26 @@ impl DynamicSections {
                 k += k & k.wrapping_neg();
             }
         }
+    }
+
+    /// Setup-frame Y/Z displacement. The axial X component has no bending term.
+    pub fn flex_vector_at_x(&self, x: f64, fy: f64, fz: f64, modulus: f64) -> Option<[f64; 2]> {
+        let l = (x + self.width * 0.5).clamp(0., self.width);
+        if self.stop == 0 || l > self.stop as f64 * self.dx + 1e-9 || modulus <= 0. {
+            return None;
+        }
+        let mut k = self.stop.min((l / self.dx) as usize);
+        let tail = (l - k as f64 * self.dx).powi(3) / 3.;
+        let mut integral = self.transverse.get(k).copied().unwrap_or_default().map(|v| v * tail);
+        while k != 0 {
+            for (v, [a, b, c]) in integral.iter_mut().zip(self.bending[k]) {
+                *v += l * l * a - 2. * l * b + c;
+            }
+            k &= k - 1;
+        }
+        let [yy, yz, zz] = integral;
+        let delta = [(yy * fy + yz * fz) / modulus, (yz * fy + zz * fz) / modulus];
+        delta.iter().all(|v| v.is_finite()).then_some(delta)
     }
 
     pub fn flex_at_x(&self, x: f64, force: f64, modulus: f64) -> Option<f64> {

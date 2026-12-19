@@ -799,6 +799,8 @@ pub(super) fn prepare_add(
         overlap: q.overlap.unwrap_or(0.0),
         corner_feed: q.corner_feed.unwrap_or_default(),
         corner_relief: q.corner_relief.unwrap_or_default(),
+        transition_feed: q.transition_feed.unwrap_or_default(),
+        parallel_mode: q.parallel_mode.clone().filter(|s| !s.is_empty()),
         smart_seam: q.smart_seam.unwrap_or_default(),
         finish_leads: q.finish_leads.unwrap_or_default(),
         power_feed: None,
@@ -1344,7 +1346,7 @@ pub(super) fn toolpath_set(s: &mut Session, p: &Value) -> Result<Value> {
             || q.lead_out.is_some()
             || q.clear_lead_out
             || q.corner_feed.is_some()
-            || q.corner_relief.is_some()
+            || q.corner_relief.is_some() || q.transition_feed.is_some() || q.parallel_mode.is_some()
             || q.smart_seam.is_some()
             || q.finish_leads.is_some()
             || q.overlap.is_some()
@@ -1431,7 +1433,7 @@ pub(super) fn toolpath_set(s: &mut Session, p: &Value) -> Result<Value> {
         && q.lead_out.is_none()
         && !q.clear_lead_out
         && q.corner_feed.is_none()
-        && q.corner_relief.is_none()
+        && q.corner_relief.is_none() && q.transition_feed.is_none() && q.parallel_mode.is_none()
         && q.smart_seam.is_none()
         && q.finish_leads.is_none()
         && q.overlap.is_none()
@@ -1628,6 +1630,12 @@ pub(super) fn toolpath_set(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(v) = q.corner_feed {
         setup.operations[position].corner_feed = v;
+    }
+    if let Some(v) = q.transition_feed {
+        setup.operations[position].transition_feed = v;
+    }
+    if let Some(v) = &q.parallel_mode {
+        setup.operations[position].parallel_mode = (!v.is_empty()).then(|| v.clone());
     }
     if let Some(v) = q.corner_relief {
         setup.operations[position].corner_relief = v;

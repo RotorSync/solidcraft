@@ -1271,6 +1271,7 @@ fn planned_op(kind: &str) -> CamOperation {
         efficient_links: true,
         corner_feed: matches!(kind, "contour" | "pocket" | "rest"),
         corner_relief: kind == "contour",
+        transition_feed: kind == "contour",
         smart_seam: kind == "contour",
         ..CamOperation::default()
     }
@@ -3934,17 +3935,26 @@ fn mitigate_finishes(
             take_target(stock, job, body, &row.target, &row.motion, row.tool_diameter, row.spec.tool);
         };
         if let Some((force, tool)) = estimate(op) {
+            let mut outward = None;
             let part = modulus
                 .and_then(|e| {
                     let before = Sections::read(&stock);
                     let mut trial = stock.clone();
                     apply(&mut trial, op);
+                    // The neck left by this contour may be weaker than the
+                    // incoming blank. Keep the original scalar screen as well.
+                    if op.spec.op == "contour" && op.spec.side.as_deref() == Some("outside") {
+                        outward = trial.wall_sensitivity(&op.motion, force, e);
+                    }
                     let i = before.last_cut(&Sections::read(&trial))?;
                     Some(before.flex(i, force, e)?.1)
                 })
                 .unwrap_or_default();
-            let flex = tool + part;
+            let flex = tool + part.max(outward.unwrap_or_default());
             if flex > FLEX_LIMIT_MM {
+                if let Some(radial) = outward.filter(|v| *v + tool > FLEX_LIMIT_MM) {
+                    warnings.push(format!("{} — outward wall sensitivity {:.1} µm at mean load on the remaining support.", op.spec.id, (radial + tool) * 1000.));
+                }
                 let mut candidate = op.clone();
                 let mut notes = Vec::new();
                 let depth = op.spec.depth.map_or(op.stepdown, |d| d.abs() + op.surface);
@@ -17530,6 +17540,26 @@ mod cam_wave3 {
         outline.spec.cut.stock_to_leave = None;
         assert!(can_spring(single.cam.as_ref().unwrap(), &outline));
         assert!(!can_spring(job, &outline));
+    }
+
+    #[test]
+    fn wave14_remaining_neck_sensitivity_and_automatic_contour_policy() {
+        use cam_core::model::Segment;
+        let mut stock = StockModel::blank([50., 10., 5.]);
+        let wall = |to| [Segment::Rapid { to: [10., 0., -1.] }, Segment::Feed { to, feed: 320., air_reentry: false }];
+        let check = |s: &StockModel, to| s.wall_sensitivity(&wall(to), 5., 3500.).unwrap();
+        assert_eq!(check(&stock, [10., 4., -1.]), 0.);
+        let to = [20., 0., -1.];
+        let before = check(&stock, to);
+        stock.cut_disc(cam_core::geom::P2::new(-10., 0.), 8., 4.8);
+        assert!(check(&stock, to) > before);
+        let s = flex_profile(false);
+        let rows: Vec<_> = s.cam_plan.as_ref().unwrap().ops.iter().filter(|p| p.spec.op == "contour").collect();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|p| p.spec.transition_feed));
+        let old: CamOperation = serde_json::from_value(json!({"id":"old","op":"contour"})).unwrap();
+        let saved = serde_json::to_value(old).unwrap();
+        assert!(saved.get("transition_feed").is_none() && saved.get("parallel_mode").is_none());
     }
 
     #[test]

@@ -405,6 +405,11 @@ impl HeightMap {
     /// the finest this map can say.
     #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
     pub fn slope_at(&self, x: f64, y: f64) -> Option<f64> {
+        self.gradient_at(x, y).map(|(dx, dy)| dx.hypot(dy))
+    }
+
+    /// Signed central differences. Infinite components mark a missing neighbour.
+    pub fn gradient_at(&self, x: f64, y: f64) -> Option<(f64, f64)> {
         if !x.is_finite() || !y.is_finite() {
             return None;
         }
@@ -419,11 +424,11 @@ impl HeightMap {
         let (l, r) = (self.cell_top(i - 1, j), self.cell_top(i + 1, j));
         let (d, u) = (self.cell_top(i, j - 1), self.cell_top(i, j + 1));
         if !l.is_finite() || !r.is_finite() || !d.is_finite() || !u.is_finite() {
-            return Some(f64::INFINITY);
+            return Some((f64::INFINITY, f64::INFINITY));
         }
         let h = self.cell.max(1e-9);
         let (dx, dy) = ((r - l) / (2.0 * h), (u - d) / (2.0 * h));
-        Some(dx.hypot(dy))
+        Some((dx, dy))
     }
 
     /// **The height the tool's lowest point may stand at (x, y) without cutting into the part**,

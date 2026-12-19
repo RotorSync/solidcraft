@@ -696,6 +696,33 @@ fn a_ball_raster_over_a_domes_steep_foot_is_lifted_by_its_flank() {
 // The view of a surface pass, handed straight back to `cam.toolpath.add`
 // ---------------------------------------------------------------------------------------------
 
+#[test]
+fn wave14_dome_returns_at_clearance_and_preserves_rack_feed() {
+    let mut s = dome_on_a_plate();
+    dome_job(&mut s);
+    for mode in ["one_way_climb", "compensated_bidirectional"] {
+        run(&mut s, "cam.toolpath.add", json!({"op":"parallel","id":mode,"depth":8.0,"tool":1,
+            "cell":0.15,"stepover":1.0,"parallel_mode":mode}));
+        let view = run(&mut s, "cam.job", json!({}));
+        assert_eq!(op_view(&view, mode)["parallel_mode"], mode);
+        let op = s.cam.as_ref().unwrap().operations.last().unwrap();
+        for pair in op.segments.windows(2) {
+            let (a, b) = (pair[0].to(), pair[1].to());
+            if a[..2] == b[..2] { continue; }
+            match pair[1] {
+                cam_core::model::Segment::Rapid { .. } => assert!(a[2] >= op.settings.safe_z && b[2] >= op.settings.safe_z),
+                cam_core::model::Segment::Feed { feed, .. } => {
+                    assert_eq!(feed, 800.);
+                    if mode == "one_way_climb" { assert_eq!(a[1], b[1]); }
+                }
+                _ => panic!("unexpected fitted arc"),
+            }
+        }
+    }
+    let v = run(&mut s, "cam.verify", json!({}));
+    assert_eq!(v["checked"]["gouge_moves"], 0);
+}
+
 /// One operation of a `cam.job` reply, by id.
 fn op_view(view: &Value, id: &str) -> Value {
     view["job"]["operations"]
