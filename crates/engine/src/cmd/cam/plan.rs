@@ -694,6 +694,7 @@ pub(crate) fn union_floors(mut floors: Vec<(usize, Region)>, links: &StepLinks) 
 /// *leftover* the rows ahead left of it: `plan_operation` trims a loop-named level row to that
 /// leftover, and it may only do so when this is the leftover — intersecting a loop with the
 /// unclipped level would be a second, different region for a row whose program must not move.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Cleared {
     /// The face with the hole mouths that go through it filled in and only the features that stand
     /// on it left out, less the ground the rows ahead already opened where the stock says they did.
@@ -988,6 +989,63 @@ pub(crate) fn auto_deburr_edges(
     found
 }
 
+type SupportIndex = std::rc::Rc<Vec<(Tool, Option<f64>, RimCutIndex)>>;
+
+#[derive(Default)]
+struct RimCache {
+    support: std::cell::RefCell<BTreeMap<[u64; 3], SupportIndex>>,
+    radius: std::cell::RefCell<BTreeMap<(usize, u64), std::rc::Rc<RimCutIndex>>>,
+}
+
+// Scoped to one frozen proposal. Reuse geometric inputs only. Selection,
+// snapping, tab trimming and continuous support proofs run for every trial.
+pub(crate) struct DeburrContext<'a> {
+    job: &'a CamJob,
+    stock: &'a StockModel,
+    setup: u8,
+    area: Option<&'a FaceArea>,
+    clear: f64,
+    field: crate::cmd::cam_field::Field,
+    pub(crate) found: Vec<crate::cmd::cam_edges::CutEdge>,
+    cad: Vec<(f64, &'a [P2], bool)>,
+    cache: RimCache,
+    #[cfg(test)]
+    pub(crate) uses: std::cell::Cell<usize>,
+}
+
+fn cad_sources<'a>(job: &'a CamJob, setup: u8, area: Option<&'a FaceArea>) -> Vec<(f64, &'a [P2], bool)> {
+    area.into_iter()
+        .map(|a| (&a.loops, a.z))
+        .chain((setup == 0).then_some((&job.loops, job.face_z)))
+        .flat_map(|(loops, z)| (0..loops.len()).filter_map(move |i| Some((z, loops.loop_at(i)?, loops.is_hole(i)))))
+        .collect()
+}
+
+impl<'a> DeburrContext<'a> {
+    pub(crate) fn new(job: &'a CamJob, stock: &'a StockModel, setup: u8, area: Option<&'a FaceArea>, tool: &Tool) -> Self {
+        let field = stock.near_surface_field();
+        let clear = tool.radius().max(field.cell_size()[0].max(1e-6));
+        let found = auto_deburr_edges(job, setup, area, &field, clear);
+        Self {
+            job,
+            stock,
+            setup,
+            area,
+            clear,
+            field,
+            found,
+            cad: cad_sources(job, setup, area),
+            cache: RimCache::default(),
+            #[cfg(test)]
+            uses: std::cell::Cell::new(0),
+        }
+    }
+
+    pub(crate) fn cell(&self) -> f64 {
+        self.field.cell_size()[0].max(1e-6)
+    }
+}
+
 fn deburr_rims(
     job: &CamJob,
     spec: &solidcraft_doc::cam::CamOperation,
@@ -995,17 +1053,37 @@ fn deburr_rims(
     stock: &StockModel,
     tool: &cam_core::Tool,
     trimmed: &mut Vec<(usize, TrimmedRim)>,
+    shared: Option<&DeburrContext<'_>>,
     cmd: &'static str,
 ) -> Result<(Vec<Vec<P2>>, Vec<crate::cmd::cam_edges::CutEdge>)> {
-    let field = stock.near_surface_field();
-    let cell = field.cell_size()[0].max(1e-6);
-    // How close a cutter of this shape can get to a rim from above. A cone reaches its waist
-    // radius; a ball its own radius; the field's own cell is the floor of the measurement.
-    let clear = tool.radius().max(cell);
-    let found = if spec.edge_targets.is_empty() {
-        crate::cmd::cam_edges::edges(&field, clear)
+    let shared = shared.filter(|ctx| !spec.edge_targets.is_empty()
+        && std::ptr::eq(job, ctx.job) && std::ptr::eq(stock, ctx.stock)
+        && spec.setup == ctx.setup && elsewhere == ctx.area
+        && tool.radius().max(ctx.cell()).to_bits() == ctx.clear.to_bits());
+    #[cfg(test)]
+    if let Some(ctx) = shared {
+        ctx.uses.set(ctx.uses.get() + 1);
+    }
+    let cache = shared.map(|ctx| &ctx.cache);
+    let local_field;
+    let field = if let Some(ctx) = shared {
+        &ctx.field
     } else {
-        auto_deburr_edges(job, spec.setup, elsewhere, &field, clear)
+        local_field = stock.near_surface_field();
+        &local_field
+    };
+    let cell = field.cell_size()[0].max(1e-6);
+    let clear = tool.radius().max(cell);
+    let local_edges;
+    let found = if let Some(ctx) = shared {
+        &ctx.found
+    } else {
+        local_edges = if spec.edge_targets.is_empty() {
+            crate::cmd::cam_edges::edges(field, clear)
+        } else {
+            auto_deburr_edges(job, spec.setup, elsewhere, field, clear)
+        };
+        &local_edges
     };
     if found.is_empty() {
         return Err(bad(
@@ -1024,7 +1102,7 @@ fn deburr_rims(
     // step inside a pocket, not an edge the part is handled by.
     let chosen: Vec<crate::cmd::cam_edges::CutEdge> = if !spec.edge_targets.is_empty() {
         let width_mm = spec.width.unwrap_or(0.3).max(0.01);
-        match_edge_targets(&found, &spec.edge_targets, tool, width_mm, cell, &spec.id, cmd)?
+        match_edge_targets(found, &spec.edge_targets, tool, width_mm, cell, &spec.id, cmd)?
     } else if spec.edges.is_empty() {
         let reachable: Vec<&crate::cmd::cam_edges::CutEdge> = found.iter().filter(|e| e.closed && e.reachable).collect();
         if reachable.is_empty() {
@@ -1113,7 +1191,8 @@ fn deburr_rims(
             snap_rim_unique(&e.rim, loops, snap_tol, &used_snap_loops).map(|(idx, rim)| (Some(idx), rim))
         };
         if let Some((loop_idx, exact)) = snap {
-            let prior_r_res = prior_cutter_radius_for_rim(
+            let prior_r_res = prior_radius_cached(
+                cache,
                 job,
                 spec.setup,
                 elsewhere.map_or(job.face, |a| a.index),
@@ -1131,7 +1210,7 @@ fn deburr_rims(
             snap_collapsed = fillet_collapsed;
             let eff_fillet_r = if fillet_collapsed { 0.0 } else { prior_r.unwrap_or(0.0) };
             let live_ok = validate_snapped_rim_on_field_with_fillet(
-                &field,
+                field,
                 &exact,
                 is_hole,
                 e.above,
@@ -1141,7 +1220,8 @@ fn deburr_rims(
                 eff_fillet_r,
             );
             let min_drop_eval = (req_d + min_clear).max(0.1);
-            let swept_ok = snapped_rim_swept_by_prior_ops_checked(
+            let swept_ok = snapped_rim_swept_by_prior_ops_tol(
+                cache,
                 job,
                 spec.setup,
                 &exact,
@@ -1150,8 +1230,10 @@ fn deburr_rims(
                 min_drop_eval,
                 cell,
                 !fillet_collapsed,
+                0.08,
             ) && (fillet_collapsed
-                || filleted_rim_swept_by_prior_ops(
+                || filleted_swept_cached(
+                    cache,
                     job,
                     spec.setup,
                     &exact,
@@ -1161,7 +1243,7 @@ fn deburr_rims(
                     min_drop_eval,
                     cell,
                 ));
-            let reach_ok = snapped_rim_reachable_on_field(&field, &exact, e.above, clear);
+            let reach_ok = snapped_rim_reachable_on_field(field, &exact, e.above, clear);
             let neck_ok = if spec.edge_targets.get(edge_idx).is_some() && is_hole {
                 let reg = Region::new(vec![exact.clone()]);
                 let area = reg.area().abs();
@@ -1213,7 +1295,8 @@ fn deburr_rims(
                 // `cam_core::ops::deburr` actually machines the certified filleted boundary!
                 let mut ok = false;
                 if !strict_fallback {
-                    let m_prior = prior_cutter_radius_for_rim(
+                    let m_prior = prior_radius_cached(
+                        cache,
                         job,
                         spec.setup,
                         elsewhere.map_or(job.face, |a| a.index),
@@ -1231,6 +1314,7 @@ fn deburr_rims(
                             && !filleted_loops.is_empty()
                             && filleted_loops.iter().all(|fl| {
                                 snapped_rim_swept_by_prior_ops_tol(
+                                    cache,
                                     job,
                                     spec.setup,
                                     fl,
@@ -1252,6 +1336,7 @@ fn deburr_rims(
                     // Otherwise verify the raw executable `&e.rim` continuously with ZERO blind
                     // corner-shadow exclusions!
                     ok = snapped_rim_swept_by_prior_ops_tol(
+                        cache,
                         job,
                         spec.setup,
                         &e.rim,
@@ -1267,15 +1352,20 @@ fn deburr_rims(
             };
             let partial = if !fallback_ok && can_trim && e.closed && e.reachable {
                 let measured = material_left(&e.rim, is_hole);
-                let faces = elsewhere.into_iter().map(|a| (&a.loops, a.z))
-                    .chain((spec.setup == 0).then_some((&job.loops, job.face_z)));
-                let sources = faces.filter(|(_, z)| (*z - e.above).abs() <= 0.05)
-                    .flat_map(|(loops, _)| (0..loops.len()).filter_map(move |i| Some((loops.loop_at(i)?, loops.is_hole(i)))));
+                let local;
+                let cad = if let Some(ctx) = shared {
+                    &ctx.cad
+                } else {
+                    local = cad_sources(job, spec.setup, elsewhere);
+                    &local
+                };
+                let sources = cad.iter().filter(|(z, _, _)| (*z - e.above).abs() <= 0.05)
+                    .map(|&(_, rim, hole)| (rim, hole));
                 match matching_cad_run(&measured, sources, snap_tol) {
                     Err(()) => None, // ambiguous parent or exhausted matching budget
                     Ok(cad) => cad.and_then(|run| trim_cad_backed_rim(
-                        job, spec, &e, tool, stock, width_mm, min_clear, &measured, run, snap_tol,
-                    )).or_else(|| trim_measured_rim(job, spec, &e, tool, stock, width_mm, min_clear, is_hole)),
+                        cache, job, spec, &e, tool, stock, width_mm, min_clear, &measured, run, snap_tol,
+                    )).or_else(|| trim_measured_rim(cache, job, spec, &e, tool, stock, width_mm, min_clear, is_hole)),
                 }
             } else { None };
             if let Some(partial) = partial {
@@ -1674,7 +1764,12 @@ impl RimCutIndex {
         Self { cuts: kept_cuts, bounds, bins, all }
     }
 
+    #[cfg(test)]
     fn near(&self, p: P2) -> impl Iterator<Item = &RimCut> + '_ {
+        self.near_in(p, None)
+    }
+
+    fn near_in(&self, p: P2, query: Option<cam_core::geom::Bounds>) -> impl Iterator<Item = &RimCut> + '_ {
         let ids: &[usize] = if self.all.is_empty() {
             self.bins
                 .get(&(Self::key(p.x), Self::key(p.y)))
@@ -1684,7 +1779,9 @@ impl RimCutIndex {
         };
         ids.iter().filter_map(move |&i| {
             let [xmin, xmax, ymin, ymax] = self.bounds[i];
-            if p.x < xmin || p.x > xmax || p.y < ymin || p.y > ymax {
+            if query.is_some_and(|q| xmax < q.min.x || xmin > q.max.x || ymax < q.min.y || ymin > q.max.y)
+                || p.x < xmin || p.x > xmax || p.y < ymin || p.y > ymax
+            {
                 None
             } else {
                 Some(&self.cuts[i])
@@ -1831,6 +1928,19 @@ pub(crate) fn prior_cutter_radius_for_rim(
     loop_ordinal: Option<u64>,
     is_hole: bool,
 ) -> std::result::Result<Option<f64>, String> {
+    prior_radius_cached(None, job, setup, face_index, face_z, rim, loop_ordinal, is_hole)
+}
+
+fn prior_radius_cached(
+    cache: Option<&RimCache>,
+    job: &CamJob,
+    setup: u8,
+    face_index: usize,
+    face_z: f64,
+    rim: &[P2],
+    loop_ordinal: Option<u64>,
+    is_hole: bool,
+) -> std::result::Result<Option<f64>, String> {
     if rim.len() < 3 {
         return Ok(None);
     }
@@ -1853,7 +1963,7 @@ pub(crate) fn prior_cutter_radius_for_rim(
         return Ok(None);
     }
     let mut best: Option<f64> = None;
-    for prev_op in &job.operations {
+    for (position, prev_op) in job.operations.iter().enumerate() {
         if matches!(
             prev_op.kind,
             cam_core::model::OpType::Deburr
@@ -1909,18 +2019,32 @@ pub(crate) fn prior_cutter_radius_for_rim(
             Some(r)
         } else {
             let is_non_flat = !matches!(jt.tool.kind, cam_core::ToolType::Flat);
-            let cut_segs = RimCutIndex::new_bounded(
-                collect_transformed_cut_segs(&prev_op.segments, xform, face_z, face_z - 0.05, is_non_flat)?,
-                r + 0.35,
-                cam_core::geom::Bounds::from_points(&samples),
-            );
+            let key = (position, face_z.to_bits());
+            let hit = cache.and_then(|c| c.radius.borrow().get(&key).cloned());
+            let bounds = cam_core::geom::Bounds::from_points(&samples);
+            let cut_segs = if let Some(index) = hit {
+                index
+            } else {
+                let index = std::rc::Rc::new(RimCutIndex::new_bounded(
+                    collect_transformed_cut_segs(&prev_op.segments, xform, face_z, face_z - 0.05, is_non_flat)?,
+                    r + 0.35, if cache.is_some() { None } else { bounds },
+                ));
+                if let Some(c) = cache {
+                    let mut entries = c.radius.borrow_mut();
+                    if entries.len() >= 32 {
+                        entries.clear();
+                    }
+                    entries.insert(key, index.clone());
+                }
+                index
+            };
             let mut hits = 0usize;
             let mut hit_min_r: Option<f64> = None;
             let need = 2usize.min(samples.len());
             for &pt in &samples {
                 let mut sample_best_r: Option<f64> = None;
                 let mut sample_best_gap = f64::INFINITY;
-                for (from, seg) in cut_segs.near(pt) {
+                for (from, seg) in cut_segs.near_in(pt, bounds) {
                     if let Some((d_xy, z_at)) = point_to_cut_seg_dist_and_z(pt, *from, seg) {
                         let to = seg.to();
                         let z_eval = if is_non_flat
@@ -2434,14 +2558,17 @@ pub(crate) fn snapped_rim_swept_by_prior_ops_checked(
     cell: f64,
     allow_corner_fillet: bool,
 ) -> bool {
-    snapped_rim_swept_by_prior_ops_tol(job, setup, rim, is_hole, expected_above, min_drop, cell, allow_corner_fillet, 0.08)
+    snapped_rim_swept_by_prior_ops_tol(None, job, setup, rim, is_hole, expected_above, min_drop, cell, allow_corner_fillet, 0.08)
 }
 
-fn rim_support<'a>(
-    job: &'a CamJob, setup: u8, rim: &[P2], expected_above: f64, min_drop: f64, max_gap: f64,
-) -> Option<(impl Fn(P2) -> (f64, Option<f64>) + use<'a>, f64)> {
-    let eval_z = expected_above - min_drop.max(0.08);
-    let cut_z_limit = eval_z + 0.05;
+fn support_index(
+    job: &CamJob,
+    setup: u8,
+    expected_above: f64,
+    cut_z_limit: f64,
+    max_gap: f64,
+    bounds: Option<cam_core::geom::Bounds>,
+) -> Option<SupportIndex> {
     let mut prior_sweeps: Vec<(&cam_core::Tool, Option<f64>, Vec<([f64; 3], cam_core::model::Segment)>)> = Vec::new();
     for prev_op in &job.operations {
         if matches!(prev_op.kind, cam_core::model::OpType::Deburr) {
@@ -2463,7 +2590,9 @@ fn rim_support<'a>(
             continue;
         }
         let is_non_flat = !matches!(jt.tool.kind, cam_core::ToolType::Flat);
-        let Ok(segs) = collect_transformed_cut_segs(&prev_op.segments, xform, expected_above, cut_z_limit, is_non_flat) else { return None };
+        let Ok(segs) = collect_transformed_cut_segs(&prev_op.segments, xform, expected_above, cut_z_limit, is_non_flat) else {
+            return None;
+        };
         if !segs.is_empty() {
             let opposing_span = match xform {
                 SweepXform::Same => None,
@@ -2480,20 +2609,62 @@ fn rim_support<'a>(
     let segment_count: usize = prior_sweeps.iter().map(|(_, _, segs)| segs.len()).sum();
     let tie_guard = 2e-6 * (segment_count as f64 + 1.0);
     let search_gap = max_gap.max(0.35) + tie_guard;
-    let rim_qb = cam_core::geom::Bounds::from_points(rim);
-    let prior_sweeps: Vec<(&cam_core::Tool, Option<f64>, RimCutIndex)> = prior_sweeps
-        .into_iter()
-        .map(|(tool, span, segs)| (tool, span, RimCutIndex::new_bounded(segs, tool.radius() + search_gap, rim_qb)))
-        .collect();
+    Some(std::rc::Rc::new(
+        prior_sweeps
+            .into_iter()
+            .map(|(tool, span, segs)| {
+                (
+                    tool.clone(),
+                    span,
+                    RimCutIndex::new_bounded(segs, tool.radius() + search_gap, bounds),
+                )
+            })
+            .collect(),
+    ))
+}
 
+fn rim_support(
+    cache: Option<&RimCache>,
+    job: &CamJob,
+    setup: u8,
+    rim: &[P2],
+    expected_above: f64,
+    min_drop: f64,
+    max_gap: f64,
+) -> Option<(impl Fn(P2) -> (f64, Option<f64>) + use<>, f64)> {
+    let eval_z = expected_above - min_drop.max(0.08);
+    let cut_z_limit = eval_z + 0.05;
+    let rim_qb = cam_core::geom::Bounds::from_points(rim);
+    let key = [expected_above, cut_z_limit, max_gap].map(f64::to_bits);
+    let hit = cache.and_then(|c| c.support.borrow().get(&key).cloned());
+    let prior_sweeps = if let Some(hit) = hit {
+        hit
+    } else {
+        let indices = support_index(
+            job,
+            setup,
+            expected_above,
+            cut_z_limit,
+            max_gap,
+            if cache.is_some() { None } else { rim_qb },
+        )?;
+        if let Some(c) = cache {
+            let mut entries = c.support.borrow_mut();
+            if entries.len() >= 4 {
+                entries.clear();
+            }
+            entries.insert(key, indices.clone());
+        }
+        indices
+    };
     let has_profile_taper = prior_sweeps.iter().any(|(t, _, _)| !matches!(t.kind, cam_core::ToolType::Flat));
     let lip_scale = if has_profile_taper { 2.0 } else { 1.0 };
     let sample_best_gap_and_r = move |pt: P2| -> (f64, Option<f64>) {
         let mut best_gap = f64::INFINITY;
         let mut best_r: Option<f64> = None;
-        for (tool, opposing_span, segs) in &prior_sweeps {
+        for (tool, opposing_span, segs) in prior_sweeps.iter() {
             let is_non_flat = !matches!(tool.kind, cam_core::ToolType::Flat);
-            for (from, seg) in segs.near(pt) {
+            for (from, seg) in segs.near_in(pt, rim_qb) {
                 let Some((d_xy, z_at)) = point_to_cut_seg_dist_and_z(pt, *from, seg) else {
                     continue;
                 };
@@ -2501,10 +2672,7 @@ fn rim_support<'a>(
                 // For sloping non-flat segments (already Z-subdivided to <= 0.10 mm bands), use
                 // the segment's shallowest Z so `eff_r` is constant on the piece, strictly
                 // conservative, and strictly 1-Lipschitz (R14-P0-01)!
-                let z_eval = if is_non_flat
-                    && (from[2] - to[2]).abs() > 1e-4
-                    && (to[0] - from[0]).hypot(to[1] - from[1]) > 1e-6
-                {
+                let z_eval = if is_non_flat && (from[2] - to[2]).abs() > 1e-4 && (to[0] - from[0]).hypot(to[1] - from[1]) > 1e-6 {
                     from[2].max(to[2])
                 } else {
                     z_at
@@ -2721,6 +2889,7 @@ fn cad_wall_clear(rim: &[P2], i: usize, p: P2, reach: f64) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn trim_cad_backed_rim(
+    cache: Option<&RimCache>,
     job: &CamJob,
     spec: &solidcraft_doc::cam::CamOperation,
     e: &crate::cmd::cam_edges::CutEdge,
@@ -2742,7 +2911,7 @@ fn trim_cad_backed_rim(
     if e.min_wall_mm < depth + clearance || z - clearance < e.max_floor_z {
         return None;
     }
-    let (gap, scale) = rim_support(job, spec.setup, rim, e.above, (depth + clearance).max(0.1), SUPPORT_MM)?;
+    let (gap, scale) = rim_support(cache, job, spec.setup, rim, e.above, (depth + clearance).max(0.1), SUPPORT_MM)?;
     let tabs = prior_tab_keepouts(job, spec);
     let parent = Region::new(vec![rim.clone()]);
     let mut clear = span_clearance(stock, tool, &tabs, e.above, z, clearance, Some((&parent, cad.hole)));
@@ -2811,6 +2980,7 @@ struct TrimmedRim {
 
 #[allow(clippy::too_many_arguments)]
 fn trim_measured_rim(
+    cache: Option<&RimCache>,
     job: &CamJob,
     spec: &solidcraft_doc::cam::CamOperation,
     e: &crate::cmd::cam_edges::CutEdge,
@@ -2828,7 +2998,7 @@ fn trim_measured_rim(
     let offset = if tool.is_cone() { (radius - width * 0.5).max(0.0) } else { 0.0 };
     let margin = radius + clearance;
     let z = e.above - depth;
-    let (gap, scale) = rim_support(job, spec.setup, &e.rim, e.above, (depth + clearance).max(0.1), 0.08)?;
+    let (gap, scale) = rim_support(cache, job, spec.setup, &e.rim, e.above, (depth + clearance).max(0.1), 0.08)?;
     let tabs = prior_tab_keepouts(job, spec);
     let mut clear = span_clearance(stock, tool, &tabs, e.above, z, clearance, None);
     // Walk the actual offset polygon. Project short chords back onto their
@@ -3022,7 +3192,8 @@ fn trim_runs(mut runs: Vec<Vec<(P2, P2)>>, margin: f64) -> (Vec<Vec<P2>>, Vec<Ve
     (paths, coverage)
 }
 
-pub(crate) fn snapped_rim_swept_by_prior_ops_tol(
+fn snapped_rim_swept_by_prior_ops_tol(
+    cache: Option<&RimCache>,
     job: &CamJob,
     setup: u8,
     rim: &[P2],
@@ -3037,7 +3208,7 @@ pub(crate) fn snapped_rim_swept_by_prior_ops_tol(
     if n < 3 {
         return false;
     }
-    let Some((sample_best_gap_and_r, lip_scale)) = rim_support(job, setup, rim, expected_above, min_drop, max_gap) else {
+    let Some((sample_best_gap_and_r, lip_scale)) = rim_support(cache, job, setup, rim, expected_above, min_drop, max_gap) else {
         return false;
     };
     // Identify genuinely concave corners (after skipping duplicate/collinear B-Rep vertices)
@@ -3171,12 +3342,26 @@ pub(crate) fn filleted_rim_swept_by_prior_ops(
     min_drop: f64,
     cell: f64,
 ) -> bool {
+    filleted_swept_cached(None, job, setup, rim, is_hole, prior_r, expected_above, min_drop, cell)
+}
+
+fn filleted_swept_cached(
+    cache: Option<&RimCache>,
+    job: &CamJob,
+    setup: u8,
+    rim: &[P2],
+    is_hole: bool,
+    prior_r: Option<f64>,
+    expected_above: f64,
+    min_drop: f64,
+    cell: f64,
+) -> bool {
     let (filleted_loops, collapsed) = cam_core::ops::deburr::filleted_rims_checked(rim, is_hole, prior_r);
     if collapsed || filleted_loops.is_empty() {
         return false;
     }
     filleted_loops.iter().all(|lp| {
-        snapped_rim_swept_by_prior_ops_checked(job, setup, lp, is_hole, expected_above, min_drop, cell, false)
+        snapped_rim_swept_by_prior_ops_tol(cache, job, setup, lp, is_hole, expected_above, min_drop, cell, false, 0.08)
     })
 }
 
@@ -5552,6 +5737,178 @@ pub(crate) fn take_material(
     }
 }
 
+/// Owned inputs of the core planner, after all stock clipping, reach,
+/// entry and feed decisions. No digest or approximate geometry comparison.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PocketKey {
+    id: String,
+    tool: Tool,
+    settings: Settings,
+    region: Region,
+    depth: u64,
+    radial_stock: u64,
+    order: cam_core::ops::pocket::RingOrder,
+    entry: cam_core::entry::EntryMode,
+    ramp: u64,
+    material: String,
+    arcs: bool,
+    corner: Option<u64>,
+    cap: bool,
+    policy: cam_core::direction::DirectionPolicy,
+    reach: [u64; 3],
+    entry_at: Option<[u64; 2]>,
+    open_edges: Vec<([u64; 2], [u64; 2])>,
+    levels: Vec<(u64, Region)>,
+    cleared: Option<Region>,
+    raster: bool,
+}
+
+impl PocketKey {
+    fn matches(&self, req: &PocketRequest<'_>) -> bool {
+        // PartialEq checks all fields. Also distinguish signed zeros in
+        // nested coordinates and tool settings, as we do for scalar keys.
+        if *self != Self::of(req) {
+            return false;
+        }
+        let bits = |t: &Tool, s: &Settings| {
+            let obligatory = [
+                t.diameter,
+                t.flute_length,
+                t.rpm,
+                t.tip_diameter,
+                s.stepover,
+                s.stepdown,
+                s.feed,
+                s.plunge,
+                s.safe_z,
+                s.retract_z,
+            ]
+            .map(f64::to_bits);
+            let optional = [
+                t.shank,
+                t.tip_angle,
+                t.corner_radius,
+                t.neck_diameter,
+                t.neck_length,
+                t.cut_thickness,
+                t.arbor_diameter,
+                t.undercut_angle_deg,
+                t.thread_angle_deg,
+                t.thread_pitch_min,
+                t.thread_pitch_max,
+                s.rpm,
+            ]
+            .map(|v| v.map(f64::to_bits));
+            (obligatory, optional)
+        };
+        bits(&self.tool, &self.settings) == bits(req.tool, &req.settings)
+            && self.region.same_bits(req.region)
+            && self.levels.iter().zip(&req.level_regions).all(|((_, a), (_, b))| a.same_bits(b))
+            && self
+                .cleared
+                .as_ref()
+                .zip(req.cleared_floor.as_ref())
+                .is_none_or(|(a, b)| a.same_bits(b))
+    }
+
+    fn of(req: &PocketRequest<'_>) -> Self {
+        let PocketRequest {
+            id,
+            tool,
+            settings,
+            region,
+            depth,
+            radial_stock,
+            order,
+            entry,
+            ramp_angle_deg,
+            material,
+            arcs,
+            corner_min_feed,
+            cap_ring_feed,
+            policy,
+            reach,
+            entry_at,
+            open_edges,
+            level_regions,
+            cleared_floor,
+            raster,
+        } = req;
+        let point = |p: P2| [p.x.to_bits(), p.y.to_bits()];
+        Self {
+            id: id.clone(),
+            tool: (**tool).clone(),
+            settings: *settings,
+            region: (**region).clone(),
+            depth: depth.to_bits(),
+            radial_stock: radial_stock.to_bits(),
+            order: *order,
+            entry: *entry,
+            ramp: ramp_angle_deg.to_bits(),
+            material: material.clone(),
+            arcs: *arcs,
+            corner: corner_min_feed.map(f64::to_bits),
+            cap: *cap_ring_feed,
+            policy: *policy,
+            reach: [reach.surface, reach.clearance, reach.bottom].map(f64::to_bits),
+            entry_at: entry_at.map(point),
+            open_edges: open_edges.iter().map(|&(a, b)| (point(a), point(b))).collect(),
+            levels: level_regions.iter().map(|(z, r)| (z.to_bits(), r.clone())).collect(),
+            cleared: cleared_floor.clone(),
+            raster: *raster,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct PocketPlan {
+    key: PocketKey,
+    core: Operation,
+    placement: OpPlacement,
+}
+
+#[derive(Default)]
+pub(crate) struct PlanContext<'a> {
+    pub(crate) winner: Option<&'a PocketPlan>,
+    pub(crate) capture: bool,
+    pub(crate) measured: Option<(PocketKey, Operation)>,
+    pub(crate) staged: Option<&'a mut StagedInputs>,
+    pub(crate) rims: Option<&'a DeburrContext<'a>>,
+}
+
+impl PlanContext<'_> {
+    pub(crate) fn measured(self, placement: &OpPlacement) -> Option<std::sync::Arc<PocketPlan>> {
+        self.measured.map(|(key, core)| {
+            std::sync::Arc::new(PocketPlan {
+                key,
+                core,
+                placement: placement.clone(),
+            })
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct StagedInputs {
+    pub(crate) world: std::sync::Weak<solidcraft_doc::ModelState>,
+    pub(crate) initial: std::sync::Arc<StockModel>,
+    pub(crate) rows: Vec<StagedInput>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct StagedInput {
+    pub(crate) spec: solidcraft_doc::cam::CamOperation,
+    pub(crate) area: Option<FaceArea>,
+    pub(crate) cleared: Option<Cleared>,
+    pub(crate) target: Option<std::sync::Arc<cam_verify::Target>>,
+    pub(crate) fallback: bool,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static POCKET_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Plan one operation of a setup onto a job: the depth, the numbers, the stock left standing and
 /// the machine's limits, all checked here so `cam.toolpath.add` and a rebuilt job cannot differ.
 ///
@@ -5581,7 +5938,21 @@ pub(crate) fn plan_operation(
     rotary_top_z: Option<f64>,
     cmd: &'static str,
 ) -> Result<(Operation, OpPlacement)> {
-    match plan_or_empty_rest(job, spec, elsewhere, cleared, part, stock, rotary_top_z, cmd)? {
+    operation_with(job, spec, elsewhere, cleared, part, stock, rotary_top_z, cmd, &mut PlanContext::default())
+}
+
+pub(crate) fn operation_with(
+    job: &CamJob,
+    spec: &solidcraft_doc::cam::CamOperation,
+    elsewhere: Option<&FaceArea>,
+    cleared: Option<&Cleared>,
+    part: Option<&cam_verify::Target>,
+    stock: Option<&StockModel>,
+    rotary_top_z: Option<f64>,
+    cmd: &'static str,
+    context: &mut PlanContext<'_>,
+) -> Result<(Operation, OpPlacement)> {
+    match plan_or_empty_rest(job, spec, elsewhere, cleared, part, stock, rotary_top_z, cmd, context)? {
         Planned::Cut(operation, placement) => Ok((operation, placement)),
         Planned::Cleared(why) => Err(bad(cmd, why)),
     }
@@ -5603,7 +5974,16 @@ pub(crate) fn plan_or_empty_rest(
     stock: Option<&StockModel>,
     rotary_top_z: Option<f64>,
     cmd: &'static str,
+    context: &mut PlanContext<'_>,
 ) -> Result<Planned> {
+    if let Some(inputs) = context.staged.as_deref_mut() {
+        // Face, trace and deburr never consult the optional surface map.
+        let target = part.filter(|_| !matches!(spec.op.as_str(), "face" | "trace" | "deburr")).map(|map| {
+            inputs.rows.iter().rev().filter_map(|row| row.target.as_ref())
+                .find(|old| old.as_ref() == map).cloned().unwrap_or_else(|| std::sync::Arc::new(map.clone()))
+        });
+        inputs.rows.push(StagedInput { spec: spec.clone(), area: elsewhere.cloned(), cleared: cleared.cloned(), target, fallback: false });
+    }
     let op = spec.op.trim().to_ascii_lowercase();
     let id = spec.id.trim().to_string();
     // **What the level reading resolved**, and whether it is that level's *leftover*: `cleared` is
@@ -6895,7 +7275,24 @@ pub(crate) fn plan_or_empty_rest(
                         }
                     }
                 }
-                cam_core::ops::pocket::plan(&req)
+                // Replay only the core output. Feed caps, keep-out routing,
+                // cutter escape checks and placement are resolved anew.
+                if let Some(hit) = context.winner
+                    && hit.placement.tool == job_tool.number && hit.key.matches(&req)
+                {
+                    #[cfg(test)]
+                    POCKET_HITS.with(|n| n.set(n.get() + 1));
+                    if context.capture {
+                        context.measured = Some((hit.key.clone(), hit.core.clone()));
+                    }
+                    Ok(hit.core.clone())
+                } else {
+                    let planned = cam_core::ops::pocket::plan(&req);
+                    if context.capture && let Ok(path) = &planned {
+                        context.measured = Some((PocketKey::of(&req), path.clone()));
+                    }
+                    planned
+                }
             }
             // **A rest pass is a pocket whose region came from the stock, not from the part.** The
             // clearing arithmetic is the same one — offsets, rings, a raster — and it must be the
@@ -7886,7 +8283,7 @@ pub(crate) fn plan_or_empty_rest(
                              no stock in hand: add it to the job rather than measuring it in isolation",
                         ));
                     };
-                    deburr_rims(job, spec, elsewhere, stock, &job_tool.tool, &mut trimmed, cmd)?
+                    deburr_rims(job, spec, elsewhere, stock, &job_tool.tool, &mut trimmed, context.rims, cmd)?
                 };
                 // Pass explicit hole/outer material-side flags into `DeburrRequest` so `Region::new`
                 // CCW normalisation can never flip a hole/pocket rim outward into solid metal.
@@ -8652,6 +9049,17 @@ pub(crate) fn plan_proposed_on_face(
     stock: Option<&StockModel>,
     cmd: &'static str,
 ) -> Result<(Operation, OpPlacement)> {
+    proposed_with(s, job, spec, stock, cmd, &mut PlanContext::default())
+}
+
+pub(crate) fn proposed_with(
+    s: &Session,
+    job: &CamJob,
+    spec: &solidcraft_doc::cam::CamOperation,
+    stock: Option<&StockModel>,
+    cmd: &'static str,
+    context: &mut PlanContext<'_>,
+) -> Result<(Operation, OpPlacement)> {
     // **The face is read off the part as that setup leaves it.** A side-B operation names the face
     // of the turned-over part; resolving it on the body the world holds would plan the cut against
     // the surface that is now underneath — the right face index, the wrong surface, and a depth
@@ -8668,7 +9076,7 @@ pub(crate) fn plan_proposed_on_face(
     // proposal that `cam.plan.accept` installs must be one the planner would accept by hand.
     let part = part_under(s, job, spec.setup, spec.cell, cmd);
     let cleared = cleared_elsewhere(s, job, spec, elsewhere.as_ref(), stock, cmd)?;
-    match plan_operation(job, spec, elsewhere.as_ref(), cleared.as_ref(), part.as_ref(), stock, rotary_top_z, cmd) {
+    match operation_with(job, spec, elsewhere.as_ref(), cleared.as_ref(), part.as_ref(), stock, rotary_top_z, cmd, context) {
         Ok(v) => Ok(v),
         // **A region cut back to the leftover is only taken when it still plans.** Taking out the
         // ground the rows ahead opened can leave a sliver, or a passage the row's own cutter cannot
@@ -8678,6 +9086,12 @@ pub(crate) fn plan_proposed_on_face(
         Err(first) if cleared.is_some() && spec.member_faces.is_empty() => {
             let full = cleared_elsewhere(s, job, spec, elsewhere.as_ref(), None, cmd)?;
             if full.is_some() {
+                if let Some(row) = context.staged.as_deref_mut().and_then(|staged| staged.rows.last_mut()) {
+                    row.fallback = true;
+                }
+                // The full-face retry is proposal-only. Never publish its
+                // path under the failed request or as a canonical row.
+                context.measured = None;
                 plan_operation(job, spec, elsewhere.as_ref(), full.as_ref(), part.as_ref(), stock, rotary_top_z, cmd).map_err(|_| first)
             } else {
                 Err(first)

@@ -1,7 +1,7 @@
 //! Operations for parallel-sided sheet with modelled bevels on both faces.
 //! Work from the actual floor regions (including inner wires), never a projected
 //! mouth filled as a disk. A through cylinder belongs to just the first setup.
-use super::super::cam_access::discover;
+use super::super::cam_access::discovery;
 use super::*;
 
 pub(super) fn rows(
@@ -16,14 +16,15 @@ pub(super) fn rows(
     if job.is_rotary() || job.face_z.abs() > 1e-5 || site > 1 {
         return Ok(None);
     }
-    let features = discover(body, job, site);
+    let current = discovery(s, job, site, cmd)?;
+    let features = &current.features;
     let Some(bevel) = features.iter().find(|f| f.kind == "perimeter_bevel") else { return Ok(None) };
-    let opposite = body_for_setup(s, job, 1 - site, cmd)?;
-    let other = discover(&opposite, job, 1 - site);
+    let opposite = discovery(s, job, 1 - site, cmd)?;
+    let other = &opposite.features;
     // This trace strategy uses identical axial and radial offsets. Leave
     // other angles to the angle-matched planner, never cut them at 45°.
     if !other.iter().any(|f| f.kind == "perimeter_bevel")
-        || features.iter().chain(&other).any(|f| f.side == "Unreachable" || f.slope_deg.is_some_and(|a| (a - 45.).abs() > 0.01))
+        || features.iter().chain(other).any(|f| f.side == "Unreachable" || f.slope_deg.is_some_and(|a| (a - 45.).abs() > 0.01))
     {
         return Ok(None);
     }
@@ -62,6 +63,7 @@ pub(super) fn rows(
             leave: 0.,
             finishes: None,
             coverage: m.coverage,
+            winner: m.winner,
             motion: m.motion,
         };
         push_op(&mut out, stock, job, Some(body), row);

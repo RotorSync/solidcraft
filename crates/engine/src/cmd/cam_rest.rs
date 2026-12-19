@@ -1713,7 +1713,7 @@ pub fn derive_proposed_level(
 /// **The rest decision as a row reports it** — the numbers, without the stock model they were read
 /// from. A job keeps one of these per rest row so `cam.job` can answer "what did this pass decide"
 /// without re-sweeping the whole sequence for every view.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RestNumbers {
     /// Across the whole source region: what stands above the floor, what the reference could
     /// reach, what this pass cuts, what it squares, and what no position of it can reach, mm².

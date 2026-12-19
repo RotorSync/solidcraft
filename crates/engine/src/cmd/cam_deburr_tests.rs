@@ -367,6 +367,72 @@ fn an_arris_the_flank_never_reached_reads_as_standing() {
 }
 
 #[test]
+fn wave16_settlement_keeps_checks_private() {
+    fn without_walk_ms(limit: &str) -> (&str, &str) {
+        let (prefix, timed) = limit.split_once("walked in ").expect("undercut scan timing");
+        let (ms, suffix) = timed.split_once(" ms").expect("milliseconds");
+        assert!(!ms.is_empty() && ms.bytes().all(|b| b.is_ascii_digit()));
+        (prefix, suffix)
+    }
+
+    let mut s = boxed();
+    run(&mut s, "cam.job.create", json!({"face_allowance": 0.0, "material": "hardwood"}));
+    run(&mut s, "cam.toolpath.add", json!({"op":"pocket", "depth":3.0, "id":"floor"}));
+    let cache = &s.cam.as_ref().unwrap().verify_cache;
+    cache.lock().unwrap().clear();
+    let mut private = super::checks::verify_settlement(&s, 0.15, 0).unwrap();
+    assert!(cache.lock().unwrap().is_empty());
+    assert_eq!(private.access, crate::schema::cam_plan::AccessReport::default());
+    let public = super::checks::run_verify_ex(&s, 0.15, None, crate::cmd::cam_verify::NO_LIMIT, Some(0), 0.0, false).unwrap();
+    assert!(public.access.required_setups > 0);
+    assert_eq!(cache.lock().unwrap().len(), 1);
+    assert_eq!(private.limits.len(), public.limits.len());
+    assert!(!private.limits.is_empty());
+    assert_eq!(private.limits[1..], public.limits[1..]);
+    assert_eq!(without_walk_ms(&private.limits[0]), without_walk_ms(&public.limits[0]));
+    private.limits[0].clone_from(&public.limits[0]);
+    private.access = public.access.clone();
+    private.checked.ms = public.checked.ms;
+    assert_eq!(private, public);
+}
+
+#[test]
+fn wave16_deburr_observer_matches_replay_before_and_after_cutting() {
+    let mut s = boxed();
+    run(&mut s, "cam.job.create", json!({"face_allowance": 0.0, "material": "hardwood"}));
+    vbit(&mut s);
+    run(
+        &mut s,
+        "cam.toolpath.add",
+        json!({"op":"pocket", "depth":3.0, "tool":1, "id":"floor"}),
+    );
+    run(
+        &mut s,
+        "cam.toolpath.add",
+        json!({"op":"deburr", "width":0.5, "tool":2, "id":"break"}),
+    );
+    let mut job = s.cam.clone().unwrap();
+    for missing in [false, true] {
+        if missing {
+            // Retain the requested rim but leave its stock completely uncut.
+            for op in &mut job.operations {
+                op.segments.clear();
+            }
+        }
+        let order: Vec<_> = job.operations.iter().map(|op| op.id.clone()).collect();
+        let expected = super::checks::deburr_measured(&job, job.stock.size, 0.1, None, Some(0), &order);
+        assert!(!expected.1.is_empty());
+        if missing {
+            assert!(expected.0.iter().any(|f| f.kind == "deburr_no_edge"));
+            assert!(expected.0.iter().any(|f| f.kind == "edge_left"));
+        }
+        for full in [false, true] {
+            assert_eq!(super::checks::observed_deburr(&job, 0.1, full).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
 fn a_deburr_pass_is_measured_on_the_stock_it_left_and_a_clean_one_is_told_so() {
     // The fixture is a pocket: a floor 3 mm down meeting the top face on the face's own outline,
     // which is the rim this card is about. The design has no pocket in it either, so the check also

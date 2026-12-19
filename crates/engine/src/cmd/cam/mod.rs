@@ -503,7 +503,7 @@ impl PlanProgress {
 
 /// One operation's place in the job: the face it was planned on, the part of it it cuts, and the
 /// tabs it was told to leave standing.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OpPlacement {
     /// The face's index in the body's face order.
     pub face: usize,
@@ -582,7 +582,7 @@ pub struct OpPlacement {
 
 /// One hole of the machine's plate as the plan resolved it: the id on the table, where the bed
 /// says it is, and how deep this operation goes in it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PlacedBedHole {
     /// The label printed beside the hole on the plate (`P3`).
     pub id: String,
@@ -595,7 +595,7 @@ pub struct PlacedBedHole {
 }
 
 /// Where on its face one operation cuts, resolved against the face's own loops.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PlacedRegion {
     /// `face`, `loops` or `polygon`.
     pub kind: &'static str,
@@ -622,7 +622,7 @@ impl PlacedRegion {
 
 /// One tool of a job, resolved against the machine it will run on: the cutter the planners use,
 /// the numbers it runs at, and what the machine said about it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct JobTool {
     /// The cutter, as `cam-core` sees it. Its id is `T<number>`, which is the post's `T` word.
     pub tool: Tool,

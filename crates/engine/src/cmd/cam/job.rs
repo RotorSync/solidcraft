@@ -16958,6 +16958,80 @@ fn declined_ids_of(job: &CamJob) -> std::collections::BTreeSet<String> {
     out
 }
 
+type StagedSource<'a> = (&'a CamJob, &'a super::plan::StagedInputs);
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static STAGED_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// A staged suffix is valid only behind the identical, already accepted
+// prefix. The live canonical walk still performs all attachment checks.
+fn staged_matches(
+    (source, inputs): StagedSource<'_>,
+    job: &CamJob,
+    previous: Option<&CamJob>,
+    prefix: usize,
+    order: &[usize],
+    exclude: &std::collections::BTreeSet<String>,
+) -> bool {
+    let specs = &job.setup.operations;
+    let Some(rows) = specs.get(prefix..) else { return false };
+    !job.is_rotary()
+        && job.setup.setup_count() == 1
+        && exclude.is_empty()
+        && source.declined_ids.is_empty()
+        && source.rebuild_declines.is_empty()
+        && job.setup.declined.is_empty()
+        && job.setup.rebuild_declines.is_empty()
+        && source.setup == job.setup
+        && source.machine == job.machine
+        && source.body == job.body
+        && source.face == job.face
+        && source.face_z.to_bits() == job.face_z.to_bits()
+        && [source.frame.centre.x, source.frame.centre.y, source.frame.top].map(f64::to_bits)
+            == [job.frame.centre.x, job.frame.centre.y, job.frame.top].map(f64::to_bits)
+        && source.region.same_bits(&job.region)
+        && source.outer.same_bits(&job.outer)
+        && source.loops == job.loops
+        && source.stock == job.stock
+        && source.stock.size.map(f64::to_bits) == job.stock.size.map(f64::to_bits)
+        && source.part_size == job.part_size
+        && source.blank == job.blank
+        && source.origin == job.origin
+        && source.material == job.material
+        && source.allowance.to_bits() == job.allowance.to_bits()
+        && source.tool == job.tool
+        && source.tool_number == job.tool_number
+        && source.tools == job.tools
+        && source.shank == job.shank
+        && source.settings == job.settings
+        && source.rotation == job.rotation
+        && source.keepouts == job.keepouts
+        && source.fixtures == job.fixtures
+        && source.sketch_regions == job.sketch_regions
+        && order.iter().copied().eq(0..specs.len())
+        && specs.iter().all(|spec| spec.setup == 0 && source.placement.contains_key(&spec.id))
+        && source.placement.len() == specs.len()
+        && source.operations.iter().map(|o| &o.id).eq(specs.iter().map(|s| &s.id))
+        && (prefix == 0
+            || previous.is_some_and(|prev| {
+                std::sync::Arc::ptr_eq(&prev.program_revision, &source.program_revision)
+                    && prev.setup.operations.as_slice() == &specs[..prefix]
+                    && prev.operations.as_slice() == &source.operations[..prefix]
+                    && prev.placement.len() == prefix
+                    && prev.placement.iter().all(|(id, p)| source.placement.get(id) == Some(p))
+                    && prev.declined_ids.is_empty()
+                    && prev.rebuild_declines.is_empty()
+            }))
+        && inputs.rows.len() == rows.len()
+        && inputs
+            .rows
+            .iter()
+            .zip(rows)
+            .all(|(input, spec)| !input.fallback && input.spec == *spec)
+}
+
 pub(crate) fn plan_setup_over(
     s: &Session,
     setup: &solidcraft_doc::cam::CamSetup,
@@ -16966,11 +17040,23 @@ pub(crate) fn plan_setup_over(
     known: Option<MachineProfile>,
     cmd: &'static str,
 ) -> Result<CamJob> {
+    plan_setup_staged(s, setup, previous, resume_at, known, cmd, None)
+}
+
+pub(crate) fn plan_setup_staged(
+    s: &Session,
+    setup: &solidcraft_doc::cam::CamSetup,
+    previous: Option<&CamJob>,
+    resume_at: usize,
+    known: Option<MachineProfile>,
+    cmd: &'static str,
+    staged: Option<StagedSource<'_>>,
+) -> Result<CamJob> {
     let mut exclude: std::collections::BTreeSet<String> = setup.declined.iter().cloned().collect();
     if let Some(prev) = previous {
         exclude.extend(declined_ids_of(prev));
     }
-    let mut rebuilt = plan_setup_over_excluding(s, setup, previous, resume_at, known, &exclude, cmd)?;
+    let mut rebuilt = walk_setup(s, setup, previous, resume_at, known, &exclude, cmd, staged)?;
     rebuilt.declined_ids = exclude
         .into_iter()
         .filter(|id| setup.operations.iter().any(|o| o.id == *id))
@@ -17014,11 +17100,24 @@ pub(crate) fn plan_setup_over_excluding(
     exclude: &std::collections::BTreeSet<String>,
     cmd: &'static str,
 ) -> Result<CamJob> {
+    walk_setup(s, setup, previous, resume_at, known, exclude, cmd, None)
+}
+
+fn walk_setup(
+    s: &Session,
+    setup: &solidcraft_doc::cam::CamSetup,
+    previous: Option<&CamJob>,
+    resume_at: usize,
+    known: Option<MachineProfile>,
+    exclude: &std::collections::BTreeSet<String>,
+    cmd: &'static str,
+    staged: Option<StagedSource<'_>>,
+) -> Result<CamJob> {
     let mut flat_cache = PrefixCells::default();
-    match plan_setup_over_excluding_inner(s, setup, previous, resume_at, known.clone(), exclude, cmd, true, &mut flat_cache) {
+    match plan_setup_over_excluding_inner(s, setup, previous, resume_at, known.clone(), exclude, cmd, true, &mut flat_cache, staged) {
         Ok(job) => Ok(job),
         Err(PlanWalkErr::RetryExact) => {
-            match plan_setup_over_excluding_inner(s, setup, previous, resume_at, known, exclude, cmd, false, &mut flat_cache) {
+            match plan_setup_over_excluding_inner(s, setup, previous, resume_at, known, exclude, cmd, false, &mut flat_cache, None) {
                 Ok(job) => Ok(job),
                 Err(PlanWalkErr::Err(e)) => Err(e),
                 Err(PlanWalkErr::RetryExact) => unreachable!(),
@@ -17049,6 +17148,7 @@ fn plan_setup_over_excluding_inner(
     cmd: &'static str,
     defer_attach: bool,
     flat_cache: &mut PrefixCells,
+    staged: Option<StagedSource<'_>>,
 ) -> std::result::Result<CamJob, PlanWalkErr> {
     let mut job = plan_job(s, setup, known, cmd)?;
     // Before a minute of planning is spent on a program that cannot be run: a hand-loaded cutter
@@ -17150,6 +17250,10 @@ fn plan_setup_over_excluding_inner(
     } else {
         0
     };
+    let mut staged = staged.filter(|source| {
+        s.cached_world_state().is_some_and(|state| source.1.world.ptr_eq(&std::sync::Arc::downgrade(&state)))
+            && staged_matches(*source, &job, previous, reuse_prefix_len, &exec_order, exclude)
+    });
     let active_positions: Vec<usize> = exec_order
         .iter()
         .enumerate()
@@ -17431,8 +17535,30 @@ fn plan_setup_over_excluding_inner(
         } else {
             None
         };
-        let (operation, placement) =
-            plan_operation(&job, spec, area.as_ref(), cleared.as_ref(), part, exact_rest.as_ref().or(stock), rotary_top_z, cmd)?;
+        // Compare the complete incoming stock once. Thereafter the stock
+        // is identical by induction: each hit replays the same spec, face,
+        // placement, tool and segments through take_material below. A single
+        // miss retires the entire suffix, including downstream rest passes.
+        let pair = staged.and_then(|(source, inputs)| {
+            let offset = exec_pos.checked_sub(reuse_prefix_len)?;
+            let input = inputs.rows.get(offset)?;
+            if (offset == 0 && stock != Some(inputs.initial.as_ref()))
+                || input.area.as_ref() != area.as_ref() || input.cleared.as_ref() != cleared.as_ref()
+                || input.target.as_deref() != part || job.operations.len() != exec_pos
+                || spec.after.as_ref().is_some_and(|id| !job.placement.contains_key(id))
+            {
+                return None;
+            }
+            Some((source.operations.get(exec_pos)?.clone(), source.placement.get(&spec.id)?.clone()))
+        });
+        let (operation, placement) = if let Some(pair) = pair {
+            #[cfg(test)]
+            STAGED_HITS.with(|n| n.set(n.get() + 1));
+            pair
+        } else {
+            staged = None;
+            plan_operation(&job, spec, area.as_ref(), cleared.as_ref(), part, exact_rest.as_ref().or(stock), rotary_top_z, cmd)?
+        };
         if std::env::var_os("SC_CAM_REBUILD_TRACE").is_some() {
             // **The walk, watched** (`SC_CAM_REBUILD_TRACE=1`): what each saved row became before
             // anything is judged about it. A field report cannot be diagnosed from a verdict alone.
@@ -17713,7 +17839,7 @@ pub(crate) fn settle_rebuilt(s: &mut Session) -> Result<()> {
         // one (see `Finding::op_name`), so only a `gouge` failure counts.
         let mut charged: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
         for setup in height_clearing {
-            let check = super::checks::run_verify_ex(s, cell, None, cam_verify::NO_LIMIT, Some(setup as u8), 0.0, false)?;
+            let check = super::checks::verify_settlement(s, cell, setup as u8)?;
             if check.verdict == "UNKNOWN" || check.checked.triangles == 0 {
                 s.cam = orig_for_rollback;
                 job_changed(s);

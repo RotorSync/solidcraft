@@ -31,7 +31,7 @@ pub mod cam_edges;
 pub mod cam_exchange;
 pub mod cam_field;
 pub mod cam_flip;
-mod cam_access;
+pub(crate) mod cam_access;
 pub mod cam_hold;
 pub mod cam_keepout;
 pub mod cam_mesh;

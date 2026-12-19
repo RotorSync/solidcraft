@@ -72,7 +72,7 @@ pub enum StockOrigin {
 }
 
 /// The stock as every accepted operation ahead of a row leaves it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct StockModel {
     /// How far below the top each cell has been cut by the rows of **this** setup.
     field: Field,

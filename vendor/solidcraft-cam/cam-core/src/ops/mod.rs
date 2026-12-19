@@ -290,6 +290,12 @@ pub(crate) fn finish_with(
 /// to know when the tool has stopped removing material, instead of looping until the
 /// region happens to go empty at a `stepover` multiple.
 pub fn offset_at_which_empty(region: &crate::region::Region) -> f64 {
+    offset_limit(region, |_, _| false)
+}
+
+// Only a consumer that cannot distinguish any two limits in the remaining
+// interval may stop the search. The generic measurement always runs 16 steps.
+fn offset_limit(region: &crate::region::Region, settled: impl Fn(f64, f64) -> bool) -> f64 {
     let Some(bounds) = region.bounds() else {
         return 0.0;
     };
@@ -348,7 +354,12 @@ pub fn offset_at_which_empty(region: &crate::region::Region) -> f64 {
     }
     let mut lo = 0.0;
     let searched = if trace { Some(std::time::Instant::now()) } else { None };
+    let mut steps = 0;
     for _ in 0..16 {
+        if settled(lo, hi) {
+            break;
+        }
+        steps += 1;
         let mid = f64::midpoint(lo, hi);
         if region.inflate(-mid).is_empty() {
             hi = mid;
@@ -358,7 +369,7 @@ pub fn offset_at_which_empty(region: &crate::region::Region) -> f64 {
     }
     if let Some(started) = searched {
         eprintln!(
-            "offset_at_which_empty: bisection 16 inflates took {} ms -> limit={:.4}",
+            "offset_at_which_empty: bisection {steps} inflates took {} ms -> limit={:.4}",
             started.elapsed().as_millis(),
             f64::midpoint(lo, hi)
         );

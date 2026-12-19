@@ -17,7 +17,7 @@ use crate::entry::{self, EntryMode, EntryPlan, EntryRequest};
 use crate::error::{Error, Result};
 use crate::geom::{Bounds, P2, P3};
 use crate::model::{OpType, Operation};
-use crate::ops::{Reach, allows_plunge, check, finish_with, offset_at_which_empty, z_levels_from};
+use crate::ops::{Reach, allows_plunge, check, finish_with, offset_limit, z_levels_from};
 use crate::order::nearest_neighbour_order;
 use crate::region::Region;
 use crate::tool::{Settings, Tool};
@@ -136,10 +136,29 @@ impl<'a> PocketRequest<'a> {
 /// that leaves no uncut material: a ring at `d` clears up to `d + tool_radius` from the
 /// wall, so the last ring is the first one where that exceeds the deepest point.
 pub fn ring_offsets(region: &Region, tool_radius: f64, stock: f64, stepover: f64) -> Vec<f64> {
-    let mut out = Vec::new();
-    let mut d = (tool_radius + stock.max(0.0)).max(1e-3);
+    let first = (tool_radius + stock.max(0.0)).max(1e-3);
     let step = stepover.max(1e-3);
-    let limit = offset_at_which_empty(region);
+    // Both stopping predicates are monotone in limit. Walk the very same
+    // additions as the output loop (division/ceil differs at roundoff ties).
+    let limit = offset_limit(region, |lo, hi| {
+        let mut d = first;
+        for _ in 0..20_000 {
+            if last_ring(d, tool_radius, step, lo) {
+                return last_ring(d, tool_radius, step, hi);
+            }
+            d += step;
+        }
+        true // both sequences hit the 20,001 ring cap
+    });
+    rings_to_limit(first, tool_radius, step, limit)
+}
+
+fn last_ring(d: f64, tool_radius: f64, step: f64, limit: f64) -> bool {
+    d + tool_radius >= limit || d > limit + step
+}
+
+fn rings_to_limit(mut d: f64, tool_radius: f64, step: f64, limit: f64) -> Vec<f64> {
+    let mut out = Vec::new();
     // A ring at `d` still meets material while `d + tool_radius` is inside the region, i.e. while
     // it is under the region's largest inscribed radius — which is exactly what `limit` is. Asking
     // Clipper `region.inflate(-(d + tool_radius)).is_empty()` once per ring instead re-offset the
@@ -152,10 +171,7 @@ pub fn ring_offsets(region: &Region, tool_radius: f64, stock: f64, stepover: f64
         }
         out.push(d);
         // This ring already reaches the deepest point of the region.
-        if d + tool_radius >= limit {
-            break;
-        }
-        if d > limit + step {
+        if last_ring(d, tool_radius, step, limit) {
             break;
         }
         d += step;
@@ -411,7 +427,7 @@ pub(super) fn open_boundary(
     let air = open_air_entry.filter(|(_, p)| {
         extended_region
             .as_ref()
-            .is_some_and(|r| r.inflate(-tool_r).contains(*p))
+            .is_some_and(|r| r.cutter_offset(-tool_r).contains(*p))
     });
     (extended_region, air)
 }
@@ -442,7 +458,8 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
 
     // Where the cutter centre may travel: the pocket eroded by the cutter radius (plus
     // stock, if the wall is being left for a finishing pass).
-    let allowed = work_region.inflate(-(tool_r + req.radial_stock));
+    let delta = -(tool_r + req.radial_stock);
+    let allowed = work_region.cutter_offset(delta);
     if allowed.is_empty() {
         return Err(Error::geometry(format!(
             "{}: a {} mm cutter does not fit in this pocket",
@@ -462,7 +479,14 @@ pub fn plan(req: &PocketRequest<'_>) -> Result<Operation> {
         )));
     }
 
-    let main_rings = inflate_offsets(work_region, &offsets);
+    // The first ring normally is exactly the already checked cutter offset.
+    let main_rings = if let Some((_, rest)) = offsets.split_first().filter(|(first, _)| (-**first).to_bits() == delta.to_bits()) {
+        let mut rings = vec![allowed.clone()];
+        rings.extend(inflate_offsets(work_region, rest));
+        rings
+    } else {
+        inflate_offsets(work_region, &offsets)
+    };
     // **What the rings themselves miss, cut by a second pass inside it.**
     //
     // A run of concentric offsets covers a region only while the offsets keep the same shape. Where
@@ -1482,6 +1506,33 @@ mod tests {
         for w in centres.windows(2) {
             let gap = w[1] - w[0];
             assert!(gap <= 2.0 * r + 0.1, "the stroke steps {gap:.2} mm — further than its disc sweeps");
+        }
+    }
+
+    #[test]
+    fn wave16_ring_offsets_match_full_bisection() {
+        let circle = |r: f64| {
+            (0..256)
+                .map(|i| {
+                    let a = f64::from(i) * std::f64::consts::TAU / 256.0;
+                    P2::new(r * a.cos(), r * a.sin())
+                })
+                .collect::<Vec<_>>()
+        };
+        let annulus = Region::new(vec![circle(10.0), circle(9.995)]);
+        let islands = Region::new(vec![
+            circle(18.0),
+            circle(6.0),
+            circle(2.0).into_iter().map(|p| P2::new(p.x + 10.0, p.y)).collect(),
+        ]);
+        for region in [annulus, islands, square(40.0)] {
+            let limit = crate::ops::offset_at_which_empty(&region);
+            for (r, stock, step) in [(0.001_f64, 0.0_f64, 0.003), (0.1, 0.05, 0.1), (3.0, 0.0, 2.0)] {
+                assert_eq!(
+                    ring_offsets(&region, r, stock, step),
+                    rings_to_limit(r + stock, r, step, limit)
+                );
+            }
         }
     }
 

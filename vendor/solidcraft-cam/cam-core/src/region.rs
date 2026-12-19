@@ -144,6 +144,54 @@ impl Region {
         self.inflate_impl(delta, false).unwrap_or_else(|_| Region::empty())
     }
 
+    /// Compare every loop in order, preserving the sign of zero for exact
+    /// planner cache keys.
+    pub fn same_bits(&self, other: &Self) -> bool {
+        let same = |(p, q): (&P2, &P2)| p.x.to_bits() == q.x.to_bits() && p.y.to_bits() == q.y.to_bits();
+        self == other
+            && self.loops.iter().flatten().zip(other.loops.iter().flatten()).all(same)
+            && self.probes.iter().zip(&other.probes).all(same)
+            && self
+                .boxes
+                .iter()
+                .zip(&other.boxes)
+                .all(|(a, b)| a.map(f64::to_bits) == b.map(f64::to_bits))
+    }
+
+    /// Repeated tool trials on the same ground. Bound both the entry count
+    /// and the retained geometry per worker. Never use this for strict offsets.
+    pub(crate) fn cutter_offset(&self, delta: f64) -> Self {
+        thread_local! {
+            static RECENT: std::cell::RefCell<Vec<(u64, Region, Region)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let fits = |r: &Region| r.loops.len() <= 2048 && r.loops.iter().map(Vec::len).sum::<usize>() <= 65_536;
+        if !fits(self) || !delta.is_finite() {
+            return self.inflate(delta);
+        }
+        let bits = delta.to_bits();
+        if let Some(hit) = RECENT.with(|entries| {
+            entries
+                .borrow()
+                .iter()
+                .rev()
+                .find(|(d, src, _)| *d == bits && src.same_bits(self))
+                .map(|(_, _, result)| result.clone())
+        }) {
+            return hit;
+        }
+        let result = self.inflate(delta);
+        if fits(&result) && !result.is_empty() {
+            RECENT.with(|entries| {
+                let mut entries = entries.borrow_mut();
+                if entries.len() == 4 {
+                    entries.remove(0);
+                }
+                entries.push((bits, self.clone(), result.clone()));
+            });
+        }
+        result
+    }
+
     /// Fallible exact offset (R34-P1-02): propagates non-finite inputs and all Clipper2 Boolean
     /// errors instead of silently degrading via `.unwrap_or(...)`, for safety-critical callers.
     pub fn try_inflate(&self, delta: f64) -> Result<Self> {
@@ -1060,6 +1108,16 @@ mod tests {
             P2::new(-size / 2.0, -size / 2.0),
             P2::new(size / 2.0, size / 2.0),
         ))
+    }
+
+    #[test]
+    fn wave16_cutter_offsets_match_fresh_regions_and_deltas() {
+        for size in [40.0, 41.0, 40.0] {
+            let pocket = square(size);
+            for d in [-3.0, -3.0, -2.5, -3.0, -25.0] {
+                assert!(pocket.cutter_offset(d).same_bits(&pocket.inflate(d)));
+            }
+        }
     }
 
     #[test]

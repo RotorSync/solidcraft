@@ -5165,7 +5165,7 @@ fn verify_with_sweep(
     declined: &[DeclinedLevel],
     sweep: VerificationSweep,
 ) -> Report {
-    verify_inner(level, program, stock, cell_mm, target, limit, bench, uncut, start, declined, sweep, None)
+    verify_inner(level, program, stock, cell_mm, target, limit, bench, uncut, start, declined, sweep, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5181,6 +5181,38 @@ pub(crate) fn verify_flex(
     declined: &[DeclinedLevel],
     config: FlexSetup<'_>,
 ) -> Report {
+    verify_observed(program, stock, cell_mm, target, limit, bench, uncut, start, declined, config, None)
+}
+
+pub(crate) fn sweep_tip(tool: Option<&ToolDims>) -> FieldTip {
+    tool.map_or(FieldTip::Flat, |t| match t.tip {
+        Tip::Cone => {
+            let angle = t.tip_angle.unwrap_or(0.0);
+            Cone::new(t.tip_diameter.unwrap_or(0.0) / 2.0, angle.to_radians() / 2.0, t.radius).map_or(FieldTip::Flat, FieldTip::Cone)
+        }
+        Tip::Ball => Ball::new(t.radius).map_or(FieldTip::Flat, FieldTip::Ball),
+        _ => FieldTip::Flat,
+    })
+}
+
+pub(crate) trait SweepObserver {
+    fn before_move(&mut self, index: usize, field: &Field);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_observed(
+    program: &Program,
+    stock: [f64; 3],
+    cell_mm: f64,
+    target: Option<&Target>,
+    limit: usize,
+    bench: &Bench,
+    uncut: bool,
+    start: Option<&Field>,
+    declined: &[DeclinedLevel],
+    config: FlexSetup<'_>,
+    observer: Option<&mut dyn SweepObserver>,
+) -> Report {
     verify_inner(
         Level::new(),
         program,
@@ -5194,6 +5226,7 @@ pub(crate) fn verify_flex(
         declined,
         verification_sweep(program, start),
         Some(config),
+        observer,
     )
 }
 
@@ -5211,6 +5244,7 @@ fn verify_inner(
     declined: &[DeclinedLevel],
     sweep: VerificationSweep,
     config: Option<FlexSetup<'_>>,
+    mut observer: Option<&mut dyn SweepObserver>,
 ) -> Report {
     let t0 = Instant::now();
     let mut field = match start {
@@ -5275,7 +5309,10 @@ fn verify_inner(
     let mut prev_cut_op = 0usize;
     let mut monitor = config.and_then(|cfg| flex::Monitor::new(program, bench, &field, cfg));
 
-    for m in &program.moves {
+    for (index, m) in program.moves.iter().enumerate() {
+        if let Some(view) = observer.as_deref_mut() {
+            view.before_move(index, &field);
+        }
         if sweep != VerificationSweep::DepthOnly {
             if open_op != Some(m.op) {
                 if let Some(k) = open_op {
@@ -5307,14 +5344,7 @@ fn verify_inner(
         // beside a wall is reported as a gouge the cutter never makes, a ball's rounded cut is
         // over-counted as a flat disc's, and its removed material is wrong. One shape, three
         // readers.
-        let tip = tool.map_or(FieldTip::Flat, |t| match t.tip {
-            Tip::Cone => {
-                let angle = t.tip_angle.unwrap_or(0.0);
-                Cone::new(t.tip_diameter.unwrap_or(0.0) / 2.0, angle.to_radians() / 2.0, t.radius).map_or(FieldTip::Flat, FieldTip::Cone)
-            }
-            Tip::Ball => Ball::new(t.radius).map_or(FieldTip::Flat, FieldTip::Ball),
-            _ => FieldTip::Flat,
-        });
+        let tip = sweep_tip(tool);
         // A cell is judged only where the disc covers it clear of its rim; see the module docs.
         let cover = (r - half).max(0.0);
         let cover2 = cover * cover;
@@ -5986,6 +6016,9 @@ fn verify_inner(
         if let Some(rect) = changed {
             op_cut = Some(op_cut.map_or(rect, |c| c.union(rect)));
         }
+    }
+    if let Some(view) = observer {
+        view.before_move(program.moves.len(), &field);
     }
     if let Some(k) = open_op {
         plant_tabs(&mut tabs, program, k, op_cut, op_floor, &field);

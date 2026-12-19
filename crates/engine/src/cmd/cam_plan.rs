@@ -100,6 +100,7 @@
 //!   byte for byte — the behaviour every program cut before this existed was planned with.
 
 use std::sync::{Arc, Weak};
+use crate::cmd::cam::plan::{PlanContext, PocketPlan, StagedInputs};
 
 use cam_core::geom::P2;
 use cam_core::model::Operation;
@@ -311,6 +312,7 @@ pub const COMMANDS: &[CommandSpec] = &[
 /// One operation of a proposal, and everything that decided it.
 #[derive(Clone, Debug)]
 pub struct PlanOp {
+    winner: Option<Arc<PocketPlan>>,
     /// The operation as it will join the job. Its id is `plan-<n>-<kind>`: a plan's ids can never
     /// collide with the `<op>-<n>` ids `cam.toolpath.add` gives its own operations.
     pub spec: CamOperation,
@@ -380,6 +382,7 @@ impl PlanOp {
     /// One row, from the operation the planner measured.
     #[allow(dead_code)]
     fn row(mut self, measured: &Measured) -> Self {
+        self.winner = measured.winner.clone();
         self.motion = measured.motion.clone();
         self
     }
@@ -1818,6 +1821,7 @@ struct Floor {
 
 /// One operation planned, as the numbers a proposal reports.
 struct Measured {
+    winner: Option<Arc<PocketPlan>>,
     partial_deburr: Vec<String>,
     seconds: f64,
     /// Depth passes the path makes: the Z levels it cuts at. **A level count, never a ring or
@@ -2340,6 +2344,7 @@ fn plan_set(s: &mut Session, p: &Value) -> Result<Value> {
             op.surface = stock.highest_surface_in(&m.region);
             *planned = m.region;
         }
+        op.winner = m.winner.clone();
         op.motion = m.motion;
         op.coverage = m.coverage;
     }
@@ -2421,6 +2426,7 @@ fn plan_set(s: &mut Session, p: &Value) -> Result<Value> {
             op.est_seconds = fm.seconds;
             op.passes = fm.levels;
             op.area = fm.area;
+            op.winner = fm.winner.clone();
             op.motion = fm.motion;
             op.coverage = fm.coverage;
             if let Target::Finish { leave: told, .. } = &mut op.target {
@@ -2535,6 +2541,7 @@ std::thread_local! {
 
 #[derive(Clone, Debug)]
 struct StagedRows {
+    inputs: Option<StagedInputs>,
     job: CamJob,
     stock: StockModel,
     // The job already owns the motion and placement. Keep only the plan indices
@@ -2623,7 +2630,13 @@ fn start_staging(
             ),
         ));
     }
+    let inputs = (!staged.is_rotary() && site == 0 && staged.setup.setup_count() == 1).then(|| StagedInputs {
+        world: s.cached_world_state().map(|world| Arc::downgrade(&world)).unwrap_or_default(),
+        initial: Arc::new(stock.clone()),
+        rows: Vec::new(),
+    });
     Ok(StagedRows {
+        inputs,
         job: staged,
         stock,
         built: Vec::new(),
@@ -2646,7 +2659,7 @@ fn stage_rows(
     if from == rows.len() {
         return Ok(start);
     }
-    let StagedRows { job: mut staged, mut stock, mut built, mut active_contours, notes: mut replay_notes, .. } = start;
+    let StagedRows { mut inputs, job: mut staged, mut stock, mut built, mut active_contours, notes: mut replay_notes, .. } = start;
     let blank_z = staged.stock_envelope()[2];
     let first_spec = staged.setup.operations.len() - built.len();
     let mut floor_cache = None;
@@ -2719,8 +2732,9 @@ fn stage_rows(
         let automatic_rest = matches!(op.target, Target::Level { .. })
             && spec.op == "rest"
             && staged.setup.operations[first_spec..].iter().any(|prior| crate::cmd::cam_rest::is_level_reference(&spec, prior));
+        let mut context = PlanContext { winner: op.winner.as_deref(), staged: inputs.as_mut(), ..Default::default() };
         let (operation, placement, resolved_face) = if spec.member_faces.is_empty() && !automatic_rest {
-            let (op, place) = plan_proposed_on_face(s, &staged, &spec, Some(&stock), cmd)?;
+            let (op, place) = super::cam::plan::proposed_with(s, &staged, &spec, Some(&stock), cmd, &mut context)?;
             (op, place, None)
         } else {
             use crate::cmd::cam::plan::{self, Planned};
@@ -2731,9 +2745,12 @@ fn stage_rows(
                 (Some(face), Some(clear))
             };
             let part = part_under(s, &staged, site, spec.cell, cmd);
-            match plan::plan_or_empty_rest(&staged, &spec, face.as_ref(), clear.as_ref(), part.as_ref(), Some(&stock), None, cmd)? {
+            match plan::plan_or_empty_rest(&staged, &spec, face.as_ref(), clear.as_ref(), part.as_ref(), Some(&stock), None, cmd, &mut context)? {
                 Planned::Cut(op, place) => (op, place, face),
                 Planned::Cleared(why) if automatic_rest => {
+                    if let Some(inputs) = &mut inputs {
+                        inputs.rows.pop();
+                    }
                     replay_notes.push(why);
                     continue;
                 }
@@ -2753,6 +2770,13 @@ fn stage_rows(
         } else {
             None
         };
+        // Keep the inductive stock proof only when replay uses the same
+        // resolved face as planning. A missed lookup must force a rebuild.
+        if let Some(row) = inputs.as_mut().and_then(|i| i.rows.last_mut())
+            && row.area != area && matches!(spec.op.as_str(), "pocket" | "adaptive" | "contour")
+        {
+            row.fallback = true;
+        }
         if let Some(last_op) = staged.operations.last() {
             crate::cmd::cam::take_material(&mut stock, &staged, &spec, &placement, area.as_ref(), &last_op.segments);
             let is_outer = crate::cmd::cam::job::is_outside_contour_in_job(&staged, &spec, Some(&placement));
@@ -2821,6 +2845,7 @@ fn stage_rows(
     }
 
     Ok(StagedRows {
+        inputs,
         job: staged,
         stock,
         built,
@@ -2996,12 +3021,17 @@ fn plan_accept(s: &mut Session, p: &Value) -> Result<Value> {
         let first = start.job.setup.operations.len() - start.built.len();
         for (&index, spec) in start.built.iter().zip(&mut start.job.setup.operations[first..]) {
             spec.reason = plan.ops[index].reason(&plan);
+            if let Some(inputs) = &mut start.inputs
+                && let Some(row) = inputs.rows.iter_mut().find(|r| r.spec.id == spec.id)
+            {
+                row.spec.reason.clone_from(&spec.reason);
+            }
         }
         (start, prefix.end)
     } else {
         (start_staging(s, job, site, &mount, None, CMD)?, 0)
     };
-    let StagedRows { job: staged, built, mut notes, .. } = stage_rows(s, start, site, &plan.ops, from, CMD, |op| {
+    let StagedRows { inputs, job: staged, built, mut notes, .. } = stage_rows(s, start, site, &plan.ops, from, CMD, |op| {
         wanted.contains(&op.spec.id).then(|| op.reason(&plan))
     })?;
     // R8-P0-02B: Route EVERY acceptance batch (including final-index rotary and flat-flip batches)
@@ -3009,13 +3039,14 @@ fn plan_accept(s: &mut Session, p: &Value) -> Result<Value> {
     // physical connectivity, downstream carried stock, and hand-loaded order are ALWAYS enforced
     // identically with full atomic rollback on error!
     let resume_at = if mount.is_empty() { job.setup.operations.len() } else { 0 };
-    let mut rebuilt = crate::cmd::cam::job::plan_setup_over(
+    let mut rebuilt = crate::cmd::cam::job::plan_setup_staged(
         s,
         &staged.setup,
         Some(job),
         resume_at,
         Some(staged.machine.clone()),
         CMD,
+        inputs.as_ref().map(|inputs| (&staged, inputs)),
     )?;
     // R9-P1-03: Accepting operations changes the program on `site` and every later setup, so
     // invalidate obsolete skips, per-place acceptances, and residual readings from `site` onward.
@@ -3932,6 +3963,7 @@ fn mitigate_finishes(
                     candidate.stepdown = m.settings.stepdown;
                     candidate.est_seconds = m.seconds;
                     candidate.passes = m.levels;
+                    candidate.winner = m.winner.clone();
                     candidate.motion = m.motion;
                     candidate.coverage = m.coverage;
                     candidate.area = m.area;
@@ -4988,6 +5020,7 @@ fn countersink_rows(
                         leave: 0.0,
                         finishes: None,
                         coverage: m.coverage.clone(),
+                        winner: m.winner.clone(),
                         motion: m.motion.clone(),
                     },
                 );
@@ -5085,7 +5118,8 @@ fn engrave_grooves(
         let Some(points) = loops.loop_at(index) else { continue };
         let Some(centre) = loops.centroid(index) else { continue };
         let Some(region) = region_of_loops(&job.loops, &[ordinal]) else { continue };
-        let inner = region.max_inscribed_point().map_or(0., |(_, r)| r);
+        let inscribed = region.max_inscribed_point();
+        let inner = inscribed.map_or(0., |(_, r)| r);
         if !(inner > 1e-9) || !(2.0 * inner < narrowest - 1e-9) {
             continue;
         }
@@ -5098,7 +5132,7 @@ fn engrave_grooves(
         // there reads the part's own underside (2.00 mm) instead of the groove's floor (0.10 mm) —
         // which then stated a groove 0.14 mm wide and 2 mm deep, and priced a cut four times the
         // model's depth. `max_inscribed_point` is inside the band by construction.
-        let Some(probe_at) = region.max_inscribed_point().map(|(at, _)| at) else { continue };
+        let Some(probe_at) = inscribed.map(|(at, _)| at) else { continue };
         let Some(floor) = surface.and_then(|s| feature_floor(s, job, probe_at, radius)) else { continue };
         let blank_depth = floor.depth;
         // **The row cuts from the machined face, and the model states the floor from its own.** A
@@ -5279,6 +5313,7 @@ fn engrave_grooves(
                         leave: 0.0,
                         finishes: None,
                         coverage: m.coverage.clone(),
+                        winner: m.winner.clone(),
                         motion: m.motion.clone(),
                     },
                 );
@@ -5666,6 +5701,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                                 leave: 0.0,
                                 finishes: None,
                                 coverage: m.coverage.clone(),
+                                winner: m.winner.clone(),
                                 motion: m.motion.clone(),
                             });
                         }
@@ -6369,6 +6405,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                     leave: 0.0,
                     finishes: None,
                     coverage: m.coverage.clone(),
+                            winner: m.winner.clone(),
                             motion: m.motion.clone(),
                 });
             }
@@ -6941,6 +6978,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                 leave,
                 finishes: None,
                 coverage: None,
+                winner: None,
                 motion: Vec::new(),
             });
             if let Some(finish) = finish {
@@ -7104,6 +7142,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
             leave,
             finishes: None,
             coverage: m.coverage.clone(),
+                            winner: m.winner.clone(),
                             motion: m.motion.clone(),
         });
         if let Some(finish) = finish {
@@ -7363,6 +7402,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                 leave: 0.0,
                 finishes: None,
                 coverage: None,
+                winner: None,
                 motion: Vec::new(),
             });
             // Propose a wider loadable mill for wide through-openings too, using the exact same
@@ -7709,6 +7749,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                         leave: 0.0,
                         finishes: None,
                         coverage: m.coverage.clone(),
+                            winner: m.winner.clone(),
                             motion: m.motion.clone(),
                     });
                 }
@@ -7776,7 +7817,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                 // Price the conventional path from the same stock as the
                 // adaptive trial, including typed entries and estimated rows.
                 if finish || strategy != "adaptive" && (explicit || op.estimated) {
-                    let m = measure_on(s, &preview, &trial, Some(&live), site, cmd)?;
+                    let m = measure_on_with(s, &preview, &trial, Some(&live), site, cmd, op.winner.as_deref())?;
                     install_measurement(op, trial.clone(), m);
                 }
                 if !finish && (strategy == "adaptive" || strategy == "auto" && heavy(op)) {
@@ -8000,20 +8041,14 @@ fn propose_auto_deburr(
 
     // P0-04: Extract edges from the physical near-side surface field (`near_surface_field`),
     // sharing CAD/sweep closed-rim recovery identically across preview, accept, and rebuild.
-    let near_field = work_stock.near_surface_field();
-    let near_cell = near_field.cell_size()[0].max(1e-6);
     let lookup = CamOperation {
         setup: site,
         ..planned_op("deburr")
     };
     let elsewhere = crate::cmd::cam::plan::face_area_of(s, job, &lookup, cmd)?;
-    let found = crate::cmd::cam::plan::auto_deburr_edges(
-        job,
-        site,
-        elsewhere.as_ref(),
-        &near_field,
-        tool.tool.radius().max(near_cell),
-    );
+    let rims = super::cam::plan::DeburrContext::new(job, work_stock, site, elsewhere.as_ref(), &tool.tool);
+    let near_cell = rims.cell();
+    let found = &rims.found;
     if found.is_empty() {
         skipped.push(PlanSkip {
             feature: "auto-deburr".to_string(),
@@ -8028,7 +8063,7 @@ fn propose_auto_deburr(
 
     // Pass 1: filter by closure, reachability, dihedral angle window, floor clearance, and inner room.
     let mut candidates: Vec<crate::cmd::cam_edges::CutEdge> = Vec::new();
-    for e in found {
+    for e in found.iter().cloned() {
         if plate::already_bevelled(job, site, &e) {
             skipped.push(PlanSkip { feature: format!("edge {}", e.id), why: "the CAD bevel already machines this rim".into(), ..PlanSkip::plain() });
             continue;
@@ -8199,6 +8234,11 @@ fn propose_auto_deburr(
         ..planned_op("deburr")
     };
 
+    let measure_rims = |trial: &CamOperation| -> Result<Measured> {
+        let mut context = PlanContext { rims: Some(&rims), ..Default::default() };
+        let (path, place) = super::cam::plan::proposed_with(s, job, trial, Some(work_stock), cmd, &mut context)?;
+        Ok(numbers_of(job, &path, &place, job.tool_for(trial.tool), work_stock.cell_mm()))
+    };
     let mut supported = Vec::with_capacity(candidates.len());
     let mut last_single = None;
     for (edge, target) in candidates.into_iter().zip(targets) {
@@ -8208,7 +8248,7 @@ fn propose_auto_deburr(
             edge_targets: vec![target.clone()],
             ..spec.clone()
         };
-        match measure_on(s, job, &single, Some(work_stock), site, cmd) {
+        match measure_rims(&single) {
             Ok(m) => {
                 last_single = Some(m);
                 supported.push((edge, target));
@@ -8236,7 +8276,7 @@ fn propose_auto_deburr(
     let mut measured = if candidates.len() == 1 {
         last_single
     } else {
-        measure_on(s, job, &spec, Some(work_stock), site, cmd).ok()
+        measure_rims(&spec).ok()
     };
     if measured.is_none() {
         let mut kept = Vec::new();
@@ -8246,7 +8286,7 @@ fn propose_auto_deburr(
         for (edge, target) in candidates.into_iter().zip(targets) {
             spec.edges.push(edge.id.clone());
             spec.edge_targets.push(target.clone());
-            match measure_on(s, job, &spec, Some(work_stock), site, cmd) {
+            match measure_rims(&spec) {
                 Ok(m) => {
                     measured = Some(m);
                     kept.push(edge);
@@ -8329,6 +8369,7 @@ fn propose_auto_deburr(
                 leave: 0.0,
                 finishes: None,
                 coverage: m.coverage.clone(),
+                winner: m.winner.clone(),
                 motion: m.motion.clone(),
             };
             ops.insert(at, plan_op);
@@ -8736,6 +8777,7 @@ fn reconcile_open_columns(
             leave: 0.0,
             finishes: None,
             coverage: None,
+            winner: None,
             motion: Vec::new(),
         });
         if probe {
@@ -10035,6 +10077,7 @@ fn level_finish_row(
             leave: 0.0,
             finishes: None,
             coverage: m.coverage.clone(),
+            winner: m.winner.clone(),
             motion: m.motion.clone(),
             target: Target::Level { face: face_index as u64, area: area_mm2, depth, loops: outer_loops.to_vec(), planned: m.region, estimate: None },
         },
@@ -10282,6 +10325,7 @@ fn blank_levels(
     // levels, and the pass after the loop proves it did.
     let detected = levels.clone();
     let mut floors = Vec::new();
+    let mut floor_points = std::collections::BTreeMap::new();
     let mut mouth_floors = std::collections::BTreeSet::new();
     for (index, z) in levels {
         let t_level = std::time::Instant::now();
@@ -10289,10 +10333,11 @@ fn blank_levels(
             eprintln!("LEVEL-AT {} ms start face {index}", t_blanks.elapsed().as_millis());
         }
         let got = operation_face_with(body, index, &job.frame, level_mesh.as_ref());
+        let level_ground = got.as_ref().ok().and_then(|face| face.region.max_inscribed_point());
         if dbg_levels {
             match &got {
                 Ok(face) => {
-                    let (_, ins) = face.region.max_inscribed_point().unwrap_or((P2::ORIGIN, 0.0));
+                    let (_, ins) = level_ground.unwrap_or((P2::ORIGIN, 0.0));
                     eprintln!(
                         "LEVEL face {index} z = {:.3} area {:.2} mm2 inner {:.3} loops {} enclosed {} (face read {} ms)",
                         -z,
@@ -10353,7 +10398,7 @@ fn blank_levels(
         // the level reader's words ("nothing in the rack can clear it"), about a groove the program
         // in front of the operator does cut. The ground is read on the level's own region, and a
         // floor that lies inside an engraved groove is reported as that row's, with the row named.
-        let level_at = face.region.max_inscribed_point().map(|(a, _)| a);
+        let level_at = level_ground.map(|(a, _)| a);
         if std::env::var_os("SC_CAM_ENGRAVE_DEBUG").is_some() {
             let hits: Vec<String> = engraved.iter().map(|e| format!("{}:{}", e.ordinal, level_at.is_some_and(|at| e.region.contains(at)))).collect();
             eprintln!(
@@ -10485,7 +10530,6 @@ fn blank_levels(
         //
         // So the ground is read on the face's **region**, holes and all: a level whose own interior
         // is a void of the machined face's area is a level of its own, and falls through to a row.
-        let level_ground = face.region.max_inscribed_point();
         let in_face_hole = enclosed(&face.outer, &job.outer)
             && level_ground.is_some_and(|(at, reach)| reach > 0.0 && !job.region.contains(at));
         // **A level that *is* one of the machined face's holes is that hole's own floor**, not a
@@ -10559,6 +10603,7 @@ fn blank_levels(
             });
             continue;
         }
+        floor_points.insert(face.index, level_ground);
         floors.push(face);
     }
 
@@ -10631,7 +10676,8 @@ fn blank_levels(
         let open = plastic_steps(&job.material).is_some() && open_ground(ground, part.as_ref(), -depth);
         let level_step = |tool: &JobTool| open.then(|| plastic_roughing_defaults(job, tool, false).stepover).flatten();
         let area_mm2 = ground.area().abs();
-        let inner = ground.max_inscribed_point().map_or(0.0, |(_, r)| r);
+        let face_point = floor_points[&index];
+        let inner = if stepped { ground.max_inscribed_point() } else { face_point }.map_or(0.0, |(_, r)| r);
         let read_ms = t_level.elapsed().as_secs_f64() * 1000.0;
         if dbg_levels {
             eprintln!(
@@ -10650,7 +10696,7 @@ fn blank_levels(
         if (level_cleared.area().abs() < 1.0 && area_mm2 >= 1.0 || travel == 0.0)
             && state_of(job, &probe) != "present"
         {
-            let at = face.region.max_inscribed_point().map(|(a, _)| a).unwrap_or(P2::ORIGIN);
+            let at = face_point.map(|(a, _)| a).unwrap_or(P2::ORIGIN);
             let opener = ops.iter().rev().find(|o| target_reaches(job, setup_body, &o.target, at)).map(|o| format!("`{}`", o.spec.id));
             let stood = stock.depth_at(at.x, at.y);
             let why = match opener {
@@ -10948,6 +10994,7 @@ fn blank_levels(
                     leave: 0.0,
                     finishes: None,
                     coverage: m.coverage.clone(),
+                            winner: m.winner.clone(),
                             motion: m.motion.clone(),
                     target: level,
                 });
@@ -11034,6 +11081,7 @@ fn blank_levels(
                     leave: 0.0,
                     finishes: None,
                     coverage: None,
+                winner: None,
                 motion: Vec::new(),
                     target: level,
                 });
@@ -11607,6 +11655,7 @@ fn level_holes(
             leave: 0.0,
             finishes: None,
             coverage: m.coverage.clone(),
+                            winner: m.winner.clone(),
                             motion: m.motion.clone(),
             target,
         });
@@ -12914,9 +12963,16 @@ impl PlanOp {
 
 /// One operation planned against the job, as the numbers a proposal reports.
 fn measure(job: &CamJob, spec: &CamOperation, stock: Option<&StockModel>, part: Option<&cam_verify::Target>, cmd: &'static str) -> Result<Measured> {
-    let (operation, placement) = plan_proposed(job, spec, stock, part, cmd)?;
+    let mut context = PlanContext { capture: true, ..Default::default() };
+    let (operation, placement) = if spec.op == "pocket" {
+        super::cam::plan::operation_with(job, spec, None, None, part, stock, None, cmd, &mut context)?
+    } else {
+        plan_proposed(job, spec, stock, part, cmd)?
+    };
     let tool = spec.tool.and_then(|n| job.tools.iter().find(|t| t.number == n));
-    Ok(numbers_of(job, &operation, &placement, tool, map_cell_of(stock)))
+    let mut measured = numbers_of(job, &operation, &placement, tool, map_cell_of(stock));
+    measured.winner = context.measured(&placement);
+    Ok(measured)
 }
 
 /// Fit the requested entry and strategy during tool discovery too. A
@@ -12941,6 +12997,7 @@ fn rough_probe(q: &CamPlanParams, tool: &JobTool, base: &CamOperation) -> CamOpe
 
 fn install_measurement(op: &mut PlanOp, spec: CamOperation, m: Measured) {
     op.spec = spec;
+    op.winner = m.winner.clone();
     op.motion = m.motion;
     op.coverage = m.coverage;
     op.passes = m.levels;
@@ -12973,10 +13030,19 @@ fn map_cell_of(stock: Option<&StockModel>) -> f64 {
 /// happened to stand where the ring passes (t_35a0f7de). A row is measured as the setup it is
 /// offered for, which is the surface `cam.plan.accept` will plan it against.
 fn measure_on(s: &Session, job: &CamJob, spec: &CamOperation, stock: Option<&StockModel>, setup: u8, cmd: &'static str) -> Result<Measured> {
+    measure_on_with(s, job, spec, stock, setup, cmd, None)
+}
+
+fn measure_on_with(
+    s: &Session, job: &CamJob, spec: &CamOperation, stock: Option<&StockModel>, setup: u8, cmd: &'static str, winner: Option<&PocketPlan>,
+) -> Result<Measured> {
     let aimed = CamOperation { setup, ..spec.clone() };
-    let (operation, placement) = plan_proposed_on_face(s, job, &aimed, stock, cmd)?;
+    let mut context = PlanContext { capture: true, winner, ..Default::default() };
+    let (operation, placement) = super::cam::plan::proposed_with(s, job, &aimed, stock, cmd, &mut context)?;
     let tool = spec.tool.and_then(|n| job.tools.iter().find(|t| t.number == n));
-    Ok(numbers_of(job, &operation, &placement, tool, map_cell_of(stock)))
+    let mut measured = numbers_of(job, &operation, &placement, tool, map_cell_of(stock));
+    measured.winner = context.measured(&placement);
+    Ok(measured)
 }
 
 /// Discovery already read and checked all members on this setup. Only
@@ -12991,8 +13057,11 @@ fn measure_level(
     cmd: &'static str,
 ) -> Result<Measured> {
     let clear = crate::cmd::cam::plan::Cleared { region: region.clone(), from_leftover: false };
-    let (op, place) = crate::cmd::cam::plan::plan_operation(job, spec, Some(face), Some(&clear), part, Some(stock), None, cmd)?;
-    Ok(numbers_of(job, &op, &place, job.tool_for(spec.tool), map_cell_of(Some(stock))))
+    let mut context = PlanContext { capture: true, ..Default::default() };
+    let (op, place) = super::cam::plan::operation_with(job, spec, Some(face), Some(&clear), part, Some(stock), None, cmd, &mut context)?;
+    let mut measured = numbers_of(job, &op, &place, job.tool_for(spec.tool), map_cell_of(Some(stock)));
+    measured.winner = context.measured(&place);
+    Ok(measured)
 }
 
 fn numbers_of(job: &CamJob, operation: &Operation, placement: &OpPlacement, tool: Option<&JobTool>, map_cell: f64) -> Measured {
@@ -13022,6 +13091,7 @@ fn numbers_of(job: &CamJob, operation: &Operation, placement: &OpPlacement, tool
             )
         });
     Measured {
+        winner: None,
         partial_deburr: placement.notes.iter().filter(|n| n.contains(" — partial deburr,")).cloned().collect(),
         settings: operation.settings.clone(),
         seconds: seconds_of(job, operation),
@@ -13680,6 +13750,7 @@ fn plan_finish(
                     leave: 0.0,
                     finishes: Some(rough_id.to_string()),
                     coverage: m.coverage.clone(),
+                            winner: m.winner.clone(),
                             motion: m.motion.clone(),
                 });
             }
@@ -16908,6 +16979,194 @@ mod cam_wave3 {
             .unwrap();
         }
         s
+    }
+
+    #[test]
+    fn wave16_access_is_scoped_to_the_evaluated_body_frame_stock_and_flip() {
+        use crate::cmd::cam_access::{DISCOVERIES, report};
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":40,"width":40,"height":4,"body_name":"Plate"})).unwrap();
+        s.execute("solid.box", &json!({"length":30,"width":30,"height":2,"corner":[5,5,3.9],"body_name":"Pocket"})).unwrap();
+        s.execute("solid.combine", &json!({"target":"Plate","tools":["Pocket"],"operation":"cut"})).unwrap();
+        s.selection = vec![crate::Sel::Body { name: "Plate".into() }];
+        s.execute("cam.job.create", &json!({"stock":[50,50,4],"face_allowance":0,"tool_diameter":3.175,"material":"pvc"})).unwrap();
+        let initial = report(&s, s.cam.as_ref().unwrap(), &[], false);
+        let floor = initial.required_features.iter().find(|f| f.kind == "shallow_recess").unwrap().face;
+        s.execute("cam.toolpath.add", &json!({"op":"pocket","depth":0.1,"face":{"body":"Plate","index":floor}})).unwrap();
+        let mut job = s.cam.as_ref().unwrap().clone();
+        *s.cam_access.lock().unwrap() = Default::default();
+        DISCOVERIES.with(|n| n.set(0));
+        let fresh = report(&s, &job, &[], false);
+        assert_eq!(fresh, report(&s, &job, &[], false));
+        let changed = report(&s, &job, &job.setup.operations, true);
+        assert_eq!(changed.required_features, fresh.required_features);
+        assert!(changed.unmachined_features.is_empty());
+        assert_eq!(changed.planned_setups, 1);
+        let mut uncut = job.clone();
+        uncut.operations[0].segments.clear();
+        let missing = report(&s, &uncut, &uncut.setup.operations, true);
+        assert!(!missing.unmachined_features.is_empty());
+        assert_eq!(DISCOVERIES.with(|n| n.get()), 2);
+        *s.cam_access.lock().unwrap() = Default::default();
+        assert_eq!(changed, report(&s, &job, &job.setup.operations, true));
+        job.stock.size[2] += 0.25;
+        let _ = report(&s, &job, &[], false);
+        job.frame.top += 0.25;
+        let _ = report(&s, &job, &[], false);
+        job.setup.placements.resize(2, Default::default());
+        job.setup.placements[1].flip_axis = "y".into();
+        let turned = report(&s, &job, &[], false);
+        assert_eq!(DISCOVERIES.with(|n| n.get()), 10);
+        *s.cam_access.lock().unwrap() = Default::default();
+        assert_eq!(turned, report(&s, &job, &[], false));
+        let mut other = deburr_job(false);
+        other.cam_access = s.cam_access.clone();
+        DISCOVERIES.with(|n| n.set(0));
+        let different_body = report(&other, &job, &[], false);
+        assert_ne!(different_body.required_features, turned.required_features);
+        job.body = "absent".into();
+        assert_eq!(report(&other, &job, &[], false).required_setups, 0);
+        assert_eq!(DISCOVERIES.with(|n| n.get()), 3);
+    }
+
+    #[test]
+    fn wave16_canonical_staging_matches_rebuild_and_rejects_divergence() {
+        use crate::cmd::cam::job::{STAGED_HITS, plan_setup, plan_setup_staged};
+        let mut s = deburr_job(true);
+        s.execute("cam.plan", &json!({"auto_load":false, "deburr":true})).unwrap();
+        let plan = s.cam_plan.as_ref().unwrap();
+        let job = s.cam.as_ref().unwrap();
+        let cmd = "cam.plan.accept";
+        let start = start_staging(&s, job, 0, &[], None, cmd).unwrap();
+        let staged = stage_rows(&s, start, 0, &plan.ops, 0, cmd, |row| {
+            (row.state == "proposed").then(|| row.reason(plan))
+        })
+        .unwrap();
+        let source = &staged.job;
+        let proof = staged.inputs.as_ref().unwrap();
+        assert!(proof.rows.len() >= 2);
+        let fresh = plan_setup(&s, &source.setup, Some(source.machine.clone()), cmd).unwrap();
+        let check = |candidate: &CamJob, inputs: &StagedInputs, expected: usize| {
+            STAGED_HITS.with(|n| n.set(0));
+            let built = plan_setup_staged(
+                &s,
+                &source.setup,
+                Some(job),
+                0,
+                Some(source.machine.clone()),
+                cmd,
+                Some((candidate, inputs)),
+            )
+            .unwrap();
+            assert_eq!(STAGED_HITS.with(|n| n.get()), expected);
+            assert_eq!(built.operations, fresh.operations);
+            assert_eq!(built.placement, fresh.placement);
+            assert_eq!(built.setup, fresh.setup);
+        };
+        check(source, proof, proof.rows.len());
+        // An actual exclusion on the incoming job must invalidate the
+        // source before even the first staged operation is consumed.
+        let mut previous = job.clone();
+        let excluded = proof.rows.last().unwrap().spec.id.clone();
+        previous.declined_ids.insert(excluded.clone());
+        let with_exclusion = |source_rows| {
+            plan_setup_staged(&s, &source.setup, Some(&previous), 0, Some(source.machine.clone()), cmd, source_rows).unwrap()
+        };
+        let reference = with_exclusion(None);
+        STAGED_HITS.with(|n| n.set(0));
+        let filtered = with_exclusion(Some((source, proof)));
+        assert_eq!(STAGED_HITS.with(|n| n.get()), 0);
+        assert!(!filtered.placement.contains_key(&excluded));
+        assert_eq!(filtered.operations, reference.operations);
+        assert_eq!(filtered.placement, reference.placement);
+        let mut changed = source.clone();
+        changed.operations.swap(0, 1);
+        check(&changed, proof, 0);
+        changed = source.clone();
+        changed.tools[0].tool.diameter += 0.01;
+        check(&changed, proof, 0);
+        changed = source.clone();
+        changed.stock.size[2] += 0.01;
+        check(&changed, proof, 0);
+        changed = source.clone();
+        changed.declined_ids.insert(proof.rows[0].spec.id.clone());
+        check(&changed, proof, 0);
+        let mut inputs = proof.clone();
+        inputs.rows[0].fallback = true;
+        check(source, &inputs, 0);
+        inputs = proof.clone();
+        inputs.world = Weak::new();
+        check(source, &inputs, 0);
+        inputs = proof.clone();
+        Arc::make_mut(&mut inputs.initial).cut_region(&job.region, 0.5);
+        check(source, &inputs, 0);
+    }
+
+    #[test]
+    fn wave16_measured_pocket_reuses_only_the_exact_core_request() {
+        use crate::cmd::cam::plan::{POCKET_HITS, operation_with};
+        let s = deburr_job(true);
+        let job = s.cam.as_ref().unwrap();
+        let stock = plan_start_stock(&s, job, 0, "cam.plan").unwrap();
+        let spec = CamOperation {
+            id: "trial".into(),
+            tool: Some(1),
+            depth: Some(3.0),
+            ..planned_op("pocket")
+        };
+        let measured = measure(job, &spec, Some(&stock), None, "cam.plan").unwrap();
+        let winner = measured.winner.as_deref().unwrap();
+        let check = |row: &CamOperation, blank: &StockModel, expected: usize| {
+            let fresh = plan_proposed(job, row, Some(blank), None, "cam.plan").unwrap();
+            let mut context = PlanContext {
+                winner: Some(winner),
+                ..Default::default()
+            };
+            POCKET_HITS.with(|n| n.set(0));
+            let reused = operation_with(job, row, None, None, None, Some(blank), None, "cam.plan", &mut context).unwrap();
+            assert_eq!(POCKET_HITS.with(|n| n.get()), expected);
+            assert_eq!(reused, fresh);
+        };
+        check(&spec, &stock, 1);
+        let mut edited = spec.clone();
+        edited.raster = true;
+        check(&edited, &stock, 0);
+        let mut skimmed = stock.clone();
+        skimmed.cut_region(&Region::rect(job.stock.xy_bounds()), 0.5);
+        check(&spec, &skimmed, 0);
+    }
+
+    #[test]
+    fn wave16_shared_rims_match_repeated_discovery() {
+        use crate::cmd::cam::plan::{DeburrContext, face_area_of, proposed_with};
+        let mut s = deburr_job(true);
+        s.execute("cam.plan", &json!({"auto_load":false, "deburr":true})).unwrap();
+        let plan = s.cam_plan.as_ref().unwrap();
+        let prefix = plan.prefix.as_ref().unwrap();
+        let (job, stock) = (&prefix.staged.job, &prefix.staged.stock);
+        let spec = &plan.ops[prefix.end].spec;
+        let cmd = "cam.plan";
+        let face = face_area_of(&s, job, spec, cmd).unwrap();
+        let tool = &job.tool_for(spec.tool).unwrap().tool;
+        let rims = DeburrContext::new(job, stock, 0, face.as_ref(), tool);
+        assert!(!spec.edge_targets.is_empty());
+        let check = |trial: &CamOperation| {
+            let expected = plan_proposed_on_face(&s, job, trial, Some(stock), cmd).unwrap();
+            let mut context = PlanContext {
+                rims: Some(&rims),
+                ..Default::default()
+            };
+            let got = proposed_with(&s, job, trial, Some(stock), cmd, &mut context).unwrap();
+            assert_eq!(got, expected);
+        };
+        for target in &spec.edge_targets {
+            let mut trial = spec.clone();
+            trial.edges = vec![target.id.clone()];
+            trial.edge_targets = vec![target.clone()];
+            check(&trial);
+        }
+        check(spec);
+        assert_eq!(rims.uses.get(), spec.edge_targets.len() + 1);
     }
 
     #[test]

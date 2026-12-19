@@ -50,7 +50,7 @@ pub(super) fn verify_state(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(CMD, format!("T{} needs one flex entry, carbide or hss, and stickout between flute and overall length", v.tool)));
         }
     }
-    let mut result = verify_configured(s, cell, stock, limit, setup, 0.0, true, &q.flex_tools)?;
+    let mut result = verify_configured(s, cell, stock, limit, setup, 0.0, true, &q.flex_tools, true)?;
     if let Some(wanted) = coarsened_from {
         result.limits.push(format!(
             "checked at {cell:.3} mm rather than the default {wanted:.3} mm so the {:.1} x {:.1} mm stock fits the \
@@ -920,7 +920,13 @@ pub(crate) fn run_verify(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, lim
 }
 
 pub(crate) fn run_verify_ex(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: usize, setup: Option<u8>, lift: f64, measure_deburr: bool) -> Result<CamVerifyResult> {
-    verify_configured(s, cell_mm, stock, limit, setup, lift, measure_deburr, &[])
+    verify_configured(s, cell_mm, stock, limit, setup, lift, measure_deburr, &[], true)
+}
+
+// Settlement runs every verification check but consumes no public access
+// report. Its partial reply must never escape via the public cache.
+pub(super) fn verify_settlement(s: &Session, cell: f64, side: u8) -> Result<CamVerifyResult> {
+    verify_configured(s, cell, None, cam_verify::NO_LIMIT, Some(side), 0.0, false, &[], false)
 }
 
 // Validate the placement and registration with the standard carry first.
@@ -941,7 +947,7 @@ pub(super) fn verification_carry(s: &Session, job: &CamJob, side: u8, stock: [f6
 
 #[allow(clippy::too_many_arguments)]
 fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: usize, setup: Option<u8>,
-    lift: f64, measure_deburr: bool, inputs: &[crate::schema::cam::CamFlexTool]) -> Result<CamVerifyResult> {
+    lift: f64, measure_deburr: bool, inputs: &[crate::schema::cam::CamFlexTool], public: bool) -> Result<CamVerifyResult> {
     const CMD: &str = "cam.verify";
     let started = std::time::Instant::now();
     let Some(job) = s.cam.as_ref() else {
@@ -967,7 +973,7 @@ fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: 
         lift_bits: lift.to_bits(),
         measure_deburr,
     };
-    if inputs.is_empty() && let Ok(cache) = job.verify_cache.lock()
+    if public && inputs.is_empty() && let Ok(cache) = job.verify_cache.lock()
         && let Some((_, hit)) = cache.iter().find(|(k, _)| *k == cache_key)
     {
         return Ok(hit.clone());
@@ -1048,6 +1054,7 @@ fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: 
             }
             _ => None,
         };
+        let mut edges = if measure_deburr && lift == 0.0 { DeburrSweep::new(job, &program, setup, &op_ids) } else { None };
         let mut report = if job.is_rotary() {
             // One field per index, the part turned to meet it: a 2.5D field cannot hold a wall, and a
             // face cut at A90 is a wall in the part's own frame. `setup: Some(i)` is the post gate
@@ -1081,8 +1088,9 @@ fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: 
             // its skip names (see `DeclinedLevel`).
             let declined: Vec<cam_verify::DeclinedLevel> =
                 job.setup.skipped.iter().chain(job.rebuild_declines.iter()).flat_map(declined_levels).collect();
-            cam_verify::verify_flex(&program, stock, cell_mm, target.as_ref(), limit, &bench, lift <= 0.0, start.as_ref(), &declined,
-                cam_verify::FlexSetup { setup: setup.unwrap_or(0), tools: inputs, stock: None, cantilever: false, modulus: None })
+            cam_verify::verify_observed(&program, stock, cell_mm, target.as_ref(), limit, &bench, lift <= 0.0, start.as_ref(), &declined,
+                cam_verify::FlexSetup { setup: setup.unwrap_or(0), tools: inputs, stock: None, cantilever: false, modulus: None },
+                edges.as_mut().map(|e| e as &mut dyn cam_verify::SweepObserver))
         };
         // **What the map could not place.** A shaped flank inside a cell of ground the raster cannot
         // resolve is the plan's own resolution, and the check counts it apart from the gouges rather
@@ -1116,7 +1124,7 @@ fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: 
             // taken off along a rim — so the check measures it rather than trusting the plan: the width
             // of the break at each rim, and the length of rim that is still a square corner.
             if measure_deburr {
-                let (edge_findings, edge_limits) = deburr_measured(job, stock, cell_mm, start.as_ref(), setup, &op_ids);
+                let (edge_findings, edge_limits) = edges.and_then(|e| e.result).unwrap_or_else(|| deburr_measured(job, stock, cell_mm, start.as_ref(), setup, &op_ids));
                 if !edge_findings.is_empty() {
                     report.splice(edge_findings);
                 }
@@ -1431,18 +1439,22 @@ fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: 
         failures,
         warnings
     );
-    #[allow(clippy::cast_precision_loss)]
-    let ms = started.elapsed().as_secs_f64() * 1000.0;
     if !report.flex.is_empty() {
         limits.push("Flex is an average milling load estimate using an equivalent 80% core. Unless supplied, projection assumes flute length plus 3 mm (bounded by overall length) and carbide. Axial thrust and vibration are excluded.".into());
     }
-    let result = CamVerifyResult {
-        access: super::super::cam_access::report(
+    let access = if public {
+        super::super::cam_access::report(
             s,
             job,
             &job.setup.operations.iter().filter(|op| setup.is_none_or(|n| n == op.setup) && op_ids.contains(&op.id)).cloned().collect::<Vec<_>>(),
             verdict == "OK" && lift == 0.,
-        ),
+        )
+    } else {
+        Default::default()
+    };
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    let result = CamVerifyResult {
+        access,
         flex: crate::schema::cam::CamFlex {
             target_um: crate::cmd::cam_hold::FLEX_LIMIT_MM * 1000.,
             max_um: report.flex.iter().map(|p| p.total_um).fold(0., f64::max),
@@ -1476,7 +1488,7 @@ fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: 
         limits,
         unknown,
     };
-    if inputs.is_empty() && let Ok(mut cache) = job.verify_cache.lock() {
+    if public && inputs.is_empty() && let Ok(mut cache) = job.verify_cache.lock() {
         if cache.len() >= 8 {
             cache.remove(0);
         }
@@ -1609,6 +1621,7 @@ fn verify_every_setup(
             ));
             Some(carried.field_on(cell_mm))
         };
+        let mut edges = if lift == 0.0 { DeburrSweep::new(job, &program, Some(side), &side_ids) } else { None };
         let mut report = {
             let declined: Vec<cam_verify::DeclinedLevel> = job
                 .setup
@@ -1618,8 +1631,9 @@ fn verify_every_setup(
                 .filter(|k| usize::try_from(k.setup).unwrap_or(0) == index)
                 .flat_map(|k| declined_levels(k))
                 .collect();
-            cam_verify::verify_flex(&program, stock, cell_mm, target.as_ref(), limit, &bench, lift <= 0.0, start.as_ref(), &declined,
-                cam_verify::FlexSetup { setup: side, tools: inputs, stock: None, cantilever: false, modulus: None })
+            cam_verify::verify_observed(&program, stock, cell_mm, target.as_ref(), limit, &bench, lift <= 0.0, start.as_ref(), &declined,
+                cam_verify::FlexSetup { setup: side, tools: inputs, stock: None, cantilever: false, modulus: None },
+                edges.as_mut().map(|e| e as &mut dyn cam_verify::SweepObserver))
         };
         if report.granular_cells > 0 {
             limits.push(format!(
@@ -1632,7 +1646,7 @@ fn verify_every_setup(
             if !unfinished.is_empty() {
                 report.splice(unfinished);
             }
-            let (edge_findings, edge_limits) = deburr_measured(job, stock, cell_mm, start.as_ref(), Some(side), &side_ids);
+            let (edge_findings, edge_limits) = edges.and_then(|e| e.result).unwrap_or_else(|| deburr_measured(job, stock, cell_mm, start.as_ref(), Some(side), &side_ids));
             if !edge_findings.is_empty() {
                 report.splice(edge_findings);
             }
@@ -2444,29 +2458,160 @@ pub(super) fn deburr_measured(
 ) -> (Vec<cam_verify::Finding>, Vec<String>) {
     use crate::cmd::cam_field::{self, Field};
 
-    let mut findings: Vec<cam_verify::Finding> = Vec::new();
-    let mut said: Vec<String> = Vec::new();
+    let planned = deburr_passes(job, order);
+    if planned.is_empty() {
+        return Default::default();
+    }
+    // The stock as the program leaves it: one more pass over the moves, at the cell the caller
+    // asked the check to be made at.
+    let (moves, _, _, _, op_starts) = sim::timed_moves_of_with_starts(job, only);
+    let start = base.cloned().unwrap_or_else(|| Field::at_cell(stock, cell_mm));
+    let mut cur_grid = start.clone();
+    let mut cur_t = 0.0_f64;
+    let mut probes = Vec::with_capacity(planned.len());
+    for pass in &planned {
+        let id = &pass.1;
+        let t_before = op_starts.get(id).copied().unwrap_or(0.0);
+        if t_before < cur_t {
+            probes.push(probe_edges(job, pass, &cam_field::build(&moves, &start, t_before).grid));
+        } else {
+            if t_before > cur_t {
+                cam_field::advance(&moves, &mut cur_grid, cur_t, t_before);
+                cur_t = t_before;
+            }
+            probes.push(probe_edges(job, pass, &cur_grid));
+        }
+    }
+    cam_field::advance(&moves, &mut cur_grid, cur_t, f64::INFINITY);
+    finish_deburr(job, planned, probes, &cur_grid)
+}
+
+type DeburrPass = (usize, String, f64, f64, f64, cam_core::tool::Tool);
+type EdgeProbe = (usize, crate::cmd::cam_edges::CutEdge, f64, Option<[f64; 3]>);
+type EdgeReport = (Vec<cam_verify::Finding>, Vec<String>);
+
+fn deburr_passes(job: &CamJob, order: &[String]) -> Vec<DeburrPass> {
     // Which operations are deburrs, with the break each was asked for and the depth the relation
     // gives for it. Read from the document's operation, through the same `Tool` the plan read.
-    let mut planned: Vec<(usize, String, f64, f64, f64, cam_core::tool::Tool)> = Vec::new();
+    let mut planned: Vec<DeburrPass> = Vec::new();
     for op in &job.operations {
         // **The position in the program, not in the job.** A finding's `op` is read back as an
         // index into the list of the program being checked (`checks.rs`'s `op_ids`), so a row's
         // position in the job hands its finding to whichever row of *this* program holds that
         // number — and after a row anywhere in the job is removed, that is a different row.
-        let Some(index) = order.iter().position(|id| id == &op.id) else { continue };
+        let Some(index) = order.iter().position(|id| id == &op.id) else {
+            continue;
+        };
         let Some(place) = job.placement.get(&op.id) else { continue };
         if place.edges.is_empty() {
             continue;
         }
         let spec = job.setup.operations.iter().find(|s| s.id == op.id);
         let Some(width) = spec.and_then(|s| s.width) else { continue };
-        let Some(tool) = job.tool_for(spec.and_then(|s| s.tool)) else { continue };
+        let Some(tool) = job.tool_for(spec.and_then(|s| s.tool)) else {
+            continue;
+        };
         let tip_off = tool.tool.default_chamfer_tip_offset(width / 2.0);
-        let Some((_, wall_leg)) = tool.tool.edge_break_legs_at_offset(width, tip_off) else { continue };
+        let Some((_, wall_leg)) = tool.tool.edge_break_legs_at_offset(width, tip_off) else {
+            continue;
+        };
         let tip_depth = tool.tool.edge_break_depth_at_offset(width, tip_off).unwrap_or(wall_leg);
         planned.push((index, op.id.clone(), width, wall_leg, tip_depth, tool.tool.clone()));
     }
+    planned
+}
+
+fn probe_edges(job: &CamJob, pass: &DeburrPass, before_grid: &crate::cmd::cam_field::Field) -> Vec<EdgeProbe> {
+    let (_, id, width, depth, tip_depth, tool) = pass;
+    let Some(place) = job.placement.get(id) else { return Vec::new() };
+    let (top_leg, depth, tip_depth) = (*width / 2.0, *depth, *tip_depth);
+    let cell = before_grid.cell_size()[0].max(1e-6);
+    let mut probes = Vec::new();
+    for (edge, e) in place.edges.iter().enumerate() {
+        if e.rim.len() < 3 {
+            continue;
+        }
+        // When the deburr followed an as-cut filleted rim (due to a prior cylindrical cutter
+        // leaving concave corner fillets), evaluate both the pre-cut edge check and the bevel
+        // measurement along EVERY surviving filleted loop (handling narrow-neck splits) with
+        // explicit hole/outer classification.
+        let is_hole = matches!(e.material, crate::cmd::cam_edges::Material::Outside);
+        let eval_edges: Vec<_> = if let Some(paths) = place.deburr_coverage.get(&e.id) {
+            paths
+                .spans
+                .iter()
+                .map(|path| {
+                    let mut span = e.open_span(path);
+                    if let Some((_, inside)) = &paths.cad_parent {
+                        span.material = if *inside {
+                            crate::cmd::cam_edges::Material::Inside
+                        } else {
+                            crate::cmd::cam_edges::Material::Outside
+                        };
+                    }
+                    span
+                })
+                .collect()
+        } else if e.prior_cutter_radius.is_some() {
+            let rims = cam_core::ops::deburr::filleted_rims_for(&e.rim, is_hole, e.prior_cutter_radius);
+            if rims.is_empty() {
+                vec![e.clone()]
+            } else {
+                rims.into_iter()
+                    .map(|filleted| {
+                        let mut len = 0.0;
+                        for pair in filleted.windows(2) {
+                            len += pair[0].dist(pair[1]);
+                        }
+                        if let (Some(a), Some(b)) = (filleted.first(), filleted.last()) {
+                            len += a.dist(*b);
+                        }
+                        let mut ce = e.clone();
+                        ce.rim = filleted;
+                        ce.length = len;
+                        ce
+                    })
+                    .collect()
+            }
+        } else {
+            vec![e.clone()]
+        };
+        // Expand active holding-tab bridges by the chamfer cone radius at each tab's top plus
+        // a tight 0.20 mm margin (matching the planner's 0.15 mm clearance) so `edge_bevel`
+        // skips ONLY genuine holding tabs and never suppresses `edge_left` on non-tab rims.
+        let z_cut = e.above - tip_depth;
+        let expanded_keepouts: Vec<_> = e
+            .tab_keepouts
+            .iter()
+            .filter(|t| t.top_z.is_finite() && z_cut < t.top_z - 1e-4)
+            .map(|t| {
+                let h = (t.top_z - z_cut).max(0.0);
+                let cone_r = tool.half_width_at(h).unwrap_or_else(|| tool.radius());
+                cam_core::ops::deburr::TabKeepout {
+                    from: t.from,
+                    to: t.to,
+                    radius: t.radius + cone_r + 0.20,
+                    top_z: t.top_z,
+                    kerf_normal: t.kerf_normal,
+                    kerf_width: t.kerf_width,
+                }
+            })
+            .collect();
+        for mut eval_edge in eval_edges {
+            eval_edge.tab_keepouts = expanded_keepouts.clone();
+            // Verify that this rim was actually a cut edge on the stock *before* this deburr ran:
+            // if both sides of the rim are still uncut solid stock at `e.above`, the chamfer bit
+            // is cutting a V-groove into a flat face instead of breaking a cut arris.
+            let (groove, first_groove) = edge_uncut_length(before_grid, &eval_edge, top_leg, depth, cell);
+            probes.push((edge, eval_edge, groove, first_groove));
+        }
+    }
+    probes
+}
+
+fn finish_deburr(job: &CamJob, planned: Vec<DeburrPass>, probes: Vec<Vec<EdgeProbe>>, field: &crate::cmd::cam_field::Field) -> EdgeReport {
+    let mut findings: Vec<cam_verify::Finding> = Vec::new();
+    let mut said: Vec<String> = Vec::new();
     if planned.is_empty() {
         return (findings, said);
     }
@@ -2480,171 +2625,87 @@ pub(super) fn deburr_measured(
          below that break is the one that would be claimed, and every other operation is still judged against the part's own surface"
             .to_string(),
     );
-    // The stock as the program leaves it: one more pass over the moves, at the cell the caller
-    // asked the check to be made at.
-    let (moves, _, _, _, op_starts) = sim::timed_moves_of_with_starts(job, only);
-    let start = base.cloned().unwrap_or_else(|| Field::at_cell(stock, cell_mm));
-    let mut cur_grid = start.clone();
-    let mut cur_t = 0.0_f64;
-    let mut before_grids: Vec<Field> = Vec::with_capacity(planned.len());
-    for (_, id, _, _, _, _) in &planned {
-        let t_before = op_starts.get(id).copied().unwrap_or(0.0);
-        if t_before < cur_t {
-            before_grids.push(cam_field::build(&moves, &start, t_before).grid);
-        } else {
-            if t_before > cur_t {
-                cam_field::advance(&moves, &mut cur_grid, cur_t, t_before);
-                cur_t = t_before;
-            }
-            before_grids.push(cur_grid.clone());
-        }
-    }
-    cam_field::advance(&moves, &mut cur_grid, cur_t, f64::INFINITY);
-    let field = &cur_grid;
     let cell = field.cell_size()[0].max(1e-6);
-    for ((index, id, width, depth, tip_depth, tool), before_grid) in planned.into_iter().zip(before_grids.into_iter()) {
+    for ((index, id, width, depth, _, _), edges) in planned.into_iter().zip(probes) {
         let Some(place) = job.placement.get(&id) else { continue };
         let top_leg = width / 2.0;
         let mut legs: Vec<(String, f64)> = Vec::new();
-        for e in &place.edges {
-            if e.rim.len() < 3 {
-                continue;
-            }
-            // When the deburr followed an as-cut filleted rim (due to a prior cylindrical cutter
-            // leaving concave corner fillets), evaluate both the pre-cut edge check and the bevel
-            // measurement along EVERY surviving filleted loop (handling narrow-neck splits) with
-            // explicit hole/outer classification.
-            let is_hole = matches!(e.material, crate::cmd::cam_edges::Material::Outside);
-            let eval_edges: Vec<_> = if let Some(paths) = place.deburr_coverage.get(&e.id) {
-                paths.spans.iter().map(|path| {
-                    let mut span = e.open_span(path);
-                    if let Some((_, inside)) = &paths.cad_parent {
-                        span.material = if *inside { crate::cmd::cam_edges::Material::Inside } else { crate::cmd::cam_edges::Material::Outside };
-                    }
-                    span
-                }).collect()
-            } else if e.prior_cutter_radius.is_some() {
-                let rims = cam_core::ops::deburr::filleted_rims_for(&e.rim, is_hole, e.prior_cutter_radius);
-                if rims.is_empty() {
-                    vec![e.clone()]
-                } else {
-                    rims.into_iter()
-                        .map(|filleted| {
-                            let mut len = 0.0;
-                            for pair in filleted.windows(2) {
-                                len += pair[0].dist(pair[1]);
-                            }
-                            if let (Some(a), Some(b)) = (filleted.first(), filleted.last()) {
-                                len += a.dist(*b);
-                            }
-                            let mut ce = e.clone();
-                            ce.rim = filleted;
-                            ce.length = len;
-                            ce
-                        })
-                        .collect()
-                }
-            } else {
-                vec![e.clone()]
-            };
-            // Expand active holding-tab bridges by the chamfer cone radius at each tab's top plus
-            // a tight 0.20 mm margin (matching the planner's 0.15 mm clearance) so `edge_bevel`
-            // skips ONLY genuine holding tabs and never suppresses `edge_left` on non-tab rims.
-            let z_cut = e.above - tip_depth;
-            let expanded_keepouts: Vec<_> = e
-                .tab_keepouts
-                .iter()
-                .filter(|t| t.top_z.is_finite() && z_cut < t.top_z - 1e-4)
-                .map(|t| {
-                    let h = (t.top_z - z_cut).max(0.0);
-                    let cone_r = tool.half_width_at(h).unwrap_or_else(|| tool.radius());
-                    cam_core::ops::deburr::TabKeepout {
-                        from: t.from,
-                        to: t.to,
-                        radius: t.radius + cone_r + 0.20,
-                        top_z: t.top_z,
-                        kerf_normal: t.kerf_normal,
-                        kerf_width: t.kerf_width,
-                    }
-                })
-                .collect();
-            for mut eval_edge in eval_edges {
-                eval_edge.tab_keepouts = expanded_keepouts.clone();
-                // Verify that this rim was actually a cut edge on the stock *before* this deburr ran:
-                // if both sides of the rim are still uncut solid stock at `e.above`, the chamfer bit
-                // is cutting a V-groove into a flat face instead of breaking a cut arris.
-                let (groove, first_groove) = edge_uncut_length(&before_grid, &eval_edge, top_leg, depth, cell);
-                let groove_threshold = 0.5_f64.max(eval_edge.length * 0.10);
-                if groove > groove_threshold {
-                    let at = first_groove.unwrap_or([0.0, 0.0, e.above]);
-                    findings.push(cam_verify::Finding {
-                        op_name: None,
-                        kind: "deburr_no_edge",
-                        severity: "failure",
-                        op: index,
-                        mover: 0,
-                        at,
-                        into: groove,
-                        obstacle: None,
-                        fixture: None,
-                        part: None,
-                        line: 0,
-                        why: format!(
-                            "`{}` ({}, {:.2} mm long) is not a cut edge on the stock before `{id}` runs: both sides of \
+        for (edge, eval_edge, groove, first_groove) in edges {
+            let e = &place.edges[edge];
+            let groove_threshold = 0.5_f64.max(eval_edge.length * 0.10);
+            if groove > groove_threshold {
+                let at = first_groove.unwrap_or([0.0, 0.0, e.above]);
+                findings.push(cam_verify::Finding {
+                    op_name: None,
+                    kind: "deburr_no_edge",
+                    severity: "failure",
+                    op: index,
+                    mover: 0,
+                    at,
+                    into: groove,
+                    obstacle: None,
+                    fixture: None,
+                    part: None,
+                    line: 0,
+                    why: format!(
+                        "`{}` ({}, {:.2} mm long) is not a cut edge on the stock before `{id}` runs: both sides of \
                              the rim are still uncut material at z = {:.2} mm over {groove:.2} mm of its length, so the \
                              chamfer bit would cut a groove into the face instead of breaking an edge",
-                            e.id,
-                            e.kind.as_str(),
-                            eval_edge.length,
-                            e.above
-                        ),
-                        fix: format!(
-                            "cut the feature that creates `{}` before `{id}`, or use `edges: […]` from `cam.edges` \
+                        e.id,
+                        e.kind.as_str(),
+                        eval_edge.length,
+                        e.above
+                    ),
+                    fix: format!(
+                        "cut the feature that creates `{}` before `{id}`, or use `edges: […]` from `cam.edges` \
                              (which follows the actual cut walls on the stock) instead of an uncut CAD face loop",
-                            e.id
-                        ),
-                    });
-                }
-                let (mean, standing, first_standing) = edge_bevel(field, &eval_edge, top_leg, depth, cell);
-                legs.push((e.id.clone(), mean));
-                // An edge is reported when a measurable length of it is still square: half a millimetre,
-                // or a twentieth of it, whichever is larger — one cell of noise is not a finding.
-                let threshold = 0.5_f64.max(eval_edge.length * 0.05);
-                if standing > threshold {
-                    let at = first_standing.unwrap_or([0.0, 0.0, e.above]);
-                    findings.push(cam_verify::Finding {
-                        op_name: None,
-                        kind: "edge_left",
-                        severity: "failure",
-                        op: index,
-                        mover: 0,
-                        at,
-                        into: standing,
-                        obstacle: None,
-                        fixture: None,
-                        part: None,
-                        line: 0,
-                        why: format!(
-                            "`{}` ({}, {:.2} mm long, the {:.1}° arris between z = {:.2} and z = {:.2} mm) is still a \
+                        e.id
+                    ),
+                });
+            }
+            let (mean, standing, first_standing) = edge_bevel(field, &eval_edge, top_leg, depth, cell);
+            legs.push((e.id.clone(), mean));
+            // An edge is reported when a measurable length of it is still square: half a millimetre,
+            // or a twentieth of it, whichever is larger — one cell of noise is not a finding.
+            let threshold = 0.5_f64.max(eval_edge.length * 0.05);
+            if standing > threshold {
+                let at = first_standing.unwrap_or([0.0, 0.0, e.above]);
+                findings.push(cam_verify::Finding {
+                    op_name: None,
+                    kind: "edge_left",
+                    severity: "failure",
+                    op: index,
+                    mover: 0,
+                    at,
+                    into: standing,
+                    obstacle: None,
+                    fixture: None,
+                    part: None,
+                    line: 0,
+                    why: format!(
+                        "`{}` ({}, {:.2} mm long, the {:.1}° arris between z = {:.2} and z = {:.2} mm) is still a \
                              square corner over {standing:.2} mm of its length: the pass breaks {mean:.2} mm of the \
                              {top_leg:.2} mm a {width:.2} mm edge break asks for",
-                            e.id,
-                            e.kind.as_str(),
-                            eval_edge.length,
-                            e.dihedral_deg,
-                            e.above,
-                            e.below
-                        ),
-                        fix: format!(
-                            "the bit's flank does not reach the depth a {width:.2} mm break needs ({depth:.3} mm): mount a \
+                        e.id,
+                        e.kind.as_str(),
+                        eval_edge.length,
+                        e.dihedral_deg,
+                        e.above,
+                        e.below
+                    ),
+                    fix: format!(
+                        "the bit's flank does not reach the depth a {width:.2} mm break needs ({depth:.3} mm): mount a \
                              sharper point or a wider waist, or ask `cam.edges` which rim this is and cut it at the break \
                              that bit can make"
-                        ),
-                    });
-                }
+                    ),
+                });
             }
         }
-        let list = legs.iter().map(|(id, mm)| format!("{id} {mm:.2} mm")).collect::<Vec<_>>().join(", ");
+        let list = legs
+            .iter()
+            .map(|(id, mm)| format!("{id} {mm:.2} mm"))
+            .collect::<Vec<_>>()
+            .join(", ");
         said.push(format!(
             "the deburr `{id}` was measured on the simulated stock at {cell:.2} mm: the bevel it left is {list}, and a \
              {:.2} mm break asks for {top_leg:.2} mm of it (one cell of the field is {cell:.2} mm, so a band narrower \
@@ -2653,6 +2714,124 @@ pub(super) fn deburr_measured(
         ));
     }
     (findings, said)
+}
+
+struct DeburrSweep<'a> {
+    job: &'a CamJob,
+    planned: Vec<DeburrPass>,
+    boundaries: Vec<usize>,
+    end: usize,
+    probes: Vec<Vec<EdgeProbe>>,
+    result: Option<EdgeReport>,
+}
+
+#[cfg(test)]
+pub(super) fn observed_deburr(job: &CamJob, cell: f64, full: bool) -> Option<EdgeReport> {
+    let mut program = cam_verify::program_of_setup(job, 0);
+    if full {
+        program.ops.first_mut()?.tab_height = Some(0.2);
+    }
+    let order: Vec<_> = program.ops.iter().map(|op| op.id.clone()).collect();
+    let mut edges = DeburrSweep::new(job, &program, Some(0), &order)?;
+    let _ = cam_verify::verify_observed(
+        &program,
+        job.stock.size,
+        cell,
+        None,
+        cam_verify::NO_LIMIT,
+        &cam_verify::Bench::default(),
+        true,
+        None,
+        &[],
+        cam_verify::FlexSetup {
+            setup: 0,
+            tools: &[],
+            stock: None,
+            cantilever: false,
+            modulus: None,
+        },
+        Some(&mut edges),
+    );
+    edges.result
+}
+
+impl<'a> DeburrSweep<'a> {
+    fn new(job: &'a CamJob, program: &cam_verify::Program, only: Option<u8>, order: &[String]) -> Option<Self> {
+        if job.is_rotary() || !job.placement.values().any(|p| !p.edges.is_empty()) {
+            return None;
+        }
+        let planned = deburr_passes(job, order);
+        if planned.is_empty() || planned.windows(2).any(|w| w[0].0 >= w[1].0) {
+            return None;
+        }
+        // A boundary lift belongs to the preceding op in verification, but
+        // playback puts it at the start of the next row. Match the actual
+        // simulation clock and cutter profiles, including zero-time moves.
+        let (moves, _, _, _, starts) = sim::timed_moves_of_with_starts(job, only);
+        if moves.len() != program.moves.len() || program.moves.windows(2).any(|w| w[0].op > w[1].op) {
+            return None;
+        }
+        let mut boundaries = Vec::new();
+        let mut last = 0.0;
+        for pass in &planned {
+            let t = *starts.get(&pass.1)?;
+            if !t.is_finite() || t < last {
+                return None;
+            }
+            boundaries.push(moves.partition_point(|m| m.t0 < t));
+            last = t;
+        }
+        for (m, v) in moves.iter().zip(&program.moves) {
+            if !m.t1.is_finite() || m.t1 < m.t0 || m.from != v.from || m.to != v.to {
+                return None;
+            }
+            // Advance interpolates the endpoint even for a whole move.
+            // Near the stock plane use replay if its skip differs from
+            // the verifier's conservative above-stock guard.
+            let (z0, z1) = (m.from[2], m.to[2]);
+            let cuts = z0 < -1e-9 || z0 + (z1 - z0) < -1e-9;
+            if !cuts {
+                let guard = 8.0 * f64::EPSILON * (1.0 + z0.abs() + z1.abs());
+                if !guard.is_finite() || z0.min(z1) < -1e-9 + guard {
+                    return None;
+                }
+                continue;
+            }
+            if m.radius != v.radius.max(1e-6)
+                || m.tip != cam_verify::sweep_tip(program.tools.get(v.slot))
+                || (m.t1 == m.t0 && (m.t0 == 0.0 || planned.iter().any(|p| starts[&p.1] == m.t0)))
+            {
+                return None;
+            }
+        }
+        Some(Self {
+            job,
+            planned,
+            boundaries,
+            end: moves.len(),
+            probes: Vec::new(),
+            result: None,
+        })
+    }
+}
+
+// Both probes read only material, depth and end_at. DepthOnly updates the
+// same depth against the same fixed ends on unsplit stock. Split bands and
+// tabs already force Full. Neither probe reads cover or subcell intervals.
+impl cam_verify::SweepObserver for DeburrSweep<'_> {
+    fn before_move(&mut self, index: usize, field: &crate::cmd::cam_field::Field) {
+        while self.boundaries.get(self.probes.len()) == Some(&index) {
+            self.probes.push(probe_edges(self.job, &self.planned[self.probes.len()], field));
+        }
+        if index == self.end && self.probes.len() == self.planned.len() {
+            self.result = Some(finish_deburr(
+                self.job,
+                std::mem::take(&mut self.planned),
+                std::mem::take(&mut self.probes),
+                field,
+            ));
+        }
+    }
 }
 
 /// **How one rim's bevel measures**, mm: the mean width of the band the pass left along it, how

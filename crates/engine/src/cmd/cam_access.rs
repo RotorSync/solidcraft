@@ -2,8 +2,10 @@
 use super::cam::{CamJob, body_for_setup, operation_face};
 use crate::Session;
 use crate::schema::cam_plan::{AccessFeature as Feature, AccessReport};
+use solidcore_record::Vec3;
 use solidcraft_doc::{ModelBody, cam::CamOperation};
 use solidcraft_kernel::FaceSurface;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 const EPS: f64 = 1e-5;
 
@@ -22,7 +24,7 @@ pub(crate) fn instructions(job: &CamJob) -> String {
 
 /// Classify one physical orientation. The transformed body preserves the face
 /// references used by operation_face on that setup, including lettering islands.
-pub(crate) fn discover(body: &ModelBody, job: &CamJob, site: u8) -> Vec<Feature> {
+fn discover(body: &ModelBody, job: &CamJob, site: u8) -> Vec<Feature> {
     let side = if site == 0 { "SideA" } else { "SideB" };
     let unknown = Feature {
         side: "Unreachable".into(),
@@ -101,6 +103,9 @@ pub(crate) fn discover(body: &ModelBody, job: &CamJob, site: u8) -> Vec<Feature>
             }
         }
     }
+    // Keep feature order intact while deferring the obstruction queries.
+    let mut floors = Vec::new();
+    let mut rays = Vec::new();
     for f in &faces {
         let i = f.index;
         let Some(&(lo, hi)) = bounds.get(i) else { continue };
@@ -111,14 +116,9 @@ pub(crate) fn discover(body: &ModelBody, job: &CamJob, site: u8) -> Vec<Feature>
                 feature.kind = if feature.depth_mm <= 0.15 + EPS { "shallow_recess" } else { "floor" }.into();
                 if let Ok(wires) = solidcraft_kernel::face_boundaries(&body.body, i) {
                     feature.islands = wires.len().saturating_sub(1);
-                    // The centroid can be in an island. Only classify an
-                    // obstruction when the ray actually visits this face.
-                    if let Ok(hits) = body.body.face_hits_by_ray([f.centroid.x, f.centroid.y, top + 1.], [0., 0., -1.])
-                        && hits.iter().any(|h| h.face as usize == i)
-                        && hits.iter().any(|h| h.point[2] > f.centroid.z + EPS)
-                    {
-                        feature.side = "Unreachable".into();
-                    }
+                    let c = f.centroid;
+                    floors.push((features.len(), c.z + EPS));
+                    rays.push((Vec3::new(c.x, c.y, top + 1.), Vec3::new(0., 0., -1.)));
                 } else {
                     feature.side = "Unreachable".into();
                 }
@@ -177,7 +177,7 @@ pub(crate) fn discover(body: &ModelBody, job: &CamJob, site: u8) -> Vec<Feature>
                     continue;
                 }
                 // Require a full internal wall. Rounded outside corners are also cylinders.
-                let mid = solidcore_record::Vec3::new(origin.x + radius, origin.y, (lo + hi) * 0.5);
+                let mid = Vec3::new(origin.x + radius, origin.y, (lo + hi) * 0.5);
                 if !body.body.face_normal_at(i, mid).ok().flatten().is_some_and(|n| n.x < -0.9999) {
                     continue;
                 }
@@ -191,16 +191,39 @@ pub(crate) fn discover(body: &ModelBody, job: &CamJob, site: u8) -> Vec<Feature>
             _ => {}
         }
     }
+    // The first hit on a downward ray has the highest Z. A held body's
+    // all-face query can use another kernel, so keep its original test.
+    let mut first_hits = if rays.is_empty() || body.body.held_body().is_some() {
+        Vec::new()
+    } else {
+        body.body.fire_rays(&rays)
+    }
+    .into_iter();
+    for ((slot, limit), (origin, dir)) in floors.into_iter().zip(rays) {
+        match first_hits.next() {
+            Some(Ok(None)) => continue,
+            Some(Ok(Some(hit))) if hit.point.z <= limit => continue,
+            _ => {}
+        }
+        // A higher hit can be an island containing the centroid. Require
+        // the ray to visit the floor itself, also on first-hit errors.
+        let feature = &mut features[slot];
+        if let Ok(hits) = body.body.face_hits_by_ray([origin.x, origin.y, origin.z], [dir.x, dir.y, dir.z])
+            && hits.iter().any(|h| h.face as usize == feature.face)
+            && hits.iter().any(|h| h.point[2] > limit)
+        {
+            feature.side = "Unreachable".into();
+        }
+    }
     features
 }
 
 // Check the actual flat-end sweep against the entire trimmed floor including
 // inner wires. A row's presence or a hit at a single point proves no coverage.
-fn floor_covered(s: &Session, job: &CamJob, o: &CamOperation, f: &Feature) -> bool {
+fn floor_covered(side: &Discovery, job: &CamJob, o: &CamOperation, f: &Feature) -> bool {
     let Some(op) = job.operations.iter().find(|op| op.id == o.id) else { return false };
     let Some(tool) = job.tool_for(o.tool) else { return false };
-    let Ok(body) = body_for_setup(s, job, o.setup, "cam.verify") else { return false };
-    let Ok(area) = operation_face(&body, f.face, &job.frame) else { return false };
+    let Some(area) = side.floor(job, f.face) else { return false };
     // Check the area the flat can reach, including the narrow strokes on
     // both sides of each island. Only segments at cutting depth contribute.
     if tool.tool.kind != cam_core::ToolType::Flat {
@@ -245,14 +268,13 @@ fn floor_covered(s: &Session, job: &CamJob, o: &CamOperation, f: &Feature) -> bo
 
 // A pocket selected by a mouth loop carries the opening on its parent
 // face, so it has no explicit floor reference. Resolve it by area and Z.
-fn pocket_floor(s: &Session, job: &CamJob, o: &CamOperation, f: &Feature) -> bool {
+fn pocket_floor(side: &Discovery, job: &CamJob, o: &CamOperation, f: &Feature) -> bool {
     let Some(place) = job.placement.get(&o.id) else { return false };
     let Some(op) = job.operations.iter().find(|op| op.id == o.id) else { return false };
     if (op.min_z() - job.face_z + f.depth_mm).abs() > EPS {
         return false;
     }
-    let Ok(body) = body_for_setup(s, job, o.setup, "cam.verify") else { return false };
-    let Ok(floor) = operation_face(&body, f.face, &job.frame) else { return false };
+    let Some(floor) = side.floor(job, f.face) else { return false };
     if (op.min_z() - floor.z).abs() > EPS {
         return false;
     }
@@ -330,20 +352,96 @@ fn perimeter_cut(job: &CamJob, o: &CamOperation, f: &Feature, face_z: f64, outer
         })
 }
 
+pub(crate) type AccessCache = Arc<Mutex<[Option<Arc<Discovery>>; 2]>>;
+
+/// One orientation of an immutable evaluated world. A weak reference pins the
+/// allocation identity without retaining the entire design after an edit.
+#[derive(Debug)]
+pub(crate) struct Discovery {
+    world: Weak<solidcraft_doc::ModelState>,
+    body: ModelBody,
+    frame: [u64; 3],
+    stock: [u64; 3],
+    flip: solidcraft_doc::cam::SetupPlacement,
+    pub(crate) features: Vec<Feature>,
+    top: OnceLock<Option<super::cam::FaceArea>>,
+    floors: Mutex<std::collections::BTreeMap<usize, Arc<super::cam::FaceArea>>>,
+}
+
+impl Discovery {
+    // Face trimming is immutable. The actual sweep and coverage decision
+    // still use the operations and tools supplied to this report.
+    fn floor(&self, job: &CamJob, index: usize) -> Option<Arc<super::cam::FaceArea>> {
+        if let Ok(floors) = self.floors.lock()
+            && let Some(area) = floors.get(&index)
+        {
+            return Some(area.clone());
+        }
+        let area = Arc::new(operation_face(&self.body, index, &job.frame).ok()?);
+        if let Ok(mut floors) = self.floors.lock() {
+            floors.insert(index, area.clone());
+        }
+        Some(area)
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static DISCOVERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn discovery(s: &Session, job: &CamJob, site: u8, cmd: &'static str) -> crate::Result<Arc<Discovery>> {
+    let world = Arc::downgrade(&s.world_state()?);
+    let index = usize::from(site);
+    let frame = [job.frame.centre.x, job.frame.centre.y, job.frame.top].map(f64::to_bits);
+    let stock = job.stock.size.map(f64::to_bits);
+    let flip = job.setup.placement(1);
+    if let Ok(cache) = s.cam_access.lock()
+        && let Some(Some(hit)) = cache.get(index)
+        && hit.world.ptr_eq(&world)
+        && hit.body.name == job.body
+        && hit.frame == frame
+        && hit.stock == stock
+        && hit.flip == flip
+    {
+        return Ok(hit.clone());
+    }
+    #[cfg(test)]
+    DISCOVERIES.with(|n| n.set(n.get() + 1));
+    let body = body_for_setup(s, job, site, cmd)?;
+    let features = discover(&body, job, site);
+    let result = Arc::new(Discovery {
+        world,
+        body,
+        frame,
+        stock,
+        flip,
+        features,
+        top: OnceLock::new(),
+        floors: Mutex::default(),
+    });
+    if let Ok(mut cache) = s.cam_access.lock()
+        && let Some(slot) = cache.get_mut(index)
+    {
+        *slot = Some(result.clone());
+    }
+    Ok(result)
+}
+
 pub(crate) fn report(s: &Session, job: &CamJob, ops: &[CamOperation], verified: bool) -> AccessReport {
     let planned_setups = ops.iter().map(|o| o.setup).collect::<std::collections::BTreeSet<_>>().len();
     if job.is_rotary() {
         return AccessReport { planned_setups, required_setups: job.setup.setup_count(), ..Default::default() };
     }
-    let mut required_features = Vec::new();
-    let mut reverse = None;
-    for site in 0..=1 {
-        let Ok(body) = body_for_setup(s, job, site, "cam.plan") else { return AccessReport { planned_setups, ..Default::default() } };
-        required_features.extend(discover(&body, job, site));
-        if site == 1 && ops.iter().any(|o| o.setup == 1 && matches!(o.op.as_str(), "trace" | "drill")) {
-            reverse = super::cam::plan::operation_area_on(&body, job, None, "cam.plan").ok();
-        }
-    }
+    let unavailable = || AccessReport { planned_setups, ..Default::default() };
+    let Ok(a) = discovery(s, job, 0, "cam.plan") else { return unavailable() };
+    let Ok(b) = discovery(s, job, 1, "cam.plan") else { return unavailable() };
+    let required_features: Vec<_> = a.features.iter().chain(&b.features).cloned().collect();
+    let reverse = if ops.iter().any(|o| o.setup == 1 && matches!(o.op.as_str(), "trace" | "drill")) {
+        b.top.get_or_init(|| super::cam::plan::operation_area_on(&b.body, job, None, "cam.plan").ok()).as_ref()
+    } else {
+        None
+    };
     let flip_required = required_features.iter().any(|f| f.side == "SideB");
     let required_setups = if flip_required { 2 } else { 1 };
     let unmachined_features: Vec<_> = required_features
@@ -355,17 +453,18 @@ pub(crate) fn report(s: &Session, job: &CamJob, ops: &[CamOperation], verified: 
                 }
                 match f.kind.as_str() {
                     "floor" | "shallow_recess" => {
+                        let side = if o.setup == 0 { &a } else { &b };
                         matches!(o.op.as_str(), "pocket" | "adaptive" | "rest")
                             && o.depth.unwrap_or_default() + EPS >= f.depth_mm
                             && (o.face == Some(f.face as u64)
                                 || o.member_faces.contains(&(f.face as u64))
-                                || o.face.is_none() && pocket_floor(s, job, o, f))
-                            && (!verified || f.kind != "shallow_recess" || floor_covered(s, job, o, f))
+                                || o.face.is_none() && pocket_floor(side, job, o, f))
+                            && (!verified || f.kind != "shallow_recess" || floor_covered(side, job, o, f))
                     }
                     "countersink" | "perimeter_bevel" => {
                         let (z, outer, loops) = if o.setup == 0 {
                             (job.face_z, &job.outer, &job.loops)
-                        } else if let Some(area) = &reverse {
+                        } else if let Some(area) = reverse {
                             (area.z, &area.outer, &area.loops)
                         } else {
                             return false;
@@ -419,5 +518,54 @@ pub(crate) fn report(s: &Session, job: &CamJob, ops: &[CamOperation], verified: 
         unmachined_features,
         part_complete,
         flip_instructions: flip_required.then(|| instructions(job)),
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn wave16_floor_prefilter_matches_all_face_hits() {
+    use serde_json::json;
+
+    // Three floors on one plate. The side slot has a roof, while the
+    // annular pocket has an island directly under its centroid.
+    let mut s = Session::default();
+    for (name, corner, length, width, height) in [
+        ("Plate", [0, 0, 0], 60, 20, 10),
+        ("Open", [5, 5, 6], 10, 10, 5),
+        ("Slot", [25, -1, 4], 10, 16, 4),
+        ("Ring", [45, 5, 5], 10, 10, 6),
+        ("Island", [48, 8, 4], 4, 4, 8),
+    ] {
+        s.execute("solid.box", &json!({
+            "body_name":name, "corner":corner, "length":length, "width":width, "height":height
+        })).unwrap();
+    }
+    for (target, tool) in [("Ring", "Island"), ("Plate", "Open"), ("Plate", "Slot"), ("Plate", "Ring")] {
+        s.execute("solid.combine", &json!({"target":target,"tools":[tool],"operation":"cut"})).unwrap();
+    }
+    s.selection = vec![crate::Sel::Body { name: "Plate".into() }];
+    s.execute("cam.job.create", &json!({"stock":[60,20,10],"face_allowance":0,"tool_diameter":3.175})).unwrap();
+    let job = s.cam.as_ref().unwrap();
+    let model = body_for_setup(&s, job, 0, "cam.plan").unwrap();
+    let body = &model.body;
+    let features = discover(&model, job, 0);
+    let faces = body.faces((body.size() * 2e-3).max(1e-9)).unwrap();
+    let top = faces
+        .iter()
+        .filter(|f| f.plane_normal.is_some_and(|n| n.z > 1. - EPS))
+        .map(|f| f.centroid.z)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let floors: Vec<_> = features.iter().filter(|f| f.kind == "floor").collect();
+    assert_eq!(floors.len(), 3);
+    for (x, higher, covered) in [(10., false, false), (30., true, true), (50., true, false)] {
+        let floor = floors.iter().find(|f| (faces[f.face].centroid.x - x).abs() < EPS).unwrap();
+        let c = faces[floor.face].centroid;
+        let origin = Vec3::new(c.x, c.y, top + 1.);
+        let first = body.fire_ray(origin, Vec3::new(0., 0., -1.)).unwrap().unwrap();
+        assert_eq!(first.point.z > c.z + EPS, higher);
+        let hits = body.face_hits_by_ray([c.x, c.y, top + 1.], [0., 0., -1.]).unwrap();
+        let direct = hits.iter().any(|h| h.face as usize == floor.face) && hits.iter().any(|h| h.point[2] > c.z + EPS);
+        assert_eq!(direct, covered);
+        assert_eq!(floor.side, if direct { "Unreachable" } else { "SideA" });
     }
 }

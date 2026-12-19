@@ -1165,6 +1165,8 @@ pub struct Session {
     /// Pairs `inspect.clearance` measured, by the bodies' geometry where they stood (shared with
     /// scratch copies): a body that did not change or move is not measured again.
     clearance_cache: std::sync::Arc<std::sync::Mutex<cmd::clearance::PairCache>>,
+    /// Flat B-rep features by evaluated world and orientation, shared with scratch copies.
+    cam_access: cmd::cam_access::AccessCache,
     /// The part's own surface as planning reads it, by the design state and the cell it was read
     /// at (shared with scratch copies): a plan measures every one of its rows, and a re-tool
     /// measures the row again, against the same part, and reading it is a tessellation of the
@@ -1781,6 +1783,7 @@ impl Session {
             placement_index_cache: Default::default(),
             dirty_cache: Default::default(),
             clearance_cache: Default::default(),
+            cam_access: Default::default(),
             cam_parts: Default::default(),
             cam_progress: None,
             body_renames: Vec::new(),
@@ -4474,6 +4477,7 @@ impl Session {
             placement_index_cache: Default::default(),
             dirty_cache: Default::default(),
             clearance_cache: self.clearance_cache.clone(),
+            cam_access: self.cam_access.clone(),
             cam_parts: self.cam_parts.clone(),
             cam_progress: self.cam_progress.clone(),
             body_renames: self.body_renames.clone(),

@@ -1396,7 +1396,7 @@ impl SweptCut {
 /// `StockModel::carried_from_rotary`:
 ///   `y_src = y_t * cos_d + (d_t - axis_depth) * sin_d`
 ///   `d_src = axis_depth + (d_t - axis_depth) * cos_d - y_t * sin_d`
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ObliqueCut {
     pub sin_d: f64,
     pub cos_d: f64,
@@ -1406,7 +1406,7 @@ pub struct ObliqueCut {
 
 /// R18-P0-06: Analytical region prism carried from an oblique rotary setup (`A0 <-> A90`, etc.)
 /// into a target setup frame with the exact rotation parameters `(sin_d, cos_d, axis_depth)`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ObliqueRegion {
     pub sin_d: f64,
     pub cos_d: f64,
@@ -1518,7 +1518,7 @@ impl Segment {
 
 /// Sparse conservative overrides. Keep the membership bits with the map, including
 /// across clone, replacement and take. Only values can be borrowed mutably.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct NonDiscIntervals {
     entries: FxHashMap<usize, Vec<(f64, f64)>>,
     present: Vec<u64>,
@@ -1606,7 +1606,7 @@ impl<'a> IntoIterator for &'a NonDiscIntervals {
 }
 
 /// The stock as a height field: the removed depth at each cell, mm below the top of the stock.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Field {
     pub nx: usize,
     pub ny: usize,

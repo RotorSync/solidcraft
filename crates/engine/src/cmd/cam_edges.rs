@@ -99,7 +99,7 @@ impl Rim {
 
 /// Certified arris spans and their actual tip depth below the crest.
 /// Runtime-only. The verifier reconstructs the flank independently of the moves.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DeburrCoverage {
     /// Closed CAD boundary and whether its interior is material.
     pub cad_parent: Option<(Vec<P2>, bool)>,
