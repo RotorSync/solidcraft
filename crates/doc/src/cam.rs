@@ -1872,6 +1872,18 @@ pub struct CamOperation {
     /// which no machine holds. Refused on every other operation kind.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ignore_below: Option<f64>,
+    /// Maximum vertical spacing of intermediate rough3d rest shelves, mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_up_mm: Option<f64>,
+    /// Restrict rough3d to the material left by earlier operations.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rest_3d: bool,
+    /// Ignore 3D stock excess at or below this height in mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residual_tolerance_mm: Option<f64>,
+    /// Recompute the protected shelf mask for this automatic floor clear.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clip_shelves: bool,
 }
 
 /// One piece of a hand-authored path: a straight or a circular arc, in the job's stock frame.

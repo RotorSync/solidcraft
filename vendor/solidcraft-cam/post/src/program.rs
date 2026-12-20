@@ -856,16 +856,25 @@ fn emit_arc(
     })?;
 
     match style.arc_mode {
-        ArcMode::G2G3 => {
-            if !em.arc_to(seg.to, arc.center, arc.clockwise, rate) {
-                return Err(PostError::ArcWithoutStart {
-                    operation: op.id.clone(),
-                });
-            }
-        }
-        ArcMode::Chord => {
+        ArcMode::G2G3 if em.arc_to(seg.to, arc.center, arc.clockwise, rate) => {}
+        // Native preflight failed before emitting anything, so fallback
+        // starts at the original position, even for a split helix.
+        ArcMode::G2G3 | ArcMode::Chord => {
             let end = frame.xy(seg.to);
             let centre = frame.xy([arc.center[0], arc.center[1], 0.0]);
+            if style.arc_mode == ArcMode::G2G3 {
+                let r = (start[0] - centre.0).hypot(start[1] - centre.1);
+                let span = (end.0 - start[0]).hypot(end.1 - start[1]);
+                let cross = (start[0] - centre.0) * (end.1 - centre.1)
+                    - (start[1] - centre.1) * (end.0 - centre.0);
+                // Never shorten a nearly complete turn just because its endpoints coincide.
+                if r <= style.chord_tolerance
+                    || ((1e-9..=0.0016).contains(&span) && cross != 0.0 && (cross < 0.0) == arc.clockwise)
+                {
+                    em.chord_to_work(frame.point(seg.to), rate, settings.plunge, true);
+                    return Ok(());
+                }
+            }
             let chords = arc_chords(
                 (start[0], start[1]),
                 end,
@@ -887,7 +896,7 @@ fn emit_arc(
                 // Z rides linearly along the arc, so a helical arc stays a helix.
                 let t = (k + 1) as f64 / n as f64;
                 let z = start[2] + (z_end - start[2]) * t;
-                em.feed_to_work([*x, *y, z], rate);
+                em.chord_to_work([*x, *y, z], rate, settings.plunge, false);
             }
         }
     }

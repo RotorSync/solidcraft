@@ -8477,6 +8477,29 @@ fn stock_queries_attachment_ex(
                     let x_hi = (rx1 + half_req).min(win_x1);
                     let y_lo = (ry0 - half_req).max(win_y0);
                     let y_hi = (ry1 + half_req).min(win_y1);
+                    // A quarter-turn maps this depth slab to a source Y strip.
+                    // Only subtract a clipped sweep where it can actually touch
+                    // the strip. Otherwise the narrow-slab fallback can carve
+                    // fictitious gaps outside the source pocket. Bound the
+                    // complete entry and tool envelope before any quantization.
+                    if oc.cos_d.abs() < 1e-12 && oc.sin_d.abs() > 0.999999999999 {
+                        let margin = 0.005 + (y_lo.abs().max(y_hi.abs()) + oc.axis_depth.abs() + zb.abs()) * 1e-11;
+                        let ya = (za - oc.axis_depth) * oc.sin_d;
+                        let yb = (zb - oc.axis_depth) * oc.sin_d;
+                        let (sy0, sy1) = (ya.min(yb) - margin, ya.max(yb) + margin);
+                        let (sx0, sx1) = (x_lo - margin, x_hi + margin);
+                        if oc.cut.a[1].min(oc.cut.b[1]) - r_out > sy1
+                            || oc.cut.a[1].max(oc.cut.b[1]) + r_out < sy0
+                            || seg_box_dist(oc.cut.a, oc.cut.b, sx0, sy0, sx1, sy1) > r_out + margin
+                        {
+                            continue;
+                        }
+                        if let Some(cr) = oc.cut.clip_idx.and_then(|ci| field.clip_regions.get(ci))
+                            && crate::cmd::cam_stock::region_strictly_disjoint_from_box_exact(cr, sx0, sy0, sx1, sy1)
+                        {
+                            continue;
+                        }
+                    }
                     if oc.cos_d.abs() <= 1e-6 && oc.sin_d.abs() > 1e-9 && matches!(oc.cut.tip, crate::cmd::cam_field::Tip::Flat) && !oc.cut.is_sloping() {
                         // Exact 90°/270° swept X-projection of `(capsule ∩ clip_reg)` over `y_src ∈ [ys_lo, ys_hi]`!
                         let ysa = (za - oc.axis_depth) * oc.sin_d;
@@ -11562,6 +11585,11 @@ fn stock_queries_attachment_ex(
                         is_eroded || sub_cells.len() >= 2
                     };
                     if significant && sub_anchored == 0 {
+                        if attach_perf {
+                            let k = node_cell[start_u];
+                            solidcraft_geom::note!("[attach-perf] isolated cells={} of {} near x={} y={} depth={}..{} eroded={is_eroded}",
+                                sub_cells.len(), nodes.len(), grid_x(k % nx), grid_y(k / nx), node_lo[start_u], node_hi[start_u]);
+                        }
                         sub_detached = true;
                         break;
                     }
@@ -16638,6 +16666,47 @@ fn rim_run_length(rim: &[P2]) -> f64 {
     (0..n).map(|i| rim[i].dist(rim[(i + 1) % n])).sum()
 }
 
+/// Radius of a coaxial opening proven clear to this depth by one physical sweep.
+/// Raster cells may straddle a wall. A cutter cylinder containing the axis
+/// instead guarantees a full concentric disc, bounded by every clipping edge.
+/// A conservative lower bound is sufficient: never skip work on an uncertain rim.
+pub(crate) fn swept_bore_radius(stock: &StockModel, centre: P2, depth: f64) -> f64 {
+    if !(depth.is_finite() && depth > 0.0 && centre.x.is_finite() && centre.y.is_finite()) {
+        return 0.0;
+    }
+    let field = stock.field();
+    let axis = [centre.x, centre.y];
+    let mut clear = 0.0_f64;
+    for &(xy, radius, lo, hi) in &field.subcell_holes {
+        if lo <= 0.0 && hi >= depth && radius.is_finite() {
+            clear = clear.max(radius - centre.dist(P2::new(xy[0], xy[1])));
+        }
+    }
+    for cut in &field.subcell_capsules {
+        let Some((radius, lo, hi)) = cut.guaranteed_cyl() else { continue };
+        if !(lo <= 0.0 && hi >= depth && radius > clear) {
+            continue;
+        }
+        let mut r = radius - pt_seg_dist_f64(axis, cut.a, cut.b);
+        if r <= clear {
+            continue;
+        }
+        if let Some(ci) = cut.clip_idx {
+            let Some(clip) = field.clip_regions.get(ci) else { continue };
+            if !clip.contains(centre) {
+                continue;
+            }
+            for ring in clip.loops() {
+                for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                    r = r.min(pt_seg_dist_f64(axis, [a.x, a.y], [b.x, b.y]));
+                }
+            }
+        }
+        clear = clear.max(r);
+    }
+    clear
+}
+
 /// **The stock a setup starts from**, read from the job's own sequence.
 ///
 /// Setup A starts on the blank. A later setup starts on the block the setup before it left,
@@ -16671,6 +16740,46 @@ pub(crate) fn replay_rotary_prefix_checked(
     (out, detached_by)
 }
 
+/// Prove attachment once in the first setup's frame, including every
+/// recorded cut. The proof belongs to this stock prefix only. Repeating
+/// the 3D erosion in another frame can split a narrow surviving rib.
+/// Perimeter and tab checks still need each contour's own cutting frame.
+pub(crate) fn rotary_followup_block(
+    job: &CamJob,
+    cuts: &[Option<StockModel>],
+    contours: &[Vec<(solidcraft_doc::cam::CamOperation, Operation)>],
+    after: &str,
+    attachment: impl FnOnce(u8, &StockModel) -> Attachment,
+) -> Option<String> {
+    let project = |slot: usize| {
+        let prior: Vec<_> = cuts.iter().enumerate()
+            .filter(|(i, _)| *i != slot)
+            .filter_map(|(i, st)| st.as_ref().map(|st| (job.setup.index_of(i), st.field().clone())))
+            .collect();
+        let setup = u8::try_from(slot).unwrap_or(u8::MAX);
+        let mut projected = StockModel::carried_from_rotary(job, &prior, job.setup.index_of(slot), setup);
+        if let Some(Some(own)) = cuts.get(slot) {
+            projected.merge_cuts_from(own.field());
+        }
+        projected
+    };
+    let reference = project(0);
+    let certificate = attachment(0, &reference);
+    let check = |slot: usize, stock: &StockModel| {
+        certificate.followup_block(after, || {
+            any_active_contour_detached_ex(&contours[slot], stock, job.stock_envelope()[2], job.face_z, true, true)
+        }).map(|reason| format!("{reason} (checked in {})", super::view::setup_name(job, slot)))
+    };
+    // A detached or indeterminate reference always blocks, even without
+    // an active contour. Only a positive proof reaches the other frames.
+    if let Some(reason) = check(0, &reference) {
+        return Some(reason);
+    }
+    contours.iter().enumerate().skip(1)
+        .filter(|(_, active)| !active.is_empty())
+        .find_map(|(slot, _)| check(slot, &project(slot)))
+}
+
 /// Record each index's cuts in its own frame, before projection. A whole-job check can
 /// reuse these fields for each successive prefix without replaying the earlier toolpaths.
 pub(super) fn replay_rotary_cuts_checked(
@@ -16688,7 +16797,6 @@ pub(super) fn replay_rotary_cuts_checked(
     let mut active_contours: Vec<Vec<(solidcraft_doc::cam::CamOperation, Operation)>> = vec![Vec::new(); n_setups];
     let mut detached_by: Option<String> = None;
     let mut interval_cache = RotaryIntervalCache::new(n_setups);
-    let blank_z = env[2];
     let op_map: std::collections::HashMap<&str, &Operation> = job
         .operations
         .iter()
@@ -16696,7 +16804,6 @@ pub(super) fn replay_rotary_cuts_checked(
         .collect();
     let exec_order = execution_order(prefix);
     let mut applied_specs: Vec<(usize, Option<super::face::FaceArea>)> = Vec::with_capacity(exec_order.len());
-    let mut max_applied_slot: usize = 0;
 
     for spec_idx in exec_order {
         let spec = &prefix[spec_idx];
@@ -16731,59 +16838,27 @@ pub(super) fn replay_rotary_cuts_checked(
         {
             active_contours[slot].push((spec.clone(), op_built.clone()));
         }
-        max_applied_slot = max_applied_slot.max(slot);
         applied_specs.push((spec_idx, area));
     }
 
     // Exact material-removal monotonicity fast-path: cutting operations only shrink stock
     // (`S_1 ⊇ S_2 ⊇ ... ⊇ S_K`) and grow `active_contours`. If the final prefix state `S_K`
-    // is `Attachment::Held` across `0..=max_applied_slot`, NO earlier prefix can be detached!
+    // is held in the reference frame and all active contours pass, the prefix can proceed.
     // Only when `S_K` fails do we replay sequentially (reusing `interval_cache`) to attribute
     // the exact first offending `spec.id` (turns O(N^2) prefix verification into O(1) on valid jobs!).
     if check_release && !applied_specs.is_empty() {
         let check_slots = |cuts: &[Option<StockModel>],
                            contours: &[Vec<(solidcraft_doc::cam::CamOperation, Operation)>],
-                           top_slot: usize,
                            spec_id: &str,
                            cache: &mut RotaryIntervalCache|
          -> Option<String> {
-            let mut certified_held = false;
-            for check_slot in 0..=top_slot {
-                if certified_held && contours[check_slot].is_empty() {
-                    continue;
-                }
-                let prior: Vec<(f64, crate::cmd::cam_field::Field)> = (0..n_setups)
-                    .filter(|&i| i != check_slot)
-                    .filter_map(|i| cuts[i].as_ref().map(|st| (job.setup.index_of(i), st.field().clone())))
-                    .collect();
-                let check_setup = u8::try_from(check_slot).unwrap_or(u8::MAX);
-                let mut projected = StockModel::carried_from_rotary(
-                    job,
-                    &prior,
-                    job.setup.index_of(check_slot),
-                    check_setup,
-                );
-                if let Some(self_cuts) = cuts[check_slot].as_ref() {
-                    projected.merge_cuts_from(self_cuts.field());
-                }
-                if !certified_held {
-                    match job_stock_attachment_cached(s, job, check_setup, &projected, Some(cache)) {
-                        Attachment::Held => certified_held = true,
-                        Attachment::Detached => return Some(spec_id.to_string()),
-                        Attachment::Indeterminate(why) => {
-                            return Some(format!("{spec_id} (attachment indeterminate: {why})"));
-                        }
-                    }
-                }
-                if any_active_contour_detached_ex(&contours[check_slot], &projected, blank_z, job.face_z, true, true).is_some() {
-                    return Some(spec_id.to_string());
-                }
-            }
-            None
+            rotary_followup_block(job, cuts, contours, spec_id, |setup, stock| {
+                job_stock_attachment_cached(s, job, setup, stock, Some(cache))
+            })
         };
 
         let last_id = prefix[applied_specs.last().unwrap().0].id.as_str();
-        if let Some(final_err) = check_slots(&rotary_cuts, &active_contours, max_applied_slot, last_id, &mut interval_cache) {
+        if let Some(final_err) = check_slots(&rotary_cuts, &active_contours, last_id, &mut interval_cache) {
             if applied_specs.len() == 1 {
                 detached_by = Some(final_err);
             } else {
@@ -16802,7 +16877,7 @@ pub(super) fn replay_rotary_cuts_checked(
                     {
                         step_contours[slot].push((spec.clone(), op_built.clone()));
                     }
-                    if let Some(err) = check_slots(&step_cuts, &step_contours, slot, &spec.id, &mut interval_cache) {
+                    if let Some(err) = check_slots(&step_cuts, &step_contours, &spec.id, &mut interval_cache) {
                         detached_by = Some(err);
                         break;
                     }
@@ -17470,80 +17545,34 @@ fn plan_setup_over_excluding_inner(
             }
             if let Some(Some(stock)) = stocks.get_mut(slot) {
                 take_material(stock, &job, spec, placement, area.as_ref(), &op.segments);
-                if check_now {
-                    let att_here = if !job.is_rotary() && slot == 0 {
+                if check_now && !job.is_rotary() {
+                    let att_here = if slot == 0 {
                         stock_part_attachment_inner(stock, &job.region, false, false, false, Some(flat_cache), true).0
-                    } else if job.is_rotary() && slot > 0 && rotary_cuts[0].is_some() {
-                        let prior0: Vec<(f64, crate::cmd::cam_field::Field)> = (1..job.setup.setup_count())
-                            .filter_map(|i| rotary_cuts[i].as_ref().map(|st| (job.setup.index_of(i), st.field().clone())))
-                            .collect();
-                        let mut proj0 = StockModel::carried_from_rotary(&job, &prior0, job.setup.index_of(0), 0);
-                        if let Some(self0) = rotary_cuts[0].as_ref() {
-                            proj0.merge_cuts_from(self0.field());
-                        }
-                        job_stock_attachment_cached(s, &job, 0, &proj0, Some(&mut rotary_interval_cache))
                     } else {
-                        job_stock_attachment_cached(
-                            s,
-                            &job,
-                            spec.setup,
-                            stock,
-                            job.is_rotary().then_some(&mut rotary_interval_cache),
-                        )
+                        job_stock_attachment_cached(s, &job, spec.setup, stock, None)
                     };
                     if let Some(tag) = att_here.followup_block(&spec.id, || {
                         let contours = &active_contours[slot];
-                        let skip = job.is_rotary() || contours.iter().all(|(c, _)| c.region.as_ref().is_some_and(|r| r.silhouette));
-                        active_contour_release(contours, stock, blank_z, job.face_z, job.is_rotary(), skip, (!job.is_rotary() && slot == 0).then_some(&mut *flat_cache))
+                        let skip = contours.iter().all(|(c, _)| c.region.as_ref().is_some_and(|r| r.silhouette));
+                        active_contour_release(contours, stock, blank_z, job.face_z, false, skip, (slot == 0).then_some(&mut *flat_cache))
                     }) {
                         if defer_attach && skipped_any_attach {
                             return Err(PlanWalkErr::RetryExact);
                         }
-                        if job.is_rotary() {
-                            rotary_detached_by = Some(tag);
-                        } else {
-                            detached_by[slot] = Some(tag);
-                        }
+                        detached_by[slot] = Some(tag);
                     }
                 }
             }
             if job.is_rotary() {
-                if check_now && rotary_detached_by.is_none() {
-                    let check_slots: Vec<usize> = if defer_attach {
-                        (0..job.setup.setup_count())
-                            .filter(|&i| i != slot && rotary_cuts[i].is_some())
-                            .collect()
-                    } else {
-                        (0..slot).collect()
-                    };
-                    for check_slot in check_slots {
-                        if active_contours[check_slot].is_empty() {
-                            continue;
-                        }
-                        let prior: Vec<(f64, crate::cmd::cam_field::Field)> = (0..job.setup.setup_count())
-                            .filter(|&i| i != check_slot)
-                            .filter_map(|i| rotary_cuts[i].as_ref().map(|st| (job.setup.index_of(i), st.field().clone())))
-                            .collect();
-                        let check_setup = u8::try_from(check_slot).unwrap_or(u8::MAX);
-                        let mut proj = StockModel::carried_from_rotary(
-                            &job,
-                            &prior,
-                            job.setup.index_of(check_slot),
-                            check_setup,
-                        );
-                        if let Some(self_cuts) = rotary_cuts[check_slot].as_ref() {
-                            proj.merge_cuts_from(self_cuts.field());
-                        }
-                        if let Some(tag) = Attachment::Held.followup_block(&spec.id, || {
-                            any_active_contour_detached_ex(&active_contours[check_slot], &proj, blank_z, job.face_z, true, true)
-                        }) {
-                            if defer_attach && skipped_any_attach {
-                                return Err(PlanWalkErr::RetryExact);
-                            }
-                            rotary_detached_by = Some(tag);
-                            break;
-                        }
+                if check_now && rotary_detached_by.is_none()
+                    && let Some(tag) = rotary_followup_block(&job, &rotary_cuts, &active_contours, &spec.id, |setup, stock| {
+                        job_stock_attachment_cached(s, &job, setup, stock, Some(&mut rotary_interval_cache))
+                    })
+                {
+                    if defer_attach && skipped_any_attach {
+                        return Err(PlanWalkErr::RetryExact);
                     }
+                    rotary_detached_by = Some(tag);
                 }
                 for (other, entry) in stocks.iter_mut().enumerate() {
                     if other != slot {
@@ -17639,80 +17668,34 @@ fn plan_setup_over_excluding_inner(
         }
         if let Some(Some(stock)) = stocks.get_mut(slot) {
             take_material(stock, &job, spec, &placement, area.as_ref(), &operation.segments);
-            if check_now {
-                let att_here = if !job.is_rotary() && slot == 0 {
+            if check_now && !job.is_rotary() {
+                let att_here = if slot == 0 {
                     stock_part_attachment_inner(stock, &job.region, false, false, false, Some(flat_cache), true).0
-                } else if job.is_rotary() && slot > 0 && rotary_cuts[0].is_some() {
-                    let prior0: Vec<(f64, crate::cmd::cam_field::Field)> = (1..job.setup.setup_count())
-                        .filter_map(|i| rotary_cuts[i].as_ref().map(|st| (job.setup.index_of(i), st.field().clone())))
-                        .collect();
-                    let mut proj0 = StockModel::carried_from_rotary(&job, &prior0, job.setup.index_of(0), 0);
-                    if let Some(self0) = rotary_cuts[0].as_ref() {
-                        proj0.merge_cuts_from(self0.field());
-                    }
-                    job_stock_attachment_cached(s, &job, 0, &proj0, Some(&mut rotary_interval_cache))
                 } else {
-                    job_stock_attachment_cached(
-                        s,
-                        &job,
-                        spec.setup,
-                        stock,
-                        job.is_rotary().then_some(&mut rotary_interval_cache),
-                    )
+                    job_stock_attachment_cached(s, &job, spec.setup, stock, None)
                 };
                 if let Some(tag) = att_here.followup_block(&spec.id, || {
                     let contours = &active_contours[slot];
-                    let skip = job.is_rotary() || contours.iter().all(|(c, _)| c.region.as_ref().is_some_and(|r| r.silhouette));
-                    active_contour_release(contours, stock, blank_z, job.face_z, job.is_rotary(), skip, (!job.is_rotary() && slot == 0).then_some(&mut *flat_cache))
+                    let skip = contours.iter().all(|(c, _)| c.region.as_ref().is_some_and(|r| r.silhouette));
+                    active_contour_release(contours, stock, blank_z, job.face_z, false, skip, (slot == 0).then_some(&mut *flat_cache))
                 }) {
                     if defer_attach && skipped_any_attach {
                         return Err(PlanWalkErr::RetryExact);
                     }
-                    if job.is_rotary() {
-                        rotary_detached_by = Some(tag);
-                    } else {
-                        detached_by[slot] = Some(tag);
-                    }
+                    detached_by[slot] = Some(tag);
                 }
             }
         }
         if job.is_rotary() {
-            if check_now && rotary_detached_by.is_none() {
-                let check_slots: Vec<usize> = if defer_attach {
-                    (0..job.setup.setup_count())
-                        .filter(|&i| i != slot && rotary_cuts[i].is_some())
-                        .collect()
-                } else {
-                    (0..slot).collect()
-                };
-                for check_slot in check_slots {
-                    if active_contours[check_slot].is_empty() {
-                        continue;
-                    }
-                    let prior: Vec<(f64, crate::cmd::cam_field::Field)> = (0..job.setup.setup_count())
-                        .filter(|&i| i != check_slot)
-                        .filter_map(|i| rotary_cuts[i].as_ref().map(|st| (job.setup.index_of(i), st.field().clone())))
-                        .collect();
-                    let check_setup = u8::try_from(check_slot).unwrap_or(u8::MAX);
-                    let mut proj = StockModel::carried_from_rotary(
-                        &job,
-                        &prior,
-                        job.setup.index_of(check_slot),
-                        check_setup,
-                    );
-                    if let Some(self_cuts) = rotary_cuts[check_slot].as_ref() {
-                        proj.merge_cuts_from(self_cuts.field());
-                    }
-                    if let Some(tag) = Attachment::Held.followup_block(&spec.id, || {
-                        any_active_contour_detached_ex(&active_contours[check_slot], &proj, blank_z, job.face_z, true, true)
-                    }) {
-                        if defer_attach && skipped_any_attach {
-                            return Err(PlanWalkErr::RetryExact);
-                        }
-                        rotary_detached_by = Some(tag);
-                        break;
-                    }
+            if check_now && rotary_detached_by.is_none()
+                && let Some(tag) = rotary_followup_block(&job, &rotary_cuts, &active_contours, &spec.id, |setup, stock| {
+                    job_stock_attachment_cached(s, &job, setup, stock, Some(&mut rotary_interval_cache))
+                })
+            {
+                if defer_attach && skipped_any_attach {
+                    return Err(PlanWalkErr::RetryExact);
                 }
+                rotary_detached_by = Some(tag);
             }
             for (other, entry) in stocks.iter_mut().enumerate() {
                 if other != slot {

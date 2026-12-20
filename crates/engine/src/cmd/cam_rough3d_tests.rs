@@ -255,3 +255,32 @@ fn a_rough3d_pass_refuses_a_region_and_a_full_width_bite_by_name() {
     let said = full.expect_err("a full-width bite is not a roughing pass").to_string();
     assert!(said.contains("4") && said.contains("3.175"), "the cutter's own size is not named: {said}");
 }
+
+#[test]
+fn wave17_rough3d_controls_round_trip_and_verify_on_live_stock() {
+    let mut s = relief();
+    job(&mut s);
+    let original = solidcraft_doc::cam::CamOperation::default();
+    let old = serde_json::to_value(&original).unwrap();
+    for key in ["step_up_mm", "rest_3d", "residual_tolerance_mm", "clip_shelves"] {
+        assert!(old.get(key).is_none());
+    }
+    let mut op = json!({
+        "op": "rough3d", "id": "shelves", "depth": 8., "tool": 1, "cell": 0.15,
+        "stock_to_leave": 0.2, "stepdown": 2., "rest_3d": true,
+        "step_up_mm": -1., "residual_tolerance_mm": 0.02
+    });
+    assert!(s.execute("cam.toolpath.add", &op).is_err());
+    op["step_up_mm"] = json!(1.);
+    run(&mut s, "cam.toolpath.add", op);
+    let view = run(&mut s, "cam.job", json!({}));
+    let row = &view["job"]["operations"][0];
+    assert_eq!(row["rest_3d"], true);
+    assert_eq!(row["step_up_mm"], 1.);
+    assert_eq!(row["residual_tolerance_mm"], 0.02);
+    assert!(notes_of(&view, "shelves").contains("ascending intermediate"));
+    let check = run(&mut s, "cam.verify", json!({}));
+    for key in ["gouge_moves", "clearance_moves", "fixture_moves", "obstacle_moves"] {
+        assert_eq!(check["checked"][key], 0, "{key}");
+    }
+}

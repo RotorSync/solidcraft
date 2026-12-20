@@ -681,10 +681,72 @@ pub(crate) fn union_floors(mut floors: Vec<(usize, Region)>, links: &StepLinks) 
                 .ok_or_else(|| "the floor union crosses material outside the member faces".to_string())?;
         }
     }
-    if !super::job::try_split_region_components(&region).is_ok_and(|parts| parts.len() == 1) {
-        return Err("the floor union is disconnected".to_string());
+    // Keep the entire member list on the row. Clipper can return multiple
+    // exteriors even for a connected seam graph. Validate each separately,
+    // without drawing a connecting edge or filling a hole.
+    let pieces = floor_components(&region)?;
+    if pieces.iter().any(|piece| !super::job::poly_covered_by_union_f64(piece, &joined)) {
+        return Err("a floor component extends outside its member faces".into());
     }
     Ok(region)
+}
+
+pub(crate) fn floor_components(region: &Region) -> std::result::Result<Vec<Region>, String> {
+    let pieces = super::job::try_split_region_components(region).map_err(|_| "orphaned hole in floor")?;
+    if pieces.is_empty()
+        || pieces.iter().any(|p| !p.area().is_finite() || p.area() <= 0.)
+        || pieces.iter().map(|p| p.loops().len()).sum::<usize>() != region.loops().len()
+        || (pieces.iter().map(Region::area).sum::<f64>() - region.area()).abs() > 1e-9 * region.area().abs().max(1.)
+    {
+        return Err("invalid floor component topology".into());
+    }
+    Ok(pieces)
+}
+
+fn shelf_clearance(region: &Region, raised: &Region, cell: f64, cutter: f64, shank: f64) -> std::result::Result<Region, String> {
+    // The pocket offsets its own boundary by the cutter radius. Reserve
+    // only the additional shank envelope and raster uncertainty here.
+    let pad = (shank - cutter).max(0.) + cam_core::ops::SHANK_CLEARANCE_MM + cell;
+    let protected = raised.try_inflate(pad).map_err(|e| e.to_string())?;
+    if protected.is_empty() {
+        return Err("could not establish the protected shelf".into());
+    }
+    let kept = region.difference_unsimplified(&protected).map_err(|e| e.to_string())?;
+    floor_components(&kept)?;
+    Ok(kept)
+}
+
+#[cfg(test)]
+mod floor_tests {
+    use super::*;
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> Region {
+        Region::rect(cam_core::geom::Bounds::new(P2::new(x, y), P2::new(x + w, y + h)))
+    }
+
+    #[test]
+    fn wave17_disconnected_floor_preserves_holes_and_rejects_unlinked_members() {
+        let a = rect(0., 0., 10., 10.).difference(&rect(4., 4., 2., 2.)).unwrap();
+        let b = rect(12., 0., 10., 10.);
+        let both = a.union(&b).unwrap();
+        let links = StepLinks::default();
+        let floor = union_floors(vec![(375, both)], &links).unwrap();
+        let parts = floor_components(&floor).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts.iter().map(Region::area).sum::<f64>(), 196.);
+        assert!(parts.iter().all(|p| !p.contains(P2::new(5., 5.)) && !p.contains(P2::new(11., 5.))));
+        assert!(union_floors(vec![(1, a), (2, b)], &links).is_err());
+        assert!(floor_components(&Region::empty()).is_err());
+    }
+
+    #[test]
+    fn wave17_shelf_splits_accessible_cutter_centres() {
+        let shelf = rect(9., -1., 2., 12.);
+        let room = shelf_clearance(&rect(0., 0., 20., 10.), &shelf, 0.15, 1., 1.6).unwrap();
+        let centres = room.erode(1.);
+        assert_eq!(floor_components(&centres).unwrap().len(), 2);
+        assert!(centres.contains(P2::new(5., 5.)) && centres.contains(P2::new(15., 5.)));
+        assert!(centres.inflate(1.6).intersection(&shelf).unwrap().is_empty());
+    }
 }
 
 /// **What a level row really clears, and which reading produced it.**
@@ -6199,6 +6261,16 @@ pub(crate) fn plan_or_empty_rest(
         return Err(bad(cmd, "corner_feed needs a pocket, adaptive, rest or contour"));
     }
     use cam_core::ops::finish::ParallelMode;
+    if (spec.step_up_mm.is_some() || spec.rest_3d || spec.residual_tolerance_mm.is_some()) && op != "rough3d"
+        && !(op == "parallel" && spec.rest_3d && spec.step_up_mm.is_none())
+    {
+        return Err(bad(cmd, "3D rest controls require rough3d or a parallel rest finish, step_up_mm requires rough3d"));
+    }
+    if spec.step_up_mm.is_some_and(|v| !v.is_finite() || v < 0.001)
+        || spec.residual_tolerance_mm.is_some_and(|v| !v.is_finite() || v < 0.0)
+    {
+        return Err(bad(cmd, "step_up_mm must be at least 0.001 mm and residual_tolerance_mm must be nonnegative"));
+    }
     let parallel = match spec.parallel_mode.as_deref() {
         None => None,
         Some("one_way_climb") if op == "parallel" => Some(ParallelMode::OneWayClimb),
@@ -6878,6 +6950,7 @@ pub(crate) fn plan_or_empty_rest(
             // interior, and where nothing of it remains inside — a plain mouth, a flat pocket floor
             // — leave the boundary exactly as it was planned.
             let stepped = match standing_above(job.stock.size, region, p, -floor) {
+                Some(stand) if spec.clip_shelves => Some(stand),
                 Some(stand) => {
                     let cell = p.cell_mm.max(1e-3);
                     // A raster cell whose centre sits inside `region` near a wall has a square
@@ -6903,6 +6976,9 @@ pub(crate) fn plan_or_empty_rest(
                 None => None,
             };
             let kept = match &stepped {
+                Some(stand) if spec.clip_shelves => shelf_clearance(
+                    region, &stand.bare, p.cell_mm, job_tool.tool.radius(), job_tool.shank * 0.5,
+                ).map_err(|why| bad(cmd, why))?,
                 Some(stand) => region.difference(&stand.bare).map_err(|e| {
                     bad(
                         cmd,
@@ -6973,7 +7049,7 @@ pub(crate) fn plan_or_empty_rest(
             // row's own region, so a grown ring is a refusal). Growth is the level clear's privilege;
             // a named row keeps the ground it declared and the plan's `skipped` entry names what it
             // leaves.
-            if !named && spec.member_faces.is_empty() {
+            if !named && spec.member_faces.is_empty() && !spec.clip_shelves {
                 let mut room = kept.clone();
                 let mut extended = false;
                 if let Some(over) = level_open_overhang(job.stock.size, &kept, p, -floor, radius) {
@@ -7013,13 +7089,13 @@ pub(crate) fn plan_or_empty_rest(
             // air beside it, and a row that declared its region may not be planned outside it (the
             // check below would refuse the row): a row whose own ground cannot hold the cutter is
             // planned as it stands, and the note says so.
-            let room = if named || !spec.member_faces.is_empty() {
+            let room = if named || !spec.member_faces.is_empty() || spec.clip_shelves {
                 None
             } else {
                 level_apron_dist(job.stock.size, region, p, -floor, job_tool.tool.diameter + p.cell_mm.max(1e-3))
                     .and_then(|a| if has_step { a.difference(&stand.bare).ok() } else { Some(a) })
             };
-            if !spec.member_faces.is_empty() {
+            if !spec.member_faces.is_empty() || spec.clip_shelves {
                 return Err(bad(cmd, format!("no room for this cutter on stepped level `{id}`")));
             }
             match room {
@@ -7329,7 +7405,40 @@ pub(crate) fn plan_or_empty_rest(
                     }
                     Ok(hit.core.clone())
                 } else {
-                    let planned = cam_core::ops::pocket::plan(&req);
+                    let components = if spec.clip_shelves || !spec.member_faces.is_empty() {
+                        floor_components(region).map_err(|why| bad(cmd, why))?
+                    } else {
+                        Vec::new()
+                    };
+                    let planned = if components.len() < 2 {
+                        cam_core::ops::pocket::plan(&req)
+                    } else {
+                        // Each piece needs its own entry and retract. A level mask
+                        // for the unsplit region could lead a piece into its neighbour.
+                        let mut combined: Option<Operation> = None;
+                        for piece in &components {
+                            if piece.erode(job_tool.tool.radius() + stock_to_leave).is_empty() {
+                                continue;
+                            }
+                            let mut local = req.clone();
+                            local.region = piece;
+                            local.level_regions.clear();
+                            local.open_edges.clear();
+                            let path = cam_core::ops::pocket::plan(&local).map_err(|e| bad(cmd, e.to_string()))?;
+                            if let Some(first) = &mut combined {
+                                if let (Some(a), Some(b)) = (&mut first.direction, &path.direction) {
+                                    let offset = first.segments.iter().filter(|s| s.is_cut()).count();
+                                    a.absorb(b);
+                                    a.non_wall_cuts.extend(b.non_wall_cuts.iter().map(|n| n + offset));
+                                }
+                                first.entries.extend(path.entries);
+                                first.segments.extend(path.segments);
+                            } else {
+                                combined = Some(path);
+                            }
+                        }
+                        Ok(combined.ok_or_else(|| bad(cmd, "no accessible floor component"))?)
+                    };
                     if context.capture && let Ok(path) = &planned {
                         context.measured = Some((PocketKey::of(&req), path.clone()));
                     }
@@ -7791,6 +7900,41 @@ pub(crate) fn plan_or_empty_rest(
                 // plan yet; it is stated here rather than silently defaulted at the cutter.
                 req.angle_deg = 0.0;
                 req.parallel_mode = parallel;
+                let residual;
+                if op == "parallel" && spec.rest_3d {
+                    let model = stock.ok_or_else(|| bad(cmd, "a parallel rest finish needs in-process stock"))?;
+                    let tolerance = spec.residual_tolerance_mm.unwrap_or(crate::cmd::cam_coverage::RESIDUAL_TOL_MM);
+                    residual = cam_core::surface::HeightMap::from_fn(bounds, cell, |x, y| {
+                        if crate::cmd::cam_plan::sloped_residual(surface, model, x, y, floor, tolerance) {
+                            model.surface_at(x, y)
+                        } else {
+                            f64::NEG_INFINITY
+                        }
+                    });
+                    // Run along the gentler axis to give a ramp room on
+                    // narrow, steep bands. Never change a manual raster.
+                    if !cam_core::ops::allows_plunge(&job.material) {
+                        let (nx, ny) = residual.size();
+                        let (mut dx, mut dy) = (0., 0.);
+                        for j in 0..ny {
+                            for i in 0..nx {
+                                if residual.cell_top(i as isize, j as isize).is_finite() {
+                                    let p = residual.cell_centre(i, j);
+                                    if let Some((gx, gy)) = map.gradient_at(p.x, p.y)
+                                        && gx.is_finite() && gy.is_finite()
+                                    {
+                                        dx += gx.abs();
+                                        dy += gy.abs();
+                                    }
+                                }
+                            }
+                        }
+                        if dx > dy {
+                            req.angle_deg = 90.;
+                        }
+                    }
+                    req.parallel_stock = Some(&residual);
+                }
                 if !cam_core::ops::allows_plunge(&job.material) {
                     req.parallel_ramp_deg = Some(ramp_angle);
                 }
@@ -7833,6 +7977,15 @@ pub(crate) fn plan_or_empty_rest(
                     // under a Ø3.175 cutter that was asked for two). A pass that states none keeps
                     // `Rough3DRequest`'s own rule: the crate's, decided once in `cam-core`.
                     req.axial_depth = spec.cut.stepdown;
+                    req.step_up_mm = spec.step_up_mm;
+                    req.residual_tolerance_mm = spec.residual_tolerance_mm;
+                    let starting = if spec.rest_3d {
+                        let model = stock.ok_or_else(|| bad(cmd, "rest_3d requires in-process stock"))?;
+                        Some(cam_core::surface::HeightMap::from_fn(bounds, cell, |x, y| model.surface_at(x, y)))
+                    } else {
+                        None
+                    };
+                    req.starting_stock = starting.as_ref();
                     req.material = job.material.clone();
                     req.arcs = true;
                     req.policy = policy;
@@ -7850,8 +8003,11 @@ pub(crate) fn plan_or_empty_rest(
                         );
                         notes.push(format!(
                             "`{id}` is a level-set roughing pass: {} level(s) stepped down the part's own surface at a {:.3} mm cell from z = {:.3} to z = {:.3} mm, {:.1} mm of cut, and the machine takes {} for it",
-                            said.levels, said.cell, 0.0, said.deepest, said.cut_len, clock.clock()
+                            said.levels - said.step_up_levels, said.cell, 0.0, said.deepest, said.cut_len, clock.clock()
                         ));
+                        if spec.step_up_mm.is_some() {
+                            notes.push(format!("{} ascending intermediate rest shelves cut from remaining stock", said.step_up_levels));
+                        }
                         // What the pass leaves standing: the allowance it was asked to leave, and
                         // the material its cutter cannot enter at all. A finishing pass with a
                         // smaller cutter is what takes that, and the operator should hear it now.
@@ -8560,6 +8716,12 @@ pub(crate) fn plan_or_empty_rest(
     match planned {
         Ok(operation) => {
             let mut operation = operation;
+            if spec.clip_shelves {
+                let target = part.ok_or_else(|| bad(cmd, "protected pocket requires a surface map"))?;
+                if let Some(hit) = contour_crosses_a_step(&operation, job_tool, target, job_tool.tool.radius()) {
+                    return Err(bad(cmd, format!("protected pocket still crosses a step by {:.3} mm", hit.into)));
+                }
+            }
             // Use the same published vertical rate ceiling as verification.
             // All consumers must see the capped feed, including readback.
             if let Some(max) = job.machine.feeds.max_feed_z.or(Some(job.machine.feeds.max_feed_xy)).filter(|m| m.is_finite() && *m > 0.) {

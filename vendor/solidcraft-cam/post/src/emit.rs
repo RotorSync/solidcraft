@@ -237,7 +237,7 @@ pub fn arc_chords(
     let a0 = (start.1 - center.1).atan2(start.0 - center.0);
     let a1 = (end.1 - center.1).atan2(end.0 - center.0);
     let mut sweep = a1 - a0;
-    let is_full_circle = ((end.0 - start.0).powi(2) + (end.1 - start.1).powi(2)).sqrt() < 1e-6;
+    let is_full_circle = ((end.0 - start.0).powi(2) + (end.1 - start.1).powi(2)).sqrt() < 1e-9;
     if is_full_circle {
         sweep = if clockwise {
             -2.0 * std::f64::consts::PI
@@ -292,6 +292,10 @@ pub struct Emitter {
     out: Vec<String>,
     frame: Frame,
     cur: Option<Pos>,
+    // Last XY values actually written, before formatting. A sub-epsilon move
+    // updates cur but may omit an axis even across a rounding boundary.
+    written_xy: [f64; 2],
+    written_z: f64,
     rate: Option<f64>,
     safe_z: f64,
     /// Air cut: every **Z word written** is this much higher than the document commands, mm.
@@ -316,6 +320,8 @@ impl Emitter {
             out: Vec::new(),
             frame,
             cur: None,
+            written_xy: [0.0; 2],
+            written_z: 0.0,
             rate: None,
             // `safe_z` arrives as a height above the top of the blank, the way every clearance
             // number in a job is stated; the emitter compares it with the work-frame Z words it
@@ -448,12 +454,21 @@ impl Emitter {
     fn set_pos(&mut self, x: Option<f64>, y: Option<f64>, z: Option<f64>) {
         let mut p = self.cur.unwrap_or_default();
         if let Some(v) = x {
+            if p.x.is_none_or(|o| (o - v).abs() > AXIS_EPS) {
+                self.written_xy[0] = v;
+            }
             p.x = Some(v);
         }
         if let Some(v) = y {
+            if p.y.is_none_or(|o| (o - v).abs() > AXIS_EPS) {
+                self.written_xy[1] = v;
+            }
             p.y = Some(v);
         }
         if let Some(v) = z {
+            if p.z.is_none_or(|o| (o - v).abs() > AXIS_EPS) {
+                self.written_z = v;
+            }
             p.z = Some(v);
         }
         self.cur = Some(p);
@@ -538,28 +553,94 @@ impl Emitter {
         }
     }
 
+    /// Once an arc is linearised, each chord is a G1. Limit its vertical
+    /// component using the actual rounded words, including omitted axes.
+    pub(crate) fn chord_to_work(
+        &mut self,
+        to: [f64; 3],
+        nominal: f64,
+        plunge: Option<f64>,
+        explicit_xy: bool,
+    ) {
+        let mut rate = nominal;
+        if let (Some(from), Some(limit)) = (self.position(), plunge.filter(|p| p.is_finite() && *p > 0.0)) {
+            if to[2] < from[2] - AXIS_EPS {
+                let round = |v| coord(v).parse::<f64>().unwrap_or(v);
+                let drop = round(self.written_z) - round(to[2]);
+                if drop > 0.0 {
+                    let delta = |i: usize| {
+                        if explicit_xy || (from[i] - to[i]).abs() > AXIS_EPS {
+                            round(to[i]) - round(self.written_xy[i])
+                        } else {
+                            0.0
+                        }
+                    };
+                    rate = nominal.min(limit * delta(0).hypot(delta(1)).hypot(drop) / drop);
+                }
+            }
+        }
+        // Preserve an explicit endpoint even for a collapsed single chord.
+        if explicit_xy {
+            if let Some(p) = &mut self.cur {
+                p.x = None;
+                p.y = None;
+            }
+        }
+        self.feed_to_work(to, rate);
+    }
+
     /// A real `G2`/`G3` with `I`/`J` offsets measured from the arc's start.
     ///
     /// `center` is a **stock-frame** XY, like every other coordinate in the document.
-    /// Returns `false` when the arc's start is not known, which the caller reports as an
-    /// error rather than guessing.
+    /// Preflight the entire turn before writing either half. Returns false
+    /// without advancing modal state if a native block cannot represent it.
     pub fn arc_to(&mut self, to: [f64; 3], center: [f64; 2], clockwise: bool, rate: f64) -> bool {
         let Some(start) = self.position() else {
             return false;
         };
-        let t = self.frame.point(to);
+        let end = self.frame.point(to);
         let (cx, cy) = self.frame.xy([center[0], center[1], 0.0]);
-        let i = cx - start[0];
-        let j = cy - start[1];
-        let words = self.axis_words(Some(t[0]), Some(t[1]), Some(t[2]));
-        let g = if clockwise { "G2" } else { "G3" };
-        let mut block = format!("{g}{words} I{} J{}", coord(i), coord(j));
-        if self.rate.is_none_or(|r| (r - rate).abs() > RATE_EPS) {
-            let _ = write!(block, " F{}", feed(rate));
+        let full = (end[0] - start[0]).hypot(end[1] - start[1]) < 1e-9;
+        let opposite = [2.0 * cx - start[0], 2.0 * cy - start[1], (start[2] + end[2]) * 0.5];
+        let endpoints = [opposite, end];
+        let parts = &endpoints[usize::from(!full)..];
+        let round = |x| coord(x).parse::<f64>().unwrap_or(f64::NAN);
+        let (x, y) = (round(cx), round(cy));
+        let [mut sx, mut sy] = self.written_xy.map(round);
+        let mut from = start;
+        let mut offsets = [[0.0; 2]; 2];
+        for (t, ij) in parts.iter().zip(&mut offsets) {
+            let tx = if (t[0] - from[0]).abs() > AXIS_EPS { round(t[0]) } else { sx };
+            let ty = if (t[1] - from[1]).abs() > AXIS_EPS { round(t[1]) } else { sy };
+            let r0 = (sx - x).hypot(sy - y);
+            let r1 = (tx - x).hypot(ty - y);
+            // The controller sees rounded endpoints and offsets. Keep both radii
+            // within readback precision and never let a short sweep wrap around.
+            let cross = (from[0] - cx) * (t[1] - cy) - (from[1] - cy) * (t[0] - cx);
+            let posted = (sx - x) * (ty - y) - (sy - y) * (tx - x);
+            let dot = (sx - x) * (tx - x) + (sy - y) * (ty - y);
+            if (sx == tx && sy == ty)
+                || !r0.is_finite() || !r1.is_finite() || r0 == 0.0 || r1 == 0.0
+                || (r0 - r1).abs() > 0.0016
+                || (dot > 0.0 && cross * posted <= 0.0)
+            {
+                return false;
+            }
+            *ij = [x - sx, y - sy];
+            (sx, sy) = (tx, ty);
+            from = *t;
         }
-        self.set_pos(Some(t[0]), Some(t[1]), Some(t[2]));
-        self.rate = Some(rate);
-        self.push(block);
+        for (t, [i, j]) in parts.iter().zip(offsets) {
+            let words = self.axis_words(Some(t[0]), Some(t[1]), Some(t[2]));
+            let g = if clockwise { "G2" } else { "G3" };
+            let mut block = format!("{g}{words} I{} J{}", coord(i), coord(j));
+            if self.rate.is_none_or(|r| (r - rate).abs() > RATE_EPS) {
+                let _ = write!(block, " F{}", feed(rate));
+            }
+            self.set_pos(Some(t[0]), Some(t[1]), Some(t[2]));
+            self.rate = Some(rate);
+            self.push(block);
+        }
         true
     }
 

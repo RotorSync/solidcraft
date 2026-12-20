@@ -126,6 +126,9 @@ pub struct FinishRequest<'a> {
     /// reason the map's cell is: an operator deciding whether a corner is worth a pass needs the
     /// number the decision was made at, not the fact that one was made.
     pub pencil_min_mm: Option<f64>,
+    /// Finite cells select residual runs. The complete target still supports
+    /// the cutter and every interpolated chord across the run.
+    pub parallel_stock: Option<&'a HeightMap>,
     pub parallel_mode: Option<ParallelMode>,
     pub parallel_min_feed: Option<f64>,
     /// A mandatory entry ramp for materials that cannot plunge.
@@ -152,6 +155,7 @@ impl<'a> FinishRequest<'a> {
             stock_to_leave: 0.0,
             angle_deg: 0.0,
             pencil_min_mm: None,
+            parallel_stock: None,
             parallel_mode: None,
             parallel_min_feed: None,
             parallel_ramp_deg: None,
@@ -648,7 +652,7 @@ pub fn plan_waterline(req: &FinishRequest<'_>) -> Result<(Operation, FinishRepor
 /// [`FinishReport::steep_left_mm2`] and left to the constant-Z pass, which is the pass that can
 /// follow a wall.
 ///
-/// One-way cuts withdraw vertically under feed before returning at clearance.
+/// One-way and rest cuts withdraw vertically under feed before returning at clearance.
 /// **Alternating rows normally join along the surface.** A `hop_to` at the
 /// end of a row lifts the cutter straight up from cut depth to the clearance plane, and the cusp
 /// the riser beside it left standing is inside the ball's radius and above its flank at that
@@ -718,6 +722,9 @@ pub fn plan_parallel(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport
     let mut cursor_row: Option<usize> = None;
     let rows = (((v1 - v0) / stepover).ceil().max(1.0)) as usize;
     let one_way = req.parallel_mode == Some(ParallelMode::OneWayClimb);
+    // A rest mask breaks the surface into separate runs even on an alternating
+    // raster. Every run needs the same entry and withdrawal as a one-way cut.
+    let separate_runs = one_way || req.parallel_stock.is_some();
     let mut flip = false;
     for row in 0..=rows {
         #[allow(clippy::cast_precision_loss)]
@@ -733,7 +740,9 @@ pub fn plan_parallel(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport
             #[allow(clippy::cast_precision_loss)]
             let t = if flip { u1 - (u1 - u0) * k as f64 / steps as f64 } else { u0 + (u1 - u0) * k as f64 / steps as f64 };
             let p = P2::new(u.x * t + v.x * vv, u.y * t + v.y * vv);
-            if req.map.top_at(p.x, p.y).is_none() {
+            if req.map.top_at(p.x, p.y).is_none()
+                || req.parallel_stock.is_some_and(|stock| stock.top_at(p.x, p.y).is_none())
+            {
                 if !run.is_empty() {
                     runs.push(std::mem::take(&mut run));
                 }
@@ -803,7 +812,7 @@ pub fn plan_parallel(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport
             // ball cuts that cusp on its way across instead of goring it at rapid rate.
             let mut joined = false;
             let next_to_cursor = matches!(cursor_row, Some(rr) if rr == row || rr + 1 == row);
-            if !one_way && next_to_cursor {
+            if !separate_runs && next_to_cursor {
                 if let Some(prev) = cursor {
                     if let Some(points) = join_along_surface(req, &profile, prev, start, join_sample) {
                         let mut at = prev;
@@ -820,12 +829,19 @@ pub fn plan_parallel(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport
                 }
             }
             if !joined {
+                let ramp = req.parallel_ramp_deg.filter(|_| separate_runs && start.z < 0.);
+                // A short rest island without room to ramp stays for verification.
+                if req.parallel_stock.is_some()
+                    && ramp.is_some_and(|angle| ramp_leg(start, &dense, angle, settings.stepdown).is_none())
+                {
+                    continue;
+                }
                 // A retract is only a *join* when there was a cut to leave; the first approach is
                 // not one, and counting it would tell the operator about a lift that has to exist.
                 if cursor.is_some() {
                     report.retracts += 1;
                 }
-                if let Some(angle) = req.parallel_ramp_deg.filter(|_| one_way && start.z < 0.) {
+                if let Some(angle) = ramp {
                     ramp_to_run(&mut b, start, &dense, angle)?;
                 } else {
                     b.hop_to(start.xy())?;
@@ -850,7 +866,7 @@ pub fn plan_parallel(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport
                 len += span(emit_prev, q);
                 emit_prev = q;
             }
-            if one_way {
+            if separate_runs {
                 // Lift through the remaining cusp under feed. The next hop
                 // traverses only at safe Z, including between disjoint runs.
                 b.feed_to(P3::at(emit_prev.xy(), settings.safe_z), settings.plunge)?;
@@ -881,10 +897,9 @@ pub fn plan_parallel(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport
 /// Enter along the run itself. The final leg is the lowest, so every
 /// previous leg clears the same refined cutter envelope. Never extend a
 /// short run into a gap, or substitute a plunge if the surface rises too fast.
-fn ramp_to_run(b: &mut PathBuilder, start: P3, dense: &[P3], angle: f64) -> Result<()> {
-    let settings = *b.settings();
+fn ramp_leg(start: P3, dense: &[P3], angle: f64, stepdown: f64) -> Option<(P2, f64, u32)> {
     let slope = angle.min(crate::entry::DEFAULT_RAMP_ANGLE_DEG).to_radians().tan();
-    let max_leg = (0.5 * settings.stepdown).min(-start.z) / slope;
+    let max_leg = (0.5 * stepdown).min(-start.z) / slope;
     let mut end = start.xy();
     for p in dense.iter().skip(1) {
         let d = start.xy().dist(p.xy());
@@ -900,9 +915,16 @@ fn ramp_to_run(b: &mut PathBuilder, start: P3, dense: &[P3], angle: f64) -> Resu
     let drop = slope * end.dist(start.xy());
     let legs = (-start.z / drop).ceil();
     if !legs.is_finite() || !(1.0..=512.).contains(&legs) || start.xy().dist(end) < 0.01 {
-        return Err(Error::geometry(format!("parallel: insufficient clear run for a gentle entry ramp at {start:?} ({} samples, {drop} drop)", dense.len())));
+        return None;
     }
-    let legs = legs as u32;
+    Some((end, drop, legs as u32))
+}
+
+fn ramp_to_run(b: &mut PathBuilder, start: P3, dense: &[P3], angle: f64) -> Result<()> {
+    let settings = *b.settings();
+    let (end, drop, legs) = ramp_leg(start, dense, angle, settings.stepdown).ok_or_else(|| {
+        Error::geometry(format!("parallel: insufficient clear run for a gentle entry ramp at {start:?} ({} samples)", dense.len()))
+    })?;
     let xy = |n| if n % 2 == 0 { start.xy() } else { end };
     b.hop_to(xy(legs))?;
     // Z0 is the top of the uncut stock. All downward travel below it
@@ -1794,6 +1816,35 @@ mod tests {
         }
         assert!(report.passes > 10);
         assert_eq!(arrivals, report.passes);
+    }
+
+    #[test]
+    fn wave17_aluminum_bidirectional_parallel_rest_ramps_each_island() {
+        let bounds = Bounds::new(P2::new(-8., -3.), P2::new(8., 3.));
+        let map = HeightMap::from_fn(bounds, 0.2, |_, _| -2.);
+        let stock = HeightMap::from_fn(bounds, 0.2, |x, _| if x.abs() < 1. { f64::NEG_INFINITY } else { 0. });
+        let tool = ball(2.);
+        let mut req = FinishRequest::new("rest", &tool, Settings { stepover: 1., ..Settings::default() }, &map, -3.);
+        assert!(!crate::ops::allows_plunge("aluminum_6061"));
+        req.parallel_stock = Some(&stock);
+        req.parallel_ramp_deg = Some(2.);
+        for mode in [None, Some(ParallelMode::CompensatedBidirectional), Some(ParallelMode::OneWayClimb)] {
+            req.parallel_mode = mode;
+            let (op, report) = plan_parallel(&req).unwrap();
+            assert_eq!(report.links, 0);
+            assert!(report.passes > 2);
+            let mut arrivals = 0;
+            for pair in op.segments.windows(2) {
+                let (a, b) = (pair[0].to(), pair[1].to());
+                if b[2] < a[2] && b[2] < 0. {
+                    let dx = (b[0] - a[0]).abs();
+                    assert!(pair[1].is_cut() && dx > 0. && a[1] == b[1] && a[0] * b[0] > 0., "{mode:?} {pair:?}");
+                    assert!(a[2] - b[2] <= dx * 2_f64.to_radians().tan() + 1e-9);
+                    arrivals += usize::from(b[2] == -2.);
+                }
+            }
+            assert_eq!(arrivals, report.passes);
+        }
     }
 
     #[test]

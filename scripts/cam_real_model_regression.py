@@ -178,6 +178,9 @@ def assert_no_safety_failures(name: str, verify: dict) -> dict:
         raise AssertionError(f"{name}: nonzero or missing cam.verify safety counts: {bad}")
     return {
         "verdict": verify.get("verdict"),
+        "missed_cells": checked["missed_material_cells"],
+        "missed_places": checked["missed_material_places"],
+        "verify_ms": checked["ms"],
         "failures": verify.get("failures"),
         "warnings": verify.get("warnings"),
         "gouges": checked["gouge_moves"],

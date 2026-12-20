@@ -1630,3 +1630,89 @@ fn wave11_rest_borrows_the_carried_rotary_stock() {
     let stock = rest_stock(job, 1, Some(&carried)).unwrap();
     assert!(std::ptr::eq(stock.as_ref(), &carried));
 }
+
+#[test]
+fn wave17_rotary_swept_bore_respects_diameter_depth_and_setup_b_attachment() {
+    use crate::cmd::cam::job::{Attachment, job_stock_attachment, swept_bore_radius};
+    use crate::cmd::cam_stock::StockModel;
+    use cam_core::geom::P2;
+
+    let mut s = bar();
+    run(&mut s, "cam.job.create", json!({
+        "rotary": {"diameter": 40.0, "length": 60.0},
+        "placements": [{"a_deg": 0.0}, {"a_deg": 180.0}]
+    }));
+    let job = s.cam.as_ref().unwrap();
+    let mut cuts = StockModel::blank(job.stock_envelope());
+    cuts.cut_along(&[P2::new(-0.5, 0.0), P2::new(0.5, 0.0)], 2.1, 4.0);
+    cuts.cut_disc(P2::ORIGIN, 0.8, 6.0);
+    assert!(near(swept_bore_radius(&cuts, P2::ORIGIN, 4.0), 2.1, 1e-9));
+    assert!(near(swept_bore_radius(&cuts, P2::ORIGIN, 4.01), 0.8, 1e-9));
+    assert!(near(swept_bore_radius(&cuts, P2::new(0.0, 0.1), 4.0), 2.0, 1e-9));
+    assert_eq!(swept_bore_radius(&cuts, P2::ORIGIN, 6.01), 0.0);
+    let b = StockModel::carried_from_rotary(job, &[(0.0, cuts.into_field())], 180.0, 1);
+    assert_eq!(swept_bore_radius(&b, P2::ORIGIN, 4.0), 0.0);
+    assert_eq!(job_stock_attachment(&s, job, 1, &b), Attachment::Held);
+}
+
+#[test]
+fn wave17_rotary_a90_severing_cut_is_caught_in_a0_projection() {
+    use crate::cmd::cam::job::{Attachment, job_stock_attachment, rotary_followup_block};
+    use crate::cmd::cam_stock::StockModel;
+    use cam_core::geom::P2;
+    use cam_core::model::{OpType, Operation, Segment};
+
+    let mut s = bar();
+    run(&mut s, "cam.job.create", json!({
+        "rotary": {"diameter": 40.0, "length": 60.0, "tailstock": false},
+        "placements": [{"a_deg": 0.0}, {"a_deg": 90.0}]
+    }));
+    let job = s.cam.as_ref().unwrap();
+    let blank = || StockModel::blank(job.stock_envelope());
+    let prove = |setup, stock: &StockModel| {
+        assert_eq!(setup, 0);
+        job_stock_attachment(&s, job, setup, stock)
+    };
+    let empty = [vec![], vec![]];
+    assert_eq!(rotary_followup_block(job, &[None, None], &empty, "start", prove), None);
+    let unknown = rotary_followup_block(job, &[None, None], &empty, "start", |_, _| {
+        Attachment::Indeterminate("missing witness".into())
+    });
+    assert!(unknown.unwrap().contains("indeterminate"));
+
+    // Only A90 cuts the full cross section between the chuck and the bar.
+    let mut sever = blank();
+    sever.cut_along(&[P2::new(-25., -21.), P2::new(-25., 21.)], 1.5, 40.);
+    let reason = rotary_followup_block(job, &[None, Some(sever)], &empty, "crosscut", |setup, stock| {
+        let result = prove(setup, stock);
+        assert_eq!(result, Attachment::Detached);
+        result
+    }).unwrap();
+    assert!(reason.contains("detached") && reason.contains("crosscut"), "{reason}");
+
+    // A smaller perimeter at the free end releases waste without severing
+    // the bar. Depth 38 is short of the 40 mm envelope, but through the
+    // cylinder at Y=13..17. Only the local A90 stock shows that release.
+    let path = [[22., 13.], [26., 13.], [26., 17.], [22., 17.], [22., 13.]];
+    let spec = solidcraft_doc::cam::CamOperation {
+        id: "side-ring".into(), op: "contour".into(), setup: 1,
+        side: Some("outside".into()), depth: Some(38.), ..Default::default()
+    };
+    let op = Operation {
+        id: spec.id.clone(), kind: OpType::Contour, tool: "T1".into(),
+        settings: Default::default(), direction: None, entries: vec![],
+        segments: path.map(|[x, y]| Segment::Feed {
+            to: [x, y, -38.], feed: 200., air_reentry: false,
+        }).to_vec(),
+    };
+    let mut ring = blank();
+    ring.cut_along(&path.map(|[x, y]| P2::new(x, y)), 1., 38.);
+    let active = [vec![], vec![(spec, op)]];
+    assert_eq!(rotary_followup_block(job, &[None, None], &active, "before", prove), None);
+    let released = rotary_followup_block(job, &[None, Some(ring)], &active, "finish", |setup, stock| {
+        let result = prove(setup, stock);
+        assert_eq!(result, Attachment::Held);
+        result
+    }).unwrap();
+    assert!(released.contains("side-ring") && released.contains("A90"), "{released}");
+}

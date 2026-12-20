@@ -353,7 +353,7 @@ fn commit(
             return Err(bad(
                 cmd,
                 format!(
-                    "`{}` cannot be added on setup {} after tabless release cut `{rel_id}` detached the part from the blank",
+                    "`{}` cannot be added on setup {} because {rel_id}",
                     spec.id,
                     super::view::setup_name(&orig, usize::from(added_setup)),
                 ),
@@ -847,6 +847,10 @@ pub(super) fn prepare_add(
         reference_tool: q.reference_tool,
         rest_source: q.rest_source.clone().unwrap_or_default(),
         ignore_below: q.ignore_below,
+        step_up_mm: q.step_up_mm,
+        rest_3d: q.rest_3d.unwrap_or_default(),
+        residual_tolerance_mm: q.residual_tolerance_mm,
+        clip_shelves: false,
     };
     if let Some(f) = &q.face
         // A bare index carries no body: the view's own spelling, read against this job's body.
@@ -1347,6 +1351,7 @@ pub(super) fn toolpath_set(s: &mut Session, p: &Value) -> Result<Value> {
             || q.clear_lead_out
             || q.corner_feed.is_some()
             || q.corner_relief.is_some() || q.transition_feed.is_some() || q.parallel_mode.is_some()
+            || q.step_up_mm.is_some() || q.rest_3d.is_some() || q.residual_tolerance_mm.is_some()
             || q.smart_seam.is_some()
             || q.finish_leads.is_some()
             || q.overlap.is_some()
@@ -1434,6 +1439,7 @@ pub(super) fn toolpath_set(s: &mut Session, p: &Value) -> Result<Value> {
         && !q.clear_lead_out
         && q.corner_feed.is_none()
         && q.corner_relief.is_none() && q.transition_feed.is_none() && q.parallel_mode.is_none()
+            && q.step_up_mm.is_none() && q.rest_3d.is_none() && q.residual_tolerance_mm.is_none()
         && q.smart_seam.is_none()
         && q.finish_leads.is_none()
         && q.overlap.is_none()
@@ -1633,6 +1639,15 @@ pub(super) fn toolpath_set(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(v) = q.transition_feed {
         setup.operations[position].transition_feed = v;
+    }
+    if let Some(v) = q.step_up_mm {
+        setup.operations[position].step_up_mm = Some(v);
+    }
+    if let Some(v) = q.rest_3d {
+        setup.operations[position].rest_3d = v;
+    }
+    if let Some(v) = q.residual_tolerance_mm {
+        setup.operations[position].residual_tolerance_mm = Some(v);
     }
     if let Some(v) = &q.parallel_mode {
         setup.operations[position].parallel_mode = (!v.is_empty()).then(|| v.clone());

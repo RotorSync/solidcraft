@@ -858,6 +858,15 @@ pub struct CamToolpathSetParams {
     /// Parallel only. one_way_climb or compensated_bidirectional. Empty restores legacy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallel_mode: Option<String>,
+    /// Maximum vertical spacing of intermediate rough3d rest shelves, mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_up_mm: Option<f64>,
+    /// Restrict rough3d to the material left by earlier operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_3d: Option<bool>,
+    /// Ignore 3D stock excess at or below this height in mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residual_tolerance_mm: Option<f64>,
     /// Prefer a straight outer wall away from tab transitions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smart_seam: Option<bool>,
@@ -1372,6 +1381,15 @@ pub struct CamAddParams {
     /// Parallel only. one_way_climb or compensated_bidirectional. Empty restores legacy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallel_mode: Option<String>,
+    /// Maximum vertical spacing of intermediate rough3d rest shelves, mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_up_mm: Option<f64>,
+    /// Restrict rough3d to the material left by earlier operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_3d: Option<bool>,
+    /// Ignore 3D stock excess at or below this height in mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residual_tolerance_mm: Option<f64>,
     /// Prefer a straight outer wall away from tab transitions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smart_seam: Option<bool>,
@@ -2629,6 +2647,15 @@ pub struct CamOpView {
     /// Parallel only. one_way_climb or compensated_bidirectional. Empty restores legacy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallel_mode: Option<String>,
+    /// Maximum vertical spacing of intermediate rough3d rest shelves, mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_up_mm: Option<f64>,
+    /// Restrict rough3d to the material left by earlier operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_3d: Option<bool>,
+    /// Ignore 3D stock excess at or below this height in mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residual_tolerance_mm: Option<f64>,
     /// Prefer a straight outer wall away from tab transitions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smart_seam: Option<bool>,

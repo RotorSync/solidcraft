@@ -661,7 +661,11 @@ fn the_pinned_e13g_job_reads_back_move_for_move_and_the_check_fires_the_same_on_
     let arc_text = std::fs::read_to_string(&grbl_path).expect("the grbl program was written");
     assert_eq!(arcs["readback"]["round_trip"], true, "arcs read back as arcs: {arcs}");
     assert_eq!(arcs["readback"]["same_findings"], true, "{arcs}");
-    assert_eq!(arcs["readback"]["arcs"].as_u64(), Some(planned_arcs), "every planned arc is a `G` arc in the file: {arcs}");
+    let doc = crate::cmd::cam::post::document_of(s.cam.as_ref().unwrap(), Some(0)).unwrap();
+    let turns = doc.operations.iter().flat_map(|op| op.segments.windows(2))
+        .filter(|pair| pair[1].kind == "arc" && (pair[0].to[0] - pair[1].to[0]).hypot(pair[0].to[1] - pair[1].to[1]) < 1e-9)
+        .count() as u64;
+    assert_eq!(arcs["readback"]["arcs"].as_u64(), Some(planned_arcs + turns), "two native blocks per whole turn: {arcs}");
     assert!(arc_text.contains("G2") || arc_text.contains("G3"), "the file carries real interpolation");
     assert!(compensation_words(&arc_text).is_empty(), "and still no compensation word");
     assert!(fourth_axis_words(&arc_text).is_empty(), "and still no 4th-axis word");
@@ -1094,5 +1098,84 @@ fn wave11_probe_drop_invalidates_hand_loaded_first_cutter() {
         assert!(rb.faults().iter().any(|f| f.what.contains("cutter load")));
         let trip = cam_readback::round_trip(&post, &rb);
         assert!(trip.faults.iter().any(|f| f.contains("hand-loaded")));
+    }
+}
+
+#[test]
+fn wave17_native_turn_replays_rounded_blocks_and_rejects_mutations() {
+    for z in [-1.0, -3.0] {
+        let mut value = document_json(true);
+        let segments = &mut value["operations"][0]["segments"];
+        segments[2]["to"] = json!([10.0003, 0.0, -1.0]);
+        segments[3]["to"] = json!([10.0003, 0.0, z]);
+        segments[3]["arc"]["center"] = json!([10.0003, 5.0002]);
+        let doc = serde_json::from_value(value).unwrap();
+        let post = posted(&doc, true);
+        let text = posted_text(&doc, true);
+        let rb = cam_readback::read(&text);
+        let trip = cam_readback::round_trip(&post, &rb);
+        assert!(trip.ok(), "{:?}", trip.faults);
+        assert_eq!(rb.arcs, 2);
+        let k = trip.carried[3].unwrap();
+        let program = cam_readback::program_of(&Default::default(), &rb, &trip, &post, 0.01);
+        for block in &rb.moves[k-1..=k] {
+            let mut moves = program.moves.iter().filter(|m| m.line as usize == block.line);
+            let first = moves.next().unwrap();
+            assert_eq!(first.from, post.stock(block.from.unwrap()));
+            assert_eq!(moves.last().unwrap().to, post.stock(block.to));
+        }
+        for changed in [
+            text.replacen("J5.000", "J5.001", 1),
+            text.replacen("J-5.000", "J-5.001", 1),
+            text.replacen("G3 ", "G2 ", 1),
+            text.replacen("Y30.000", "Y30.005", 1),
+            text.replacen("Y30.000", "", 1),
+        ] {
+            assert_ne!(text, changed, "{text}");
+            assert!(!cam_readback::round_trip(&post, &cam_readback::read(&changed)).ok(), "{changed}");
+        }
+        if z == -3.0 {
+            let changed = text.replacen("Z-2.000", "Z-2.200", 1);
+            assert!(!cam_readback::round_trip(&post, &cam_readback::read(&changed)).ok());
+        }
+    }
+}
+
+#[test]
+fn wave17_collapsed_native_endpoint_reads_as_one_feed() {
+    let mut value = document_json(true);
+    value["operations"][0]["segments"][3]["to"] = json!([10.0002, 0.0, -1.0]);
+    let doc = serde_json::from_value(value).unwrap();
+    let rb = cam_readback::read(&posted_text(&doc, true));
+    assert_eq!(rb.arcs, 0);
+    let trip = cam_readback::round_trip(&posted(&doc, true), &rb);
+    assert!(trip.ok(), "{:?}", trip.faults);
+}
+
+#[test]
+fn wave17_tiny_sweep_helix_rejects_intermediate_z_excursion() {
+    let mut value = document_json(true);
+    value["operations"][0]["segments"][3]["to"] = json!([10.0002, 0.0, -3.0]);
+    let doc = serde_json::from_value(value).unwrap();
+    for native in [false, true] {
+        let text = posted_text(&doc, native);
+        let rb = cam_readback::read(&text);
+        let post = posted(&doc, native);
+        let trip = cam_readback::round_trip(&post, &rb);
+        assert!(trip.ok(), "{:?}\n{text}", trip.faults);
+        let first = trip.carried[2].unwrap() + 1;
+        assert_eq!(rb.moves[first].feed, Some(200.0));
+        let mut fast = rb.clone();
+        fast.moves[first].feed = Some(800.0);
+        assert!(!cam_readback::round_trip(&post, &fast).ok());
+        if !native {
+            assert_eq!(trip.carried[3], Some(first + 3));
+            for z in [-9.5, -2.25] {
+                let mut excursion = rb.clone();
+                excursion.moves[first].to[2] = z;
+                let bad = cam_readback::round_trip(&post, &excursion);
+                assert!(bad.faults.iter().any(|f| f.contains("helix")), "{:?}", bad.faults);
+            }
+        }
     }
 }

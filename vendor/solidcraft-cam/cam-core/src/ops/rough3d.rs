@@ -52,13 +52,20 @@
 //! Sectioning **high** on this map would put the tool's floor `allowance` mm *below* the surface
 //! wherever the surface lies between the two heights — the one gouge this pass exists to prevent.
 //!
+//! # Rest roughing
+//!
+//! With a starting-stock map or intermediate step-ups, each target section is also clipped
+//! to stock remaining above the finished allowance. Only the cutter footprint may overlap air.
+//! Actual feeds update that stock after every level. Once the bulk cuts have descended, the
+//! planner works back up the intervening terraces. Recheck the standing stock before each
+//! entry because a clipped or skipped level may have left material above the nominal terrace.
+//!
 //! # How a level is cleared
 //!
-//! [`crate::ops::adaptive::plan`] at the level's own `z`, with the axial pass measured from the
-//! level above (`axial_depth = Some(z_above − z)`, which makes the pass exactly one axial cut),
-//! the stock allowance as its `radial_stock` (the wall), and a [`Reach`] whose `surface` is the
-//! level above — that is how a level knows the material it starts cutting at has already been
-//! taken off. Levels are welded with a [`Segment::Rapid`] to the clearance plane between them;
+//! [`crate::ops::adaptive::plan`] at the level's own `z`, with the stock allowance as
+//! `radial_stock` and the entry height supplied in [`Reach`]. A stock-aware level can
+//! require more than one axial cut if the nominal terrace was never cleared.
+//! Levels are welded with a [`Segment::Rapid`] to the clearance plane between them;
 //! never a feed at depth from one terrace to the next.
 //!
 //! The operation that comes back carries the roughing tool's own settings, with `stepdown` set to
@@ -69,12 +76,12 @@ use crate::direction::{DirectionPolicy, DirectionReport};
 use crate::emit::Z_EPS;
 use crate::entry::{EntryMode, DEFAULT_RAMP_ANGLE_DEG};
 use crate::error::{Error, Result};
-use crate::geom::P3;
+use crate::geom::{Arc, P2, P3, wrap_positive};
 use crate::model::{OpType, Operation, Segment};
 use crate::ops::adaptive::{self, AdaptiveRequest};
 use crate::ops::{finish_with, z_levels_from, Reach};
 use crate::region::Region;
-use crate::surface::HeightMap;
+use crate::surface::{HeightMap, Profile};
 use crate::tool::{Settings, Tool};
 
 /// The tolerance a level's section is lifted by, mm.
@@ -95,6 +102,12 @@ pub struct Rough3DRequest<'a> {
     /// The part's own surface, in the stock frame — the map every finishing pass reads, not a
     /// second rasterisation of it.
     pub map: &'a HeightMap,
+    /// Remaining stock at the same sample centres, before this operation. Absent means full stock.
+    pub starting_stock: Option<&'a HeightMap>,
+    /// After bulk roughing, revisit intermediate terraces from the bottom up.
+    pub step_up_mm: Option<f64>,
+    /// Ignore stock no higher than this above the requested floor or surface allowance.
+    pub residual_tolerance_mm: Option<f64>,
     /// The floor of the roughing, mm in the stock frame: negative, and at or above the part's own
     /// lowest surface (a floor under the part is a level of air beneath it, and is refused).
     ///
@@ -143,6 +156,9 @@ impl<'a> Rough3DRequest<'a> {
             tool,
             settings,
             map,
+            starting_stock: None,
+            step_up_mm: None,
+            residual_tolerance_mm: None,
             floor,
             from: 0.0,
             stock_to_leave: 0.0,
@@ -169,6 +185,8 @@ pub struct Rough3DReport {
     pub cell: f64,
     /// The levels that were planned (each one an adaptive pass at its own Z).
     pub levels: usize,
+    /// Number of the planned levels that are ascending rest shelves.
+    pub step_up_levels: usize,
     /// The levels that were **not** planned: the level's own material came to less than one cell of
     /// the map (it is nothing the map can resolve), or it is material this cutter does not fit into
     /// at all — counted here and in [`Rough3DReport::unreachable_area`], because a level of its own
@@ -195,9 +213,12 @@ impl Rough3DReport {
             "{:.1} mm of cut in {} level(s) through the part's own height map at a {:.3} mm cell, down to z = {:.3} mm",
             self.cut_len, self.levels, self.cell, self.deepest
         );
+        if self.step_up_levels > 0 {
+            said.push_str(&format!(", including {} ascending rest shelves", self.step_up_levels));
+        }
         if self.skipped_levels > 0 {
             said.push_str(&format!(
-                "; {} level(s) were skipped because they would have cut nothing — the part covers the blank there",
+                "; {} level(s) were skipped because they would have cut nothing — there is no reachable stock there at this resolution",
                 self.skipped_levels
             ));
         }
@@ -233,6 +254,208 @@ pub fn level_region(map: &HeightMap, z: f64, stock_to_leave: f64) -> Result<Regi
         return Ok(blank);
     }
     blank.difference(&part)
+}
+
+/// The upper terrace is a nominal entry height, subject to the remaining stock check.
+/// Appending the shelves in reverse interval order keeps their cutting depths ascending.
+fn shelves(from: f64, bulk: &[f64], step_up: Option<f64>) -> Result<Vec<(f64, f64)>> {
+    let mut out = Vec::new();
+    let Some(up) = step_up else { return Ok(out) };
+    if !up.is_finite() || up < 0.001 {
+        return Err(Error::config("step_up_mm must be finite and at least 0.001 mm"));
+    }
+    let ceilings = bulk.iter().rev().skip(1).copied().chain(std::iter::once(from));
+    for (&lower, upper) in bulk.iter().rev().zip(ceilings) {
+        let mut z = lower + up;
+        while upper - z >= 0.001 {
+            if out.len() + bulk.len() >= 100_000 {
+                return Err(Error::config("step_up_mm would require more than 100000 levels"));
+            }
+            out.push((upper, z));
+            z += up;
+        }
+    }
+    Ok(out)
+}
+
+/// The working surface is independent of the target. Never credit the ideal polygon as cleared:
+/// a cutting edge may miss a concave corner even inside the nominally reachable region.
+struct WorkingStock<'a> {
+    grid: &'a HeightMap,
+    tops: Vec<f64>,
+    cutter: Profile,
+    tolerance: f64,
+    floor: f64,
+}
+
+impl<'a> WorkingStock<'a> {
+    fn new(req: &Rough3DRequest<'a>) -> Result<Self> {
+        let grid = req.map;
+        let (nx, ny) = grid.size();
+        let tolerance = req.residual_tolerance_mm.unwrap_or(0.0);
+        if !tolerance.is_finite() || tolerance < 0.0 {
+            return Err(Error::config("residual_tolerance_mm must be finite and nonnegative"));
+        }
+        if nx.saturating_mul(ny) > HeightMap::MAX_CELLS {
+            return Err(Error::config("the roughing stock grid exceeds the cell limit"));
+        }
+        let mut tops = vec![req.from; nx * ny];
+        if let Some(start) = req.starting_stock {
+            if start.size() != grid.size() || start.bounds() != grid.bounds() {
+                return Err(Error::config("starting stock and target must have identical grids"));
+            }
+            for (k, top) in tops.iter_mut().enumerate() {
+                *top = start.cell_top((k % nx) as isize, (k / nx) as isize);
+                if top.is_nan() || *top > req.from + ROUGH_EPS {
+                    return Err(Error::config("starting stock must not exceed the entry surface"));
+                }
+            }
+        }
+        Ok(Self {
+            grid,
+            tops,
+            cutter: Profile::of_tool(req.tool),
+            tolerance,
+            floor: req.floor,
+        })
+    }
+
+    /// Intersect the stock that stands proud of z with material this cutter can touch.
+    /// Discount the half-diagonal of a cell at the swept edge: a fringe narrower than one
+    /// sample does not justify re-entering an already cleared pocket. The cutter may overlap
+    /// air on the open side of a shelf, but is still constrained by the original target.
+    fn residual(&self, region: &Region, z: f64, offset: f64) -> Result<Region> {
+        let (nx, ny) = self.grid.size();
+        let cell = self.grid.cell_mm();
+        // Compare the residual to the final target. Comparing to the next step instead
+        // would let a tolerance larger than stepdown skip an entire required bulk cut.
+        let allowance = offset - self.cutter.radius;
+        let mask = self
+            .tops
+            .iter()
+            .enumerate()
+            .map(|(k, top)| {
+                let part = self.grid.cell_top((k % nx) as isize, (k / nx) as isize);
+                let target = part.max(self.floor) + allowance;
+                if *top > z + ROUGH_EPS && *top > target + self.tolerance && target <= z + ROUGH_EPS {
+                    1.0
+                } else {
+                    f64::NEG_INFINITY
+                }
+            })
+            .collect();
+        let remains = HeightMap::from_rows(self.grid.bounds(), nx, ny, mask);
+        let standing = Region::resolved(remains.section(0.0))?;
+        if standing.is_empty() {
+            return Ok(Region::empty());
+        }
+        let inset = region.try_inflate(-offset)?;
+        let edge = (self.cutter.radius - cell * std::f64::consts::FRAC_1_SQRT_2).max(0.0);
+        let reachable = standing.intersection(&inset.try_inflate(edge)?)?;
+        if reachable.area() <= cell * cell {
+            return Ok(Region::empty());
+        }
+        // Both cutter edges need room when the residual strip is thinner than a diameter.
+        region.intersection(&reachable.try_inflate(2.0 * offset + self.cutter.radius)?)
+    }
+
+    /// Adaptive entry is chosen separately for every connected component and can
+    /// change with the drop. Cover every possible arrival disc, including ring
+    /// re-entries. A cell too small to justify a bulk pass can still block a plunge.
+    fn entry_surface(&self, allowed: &Region, nominal: f64) -> Result<f64> {
+        let (nx, _) = self.grid.size();
+        // Include cells touching the disc and allow for micron-grid offsets.
+        let pad = self.cutter.radius + self.grid.cell_mm() * std::f64::consts::FRAC_1_SQRT_2 + 0.005;
+        let footprint = allowed.try_inflate(pad)?;
+        if footprint.is_empty() {
+            return Err(Error::geometry("rough3d: could not establish the entry footprint"));
+        }
+        let mut surface = nominal;
+        for (k, &top) in self.tops.iter().enumerate() {
+            if top > surface && footprint.contains(self.grid.cell_centre(k % nx, k / nx)) {
+                surface = top;
+            }
+        }
+        Ok(surface)
+    }
+
+    /// Update only cells under a feed or arc, never the rapid between passes. On a ramp,
+    /// evaluate the cutter at the nearest XY point, a conservative witness of the cut.
+    fn sweep(&mut self, segments: &[Segment]) -> bool {
+        let mut removed = false;
+        for pair in segments.windows(2) {
+            let [prev, seg] = pair else { continue };
+            let a = P3::from_array(prev.to());
+            let b = P3::from_array(seg.to());
+            match seg {
+                Segment::Rapid { .. } => {}
+                Segment::Feed { .. } => removed |= self.line(a, b, 0.0),
+                Segment::Arc { arc, .. } => {
+                    let centre = P2::new(arc.center[0], arc.center[1]);
+                    let start = (a.xy() - centre).angle();
+                    let sign = if arc.clockwise { -1.0 } else { 1.0 };
+                    let angle = wrap_positive(sign * ((b.xy() - centre).angle() - start));
+                    let span = if angle < 1e-12 { std::f64::consts::TAU } else { angle };
+                    let curve = Arc::new(centre, a.xy().dist(centre), start, span * sign);
+                    let n = curve.segments_for(0.001).clamp(1, 4096);
+                    // A chord can overstate the cut on the inside of the arc. Reserve
+                    // the interpolation error rather than crediting that edge as air.
+                    let error = curve.r * (span / n as f64).powi(2) / 8.0;
+                    let mut prev = a;
+                    for k in 1..=n {
+                        let t = k as f64 / n as f64;
+                        let next = P3::at(curve.point_at(t), a.z + t * (b.z - a.z));
+                        removed |= self.line(prev, next, error);
+                        prev = next;
+                    }
+                }
+            }
+        }
+        removed
+    }
+
+    fn line(&mut self, a: P3, b: P3, error: f64) -> bool {
+        let r = self.cutter.radius - error;
+        if r <= 0.0 {
+            return false;
+        }
+        let cell = self.grid.cell_mm();
+        let min = self.grid.bounds().min;
+        let (nx, ny) = self.grid.size();
+        let range = |p: f64, q: f64, origin: f64, count: usize| {
+            let begin = ((p.min(q) - r - origin) / cell).floor() as usize;
+            let end = ((p.max(q) + r - origin) / cell).ceil() as usize;
+            begin..end.min(count)
+        };
+        let d = b.xy() - a.xy();
+        let len2 = d.dot(d);
+        let mut removed = false;
+        for j in range(a.y, b.y, min.y, ny) {
+            for i in range(a.x, b.x, min.x, nx) {
+                let p = self.grid.cell_centre(i, j);
+                let t = if len2 > 1e-18 {
+                    ((p - a.xy()).dot(d) / len2).clamp(0.0, 1.0)
+                } else if a.z > b.z {
+                    1.0
+                } else {
+                    0.0
+                };
+                let delta = p - a.xy().lerp(b.xy(), t);
+                let dist2 = delta.dot(delta);
+                if dist2 > r * r {
+                    continue;
+                }
+                if let Some(top) = self.tops.get_mut(j * nx + i) {
+                    let z = a.z + t * (b.z - a.z) + self.cutter.rise(dist2.sqrt() + error);
+                    if *top > z + ROUGH_EPS {
+                        removed = true;
+                        *top = z;
+                    }
+                }
+            }
+        }
+        removed
+    }
 }
 
 /// Plan one operation of constant-Z levels through a height map.
@@ -299,7 +522,7 @@ pub fn plan(req: &Rough3DRequest<'_>) -> Result<(Operation, Rough3DReport)> {
             tool.diameter
         )));
     }
-    let Some((top, lowest)) = req.map.extent() else {
+    let Some((_, lowest)) = req.map.extent() else {
         return Err(Error::geometry(format!(
             "`{id}`: the part's height map holds no material over the stock's footprint, so there \
              is nothing to rough"
@@ -350,6 +573,11 @@ pub fn plan(req: &Rough3DRequest<'_>) -> Result<(Operation, Rough3DReport)> {
         )));
     }
     let levels = z_levels_from(req.from, stop, step)?;
+    let rest = shelves(req.from, &levels, req.step_up_mm)?;
+    let mut working = (req.starting_stock.is_some() || req.step_up_mm.is_some() || req.residual_tolerance_mm.is_some())
+        .then(|| WorkingStock::new(req))
+        .transpose()?;
+    let mut step_up_levels = 0;
     // The operation reports the step it really took, so the post's banner and the cycle time read
     // the pass that was planned rather than the job's nominal stepdown.
     let pass = Settings { stepdown: step, ..settings };
@@ -367,9 +595,12 @@ pub fn plan(req: &Rough3DRequest<'_>) -> Result<(Operation, Rough3DReport)> {
     // above, which is what the chained `Reach` tells the adaptive planner.
     let mut above = req.from;
 
-    for z in &levels {
-        let z = *z;
-        let region = level_region(req.map, z, req.stock_to_leave)?;
+    let bulk = levels.iter().map(|&z| (None, z));
+    for (ceiling, z) in bulk.chain(rest.into_iter().map(|(upper, z)| (Some(upper), z))) {
+        let mut region = level_region(req.map, z, req.stock_to_leave)?;
+        if let Some(stock) = &working {
+            region = stock.residual(&region, z, offset)?;
+        }
         let area = region.area();
         // Less than one cell of the map is a level with nothing to take off: the part covers the
         // blank's footprint there, or the material left is finer than the map can resolve.
@@ -386,18 +617,45 @@ pub fn plan(req: &Rough3DRequest<'_>) -> Result<(Operation, Rough3DReport)> {
             skipped += 1;
             continue;
         }
-        let level = level_path(req, &region, above, z)?;
+        if working.is_some() && req.from - z > tool.flute_length + ROUGH_EPS {
+            // Clipped slices do not prove that a shank-width column was opened above.
+            super::check(id, tool, &pass, z, Reach { surface: req.from, ..Reach::default() })?;
+        }
+        let mut surface = ceiling.unwrap_or(above);
+        if let Some(stock) = &working {
+            surface = stock.entry_surface(&allowed, surface)?;
+        }
+        let mut level = level_path(req, &region, surface, z)?;
+        if let Some(stock) = &mut working {
+            // A clipped layer need not contain every later entry column.
+            // Never carry an unproved fast re-entry below the blank surface.
+            for seg in &mut level.segments {
+                if let Segment::Feed { to, air_reentry, feed } = seg {
+                    if *air_reentry && to[2] < req.from {
+                        *air_reentry = false;
+                        *feed = feed.min(settings.plunge);
+                    }
+                }
+            }
+            if !stock.sweep(&level.segments) {
+                skipped += 1;
+                continue;
+            }
+        }
         if let Some(said) = &level.direction {
             direction.absorb(said);
         }
         splice(&mut segments, &mut at, &level.segments, settings.safe_z);
         planned += 1;
         deepest = deepest.min(z);
-        above = z;
-        let _ = top;
+        if ceiling.is_some() {
+            step_up_levels += 1;
+        } else {
+            above = z;
+        }
     }
 
-    if planned == 0 {
+    if planned == 0 && req.starting_stock.is_none() {
         return Err(Error::geometry(format!(
             "`{id}`: no level between z = {:.3} and z = {:.3} mm removes anything — every level \
              either stands over material this cutter does not fit into or under the part's own base",
@@ -409,10 +667,11 @@ pub fn plan(req: &Rough3DRequest<'_>) -> Result<(Operation, Rough3DReport)> {
     let report = Rough3DReport {
         cell,
         levels: planned,
+        step_up_levels,
         skipped_levels: skipped,
         cut_len: operation.feed_length(),
         unreachable_area: unreachable,
-        deepest: if deepest.is_finite() { deepest } else { req.floor },
+        deepest: if deepest.is_finite() { deepest } else { req.from },
     };
     Ok((operation, report))
 }
@@ -422,8 +681,10 @@ pub fn plan(req: &Rough3DRequest<'_>) -> Result<(Operation, Rough3DReport)> {
 /// Split out so a test can hold one level's path against its own `z`, which is the invariant the
 /// merged operation must not lose: **no move of a level feeds below that level.**
 fn level_path(req: &Rough3DRequest<'_>, region: &Region, above: f64, z: f64) -> Result<Operation> {
-    // The preceding slice is the surface for this single pass.
-    let axial = (above - z).max(1e-6);
+    // A missed terrace can require multiple axial passes. Keep the requested
+    // bite while adaptive chooses a helix or ramp from the measured surface.
+    let step = req.axial_depth.unwrap_or_else(|| adaptive::adaptive_axial_depth(req.tool, req.floor, 0.0));
+    let axial = (above - z).max(1e-6).min(step);
     let settings = Settings { stepdown: axial, ..req.settings };
     let mut asked = AdaptiveRequest::new(req.id.trim(), req.tool, settings, region, z);
     asked.radial_stock = req.stock_to_leave;
@@ -556,7 +817,7 @@ fn check_segments(segments: &[Segment], safe_z: f64, floor: f64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geom::{Bounds, P2};
+    use crate::geom::Bounds;
     use crate::tool::ToolType;
 
     fn bounds(side: f64) -> Bounds {
@@ -960,5 +1221,112 @@ mod tests {
         assert!(said.contains("4.000"), "{said}");
         assert!(said.contains("3.175"), "{said}");
     }
-}
 
+    #[test]
+    fn wave17_ascending_rest_shelves_reduce_dome_terraces_without_recutting() {
+        let tool = three_mm_flat();
+        let map = HeightMap::from_fn(bounds(24.0), 0.15, |x, y| -6.0 + (36.0 - x * x - y * y).max(0.0).sqrt());
+        let (nx, ny) = map.size();
+        let mut req = Rough3DRequest::new("bulk", &tool, Settings::default(), &map, -6.0);
+        req.axial_depth = Some(2.0);
+        req.stock_to_leave = 0.15;
+        req.residual_tolerance_mm = Some(0.01);
+        let (bulk, coarse) = plan(&req).expect("bulk");
+        assert_eq!(coarse.levels, 3);
+        let mut stock = WorkingStock::new(&req).expect("grid");
+        assert!(stock.sweep(&bulk.segments));
+        let remaining = |tops: &[f64]| {
+            tops.iter()
+                .enumerate()
+                .map(|(k, top)| {
+                    let part = map.cell_top((k % nx) as isize, (k / nx) as isize);
+                    assert!(*top >= part - ROUGH_EPS, "gouge at {k}: {top} < {part}");
+                    if part > -6.0 {
+                        *top - part
+                    } else {
+                        0.0
+                    }
+                })
+                .sum::<f64>()
+        };
+        let before = remaining(&stock.tops);
+        let initial = HeightMap::from_rows(map.bounds(), nx, ny, stock.tops.clone());
+        req.starting_stock = Some(&initial);
+        req.step_up_mm = Some(0.5);
+        let (rest, report) = plan(&req).expect("shelves");
+        assert!(report.step_up_levels > 1, "{report:?}");
+        assert_eq!(report.levels, report.step_up_levels, "no bulk recut");
+        assert!(stock.sweep(&rest.segments));
+        let after = remaining(&stock.tops);
+        assert!(after < before * 0.85, "{after} vs {before}");
+        let cleared = HeightMap::from_rows(map.bounds(), nx, ny, stock.tops);
+        req.starting_stock = Some(&cleared);
+        let (empty, report) = plan(&req).expect("second rest");
+        assert!(empty.segments.is_empty(), "{report:?}");
+        assert_eq!(report.levels, 0);
+        assert_eq!(report.cut_len, 0.0);
+    }
+
+    #[test]
+    fn wave17_skipped_bulk_level_starts_metal_shelf_entry_above_standing_stock() {
+        let tool = three_mm_flat();
+        // The tiny pit cannot take the cutter at -4. The single raised cell at
+        // the centre is too small to trigger the -2 bulk pass, but lies under
+        // the entry disc for the -3 shelf. The rest of the plate is already at -2.
+        let map = HeightMap::from_fn(bounds(12.0), 0.25, |x, y| {
+            if x > 5.75 && y > 5.75 { -4.0 } else { -3.0 }
+        });
+        let initial = HeightMap::from_fn(bounds(12.0), 0.25, |x, y| {
+            if x == 0.125 && y == 0.125 { -1.5 } else { -2.0 }
+        });
+        let mut req = Rough3DRequest::new("skipped", &tool, Settings::default(), &map, -4.0);
+        req.starting_stock = Some(&initial);
+        req.axial_depth = Some(2.0);
+        req.step_up_mm = Some(1.0);
+        req.material = "aluminum_6061".into();
+        let (op, report) = plan(&req).expect("safe shelf entry");
+        assert_eq!(report.levels, 1, "{report:?}");
+        assert_eq!(report.step_up_levels, 1);
+        let approach = op.segments.iter().find(|s| s.is_cut()).unwrap().to();
+        assert!((approach[2] + 1.5).abs() < ROUGH_EPS, "{approach:?}");
+        let first_cut = op.segments.windows(2).find(|w| w[1].to()[2] < -1.5).unwrap();
+        let a = P3::from_array(first_cut[0].to());
+        let b = P3::from_array(first_cut[1].to());
+        assert!(a.xy().dist(b.xy()) > 0.001, "vertical entry into metal: {a:?} -> {b:?}");
+        req.entry = EntryMode::Plunge;
+        assert!(plan(&req).is_err());
+    }
+
+    #[test]
+    fn wave17_roughing_rejects_invalid_rest_grids_and_shelf_heights() {
+        let tool = three_mm_flat();
+        let map = dome(20.0, 6.0);
+        let mut req = Rough3DRequest::new("rough", &tool, Settings::default(), &map, -4.0);
+        for up in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            req.step_up_mm = Some(up);
+            assert!(plan(&req).is_err());
+        }
+        req.step_up_mm = Some(0.5);
+        req.residual_tolerance_mm = Some(-1.0);
+        assert!(plan(&req).is_err());
+        req.residual_tolerance_mm = None;
+        let wrong = HeightMap::from_fn(bounds(21.0), 0.15, |_, _| 0.0);
+        req.starting_stock = Some(&wrong);
+        assert!(plan(&req).is_err());
+    }
+
+    #[test]
+    fn wave17_stock_clips_roughing_to_the_uncleared_side() {
+        let tool = three_mm_flat();
+        let map = HeightMap::from_fn(bounds(24.0), 0.15, |_, _| -3.0);
+        let initial = HeightMap::from_fn(bounds(24.0), 0.15, |x, _| if x < 4.0 { -2.95 } else { 0.0 });
+        let mut req = Rough3DRequest::new("patch", &tool, Settings::default(), &map, -3.0);
+        req.axial_depth = Some(1.0);
+        req.starting_stock = Some(&initial);
+        req.residual_tolerance_mm = Some(0.1);
+        let (path, report) = plan(&req).expect("localized rest");
+        assert_eq!(report.levels, 3);
+        assert!(path.segments.iter().all(|seg| seg.to()[0] > 0.0));
+        assert!((path.min_z() + 3.0).abs() < ROUGH_EPS);
+    }
+}

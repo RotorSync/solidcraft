@@ -478,6 +478,8 @@ pub enum Target {
     /// underside below the blank's top, mm: the row cuts past it (plus the breakthrough) so the
     /// column is gone and the seat under the part is left alone.
     Through { ring: Vec<P2>, centre: P2, diameter: f64, area: f64, floor: f64, mouth: f64 },
+    /// A surface-following rest pass. Only its measured sweep removes stock.
+    Surface,
     /// **Automatic edge-break / deburr pass**, proposed when the operator enables `cam.plan { deburr: ... }`.
     Deburr {
         edges: Vec<String>,
@@ -792,6 +794,7 @@ fn take_target(
                 stock.cut_region(&region, *depth);
             }
         }
+        Target::Surface => stock.cut_operation(motion, tool_diameter / 2., tool_tip),
         Target::Deburr { tool_slot, .. } => {
             if !motion.is_empty() {
                 if let Some(tool) = job.tool_for(Some(*tool_slot)) {
@@ -867,7 +870,7 @@ fn target_reaches(job: &CamJob, _body: Option<&solidcraft_doc::ModelBody>, targe
         Target::Engrave { loops, .. } => region_of_loops(&job.loops, loops).is_some_and(|r| r.contains(at)),
         Target::Level { planned, .. } => planned.contains(at),
         Target::Through { ring, .. } => Region::new(vec![ring.clone()]).contains(at),
-        Target::Outline { .. } | Target::Deburr { .. } => false,
+        Target::Outline { .. } | Target::Deburr { .. } | Target::Surface => false,
     }
 }
 
@@ -932,6 +935,79 @@ fn plan_stage(s: &Session, cmd: &'static str, stage: &str, rows: usize) -> Resul
         return Err(bad(cmd, super::cam::STOPPED));
     }
     Ok(())
+}
+
+/// Require a continuous slope through the sample on at least one axis.
+/// A single jump next to a planar wall is not a fillet or a ramp.
+pub(crate) fn sloped_residual(
+    part: &cam_verify::Target, stock: &StockModel, x: f64, y: f64, depth: f64, tolerance: f64,
+) -> bool {
+    let z = part.at(x, y);
+    if !z.is_finite() || z < -depth || stock.surface_at(x, y) <= z + tolerance {
+        return false;
+    }
+    let h = part.cell_mm;
+    [(h, 0.), (0., h)].into_iter().any(|(dx, dy)| {
+        let a = (z - part.at(x - dx, y - dy)) / h;
+        let b = (part.at(x + dx, y + dy) - z) / h;
+        a * b > 0. && a.abs().min(b.abs()) > 0.005 && a.abs().max(b.abs()) < 2.
+    })
+}
+
+fn surface_rest(
+    s: &Session, job: &CamJob, part: &cam_verify::Target, stock: &StockModel, count: usize, cmd: &'static str,
+) -> Option<PlanOp> {
+    let ball = job.tools.iter().filter(|t| t.tool.kind == cam_core::ToolType::Ball)
+        .min_by(|a, b| a.tool.diameter.total_cmp(&b.tool.diameter))?;
+    let limit = ball.tool.flute_length.min(job.stock.size[2]);
+    let tolerance = crate::cmd::cam_coverage::RESIDUAL_TOL_MM;
+    let bounds = job.stock.xy_bounds();
+    let h = part.cell_mm;
+    if !h.is_finite() || h <= 0. || bounds.width() * bounds.height() / (h * h) > 4_000_000. {
+        return None;
+    }
+    let mut samples = 0usize;
+    let mut depth = 0.0_f64;
+    for j in 0..(bounds.height() / h).round() as usize {
+        let y = bounds.min.y + (j as f64 + 0.5) * h;
+        for i in 0..(bounds.width() / h).round() as usize {
+            let x = bounds.min.x + (i as f64 + 0.5) * h;
+            if sloped_residual(part, stock, x, y, limit, tolerance) {
+                samples += 1;
+                depth = depth.max(-part.at(x, y));
+            }
+        }
+    }
+    let area = samples as f64 * h * h;
+    // Isolated edge pixels do not justify loading a ball mill.
+    if area < 8. * ball.tool.diameter.powi(2) || depth < MIN_CUT_MM {
+        return None;
+    }
+    let spec = CamOperation {
+        id: format!("plan-{}-parallel", count + 1),
+        tool: Some(ball.number),
+        depth: Some((depth + h).min(limit)),
+        rest_3d: true,
+        residual_tolerance_mm: Some(tolerance),
+        parallel_mode: Some("one_way_climb".into()),
+        ..planned_op("parallel")
+    };
+    let measured = measure_on(s, job, &spec, Some(stock), 0, cmd);
+    if std::env::var_os("CAM_DEBUG_STOCK").is_some() {
+        eprintln!("surface rest: {area:.2} mm2 depth {depth:.3} result {:?}", measured.as_ref().map(|m| m.motion.len()));
+    }
+    let m = measured.ok()?;
+    if m.motion.is_empty() || state_of(job, &spec) != "proposed" {
+        return None;
+    }
+    Some(PlanOp {
+        spec, target: Target::Surface, alternatives: Vec::new(), state: "proposed",
+        surface: 0., tool_source: "plan", tool_name: ball.name.clone(), tool_diameter: ball.tool.diameter,
+        rpm: m.settings.rpm.unwrap_or_default(), feed: m.settings.feed, plunge: m.settings.plunge,
+        stepdown: m.settings.stepdown, stepover: m.settings.stepover, est_seconds: m.seconds,
+        passes: m.levels, holes: Vec::new(), area, advisory: Some(format!("{area:.1} mm² of remaining sloped surface")),
+        estimated: false, stage: "single", leave: 0., finishes: None, coverage: None, winner: None, motion: m.motion,
+    })
 }
 
 /// Add one row to the plan and take its material off the stock model, in that order: the row was
@@ -1710,6 +1786,13 @@ struct Want {
     through_centre: Option<P2>,
 }
 
+/// Stock has to be gone across the entire bore. The tolerance used to
+/// identify coplanar faces would hide a final shallow cut.
+fn bore_disc_cleared(stock: &StockModel, hole: &Hole, depth: f64) -> bool {
+    stock.highest_surface_along(&[hole.centre], (hole.diameter * 0.5).max(0.05))
+        <= -depth + crate::cmd::cam_stock::GONE_MM
+}
+
 /// One planning pass over one rack: the operations it yields, and what a library cutter could
 /// still do for the features it could not cut.
 #[derive(Clone)]
@@ -1976,6 +2059,7 @@ fn no_standing_wall(id: &str, op: &str, target: &Target) -> String {
             "`{id}` is an `engrave` pass: the cone follows a groove's own line and the groove's walls are its own slope, so \
              there is no standing wall beside it for an allowance to stand on — an `engrave` takes `width`, and the depth follows"
         ),
+        Target::Surface => format!("`{id}` follows the remaining sloped stock without a planar wall allowance"),
         Target::Deburr { .. } => format!(
             "`{id}` is a `deburr` pass: the chamfer cutter breaks the cut edges to a target bevel `width` and leaves no wall allowance"
         ),
@@ -2611,7 +2695,7 @@ fn start_staging(
             return Err(bad(
                 cmd,
                 format!(
-                    "cannot accept additional operations on setup {}: `{rel_id}` already detached the part, so nothing may be machined after it",
+                    "cannot accept additional operations on setup {} because {rel_id}",
                     setup_label(site),
                 ),
             ));
@@ -3608,6 +3692,9 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
             .position(|op| {
                 op.state == "proposed"
                     && match &op.target {
+                        // A ball finish blends the sharp rim out of the stock.
+                        // Break supported edges while the closed rim still exists.
+                        Target::Surface => true,
                         Target::Outline { tabs: None, .. } => true,
                         Target::Outline { tabs: Some(t), .. } => t.count == 0 || t.width <= 0.0,
                         _ => false,
@@ -3641,6 +3728,39 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
         // A proposed outline can destroy the last bridge even with nominal tabs.
         // Rebuild the earlier prefix from committed stock, never from a released blank.
         let mut blocked = preview.as_ref().ok().and_then(|staged| deburr_attachment(s, staged, site, cmd));
+        // A tabbed profile can create the only supported outer rim. Try
+        // that outline while the rim is still sharp. Only defer the ball
+        // finish when the exact post-outline stock proves attachment.
+        if blocked.is_none() && !pinned && mode != "feature" && !job.is_rotary()
+            && let [surface, outline] = &pass.ops[at..]
+            && matches!(surface.target, Target::Surface)
+            && matches!(&outline.target, Target::Outline { tabs: Some(t), .. }
+                if t.count > 0 && t.width > 0. && t.height > 0.)
+            && outline.state == "proposed" && outline.spec.after.is_none()
+            && let Ok(prefix) = &preview
+        {
+            pass.ops.swap(at, at + 1);
+            let profiled = stage_rows(s, prefix.clone(), site, &pass.ops[..=at], at, cmd, |_| Some(String::new()));
+            if let Ok(next) = profiled
+                && next.released.is_none() && deburr_attachment(s, &next, site, cmd).is_none()
+                && let Ok(finish) = measure_on(s, &next.job, &pass.ops[at + 1].spec, Some(&next.stock), site, cmd)
+                && !finish.motion.is_empty()
+            {
+                let row = &mut pass.ops[at + 1];
+                row.motion = finish.motion;
+                row.est_seconds = finish.seconds;
+                row.passes = finish.levels;
+                at += 1;
+                preview = Ok(next);
+                order.after = pass.ops.iter().map(|op| op.spec.id.clone()).collect();
+                order.changes_after = sequence::tool_changes(pass.ops.iter().filter_map(|op| op.spec.tool));
+                order.moved = order.after != order.before;
+                order.words = format!("{} operations, {} tool change(s), finishing the surface after the held outline",
+                    pass.ops.len(), order.changes_after);
+            } else {
+                pass.ops.swap(at, at + 1);
+            }
+        }
         if blocked.is_some() && !job.is_rotary()
             && let Some(before) = pass.ops[..at].iter().position(|op| {
                 op.state == "proposed" && matches!(op.target, Target::Outline { .. })
@@ -4327,6 +4447,9 @@ fn hold_pass(
 /// may not be separated, which the run-order pass then honours.
 fn link_pairs(ops: &mut [PlanOp]) {
     for at in 0..ops.len() {
+        if ops[at].spec.after.is_some() {
+            continue;
+        }
         let Target::Finish { loops, .. } = &ops[at].target else { continue };
         let loops = loops.clone();
         let anchor = ops[..at]
@@ -6323,13 +6446,71 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
         // If earlier operations in this setup (such as a level pocket on the exact same bore floor)
         // have already cleared the entire disc of every hole in this group down to `group.depth`,
         // emitting a duplicate bore/drill would cut 100% air.
-        if !group.through
-            && group.holes.iter().all(|h| {
-                stock.highest_surface_along(&[h.centre], (h.diameter * 0.5).max(0.05))
-                    <= -group.depth + TOP_EPS
-            })
-        {
+        if !group.through && group.holes.iter().all(|h| bore_disc_cleared(&stock, h, group.depth)) {
             continue;
+        }
+        // The counterbore may share an axis with a much smaller pilot.
+        // Skip only a proven full disc. Where the level already opened the
+        // core, finish the remaining wall instead of helixing through air.
+        if job.is_rotary() && !group.through && group.op == "bore"
+            && let [hole] = group.holes.as_slice()
+            && let [ordinal] = group.loops.as_slice()
+        {
+            let radius = hole.diameter / 2.0;
+            let clear = crate::cmd::cam::job::swept_bore_radius(&stock, hole.centre, group.depth);
+            if clear >= radius {
+                continue;
+            }
+            let pilot = ops.iter().find(|row| match &row.target {
+                Target::Bore { holes, depth, .. } | Target::Drill { holes, depth, .. } =>
+                    *depth > group.depth && holes.iter().any(|h| {
+                        h.centre.dist(hole.centre) <= 0.005 && h.diameter < hole.diameter
+                    }),
+                _ => false,
+            });
+            // Keep the finish clear of the nominal CAD boundary by less
+            // than half the standard residual tolerance. Include this
+            // allowance explicitly in both the spec and the operator note.
+            let leave = 0.4 * crate::cmd::cam_coverage::RESIDUAL_TOL_MM;
+            let depth = group.depth - leave;
+            if let Some(pilot) = pilot
+                && let Some(tool) = job.tool_for(Some(group.slot))
+                && tool.tool.kind == cam_core::ToolType::Flat
+                && depth > 0.0 && radius > tool.tool.radius() + leave
+                && radius < tool.tool.diameter && clear > radius - tool.tool.radius()
+            {
+                let spec = CamOperation {
+                    id: format!("plan-{}-contour", ops.len() + 1),
+                    setup: site, tool: Some(tool.number), depth: Some(depth),
+                    side: Some("inside".to_string()),
+                    region: Some(CamRegion {
+                        loops: vec![*ordinal], polygon: Vec::new(), sketch: None,
+                        column: false, silhouette: false,
+                    }),
+                    cut: solidcraft_doc::cam::CamOverrides { stock_to_leave: Some(leave), ..Default::default() },
+                    after: Some(pilot.spec.id.clone()),
+                    ..planned_op("contour")
+                };
+                if let Ok(m) = measure(job, &spec, Some(&stock), part_map.as_ref(), cmd) {
+                    let row = PlanOp {
+                        alternatives: Vec::new(), state: state_of(job, &spec), spec,
+                        surface: stock.highest_surface_along(&[hole.centre], radius),
+                        tool_source: "plan", tool_name: tool.name.clone(), tool_diameter: tool.tool.diameter,
+                        rpm: m.settings.rpm.unwrap_or(0.0), feed: m.settings.feed, plunge: m.settings.plunge,
+                        stepdown: m.settings.stepdown, stepover: m.settings.stepover,
+                        est_seconds: m.seconds, passes: m.levels, holes: m.holes, area: m.area,
+                        advisory: Some(format!(
+                            "The level and coaxial pilot `{}` have opened at least Ø{:.3} mm to {:.3} mm depth. Finish loop {ordinal} (Ø{:.3} mm) with an inside contour to {depth:.3} mm, leaving {leave:.3} mm on the wall and floor.",
+                            pilot.spec.id, 2.0 * clear, group.depth, hole.diameter
+                        )),
+                        estimated: false, stage: "single", leave, finishes: None,
+                        coverage: m.coverage, winner: m.winner, motion: m.motion,
+                        target: Target::Finish { loops: group.loops.clone(), area: m.area, depth, through: false, leave },
+                    };
+                    push_op(&mut ops, &mut stock, job, part_body, row);
+                    continue;
+                }
+            }
         }
         let id = format!("plan-{}-{}", ops.len() + 1, group.op);
         let mut spec = CamOperation {
@@ -7453,6 +7634,13 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
     // surplus where the design is void, or names the place it cannot take (t_8c6a7260).
     reconcile_open_columns(job, site, &mut stock, &mut ops, &mut skipped, &mut warnings, part_body, before);
 
+    if site == 0 && !job.is_rotary() && !ops.is_empty()
+        && let Some(target) = part_map.as_ref()
+        && let Some(row) = surface_rest(s, job, target, &stock, ops.len(), cmd)
+    {
+        push_op(&mut ops, &mut stock, job, part_body, row);
+    }
+
     plan_stage(s, cmd, "the part's outline", ops.len())?;
     // --- the part's outline: released, not withheld --------------------------
     //
@@ -8034,15 +8222,17 @@ fn propose_auto_deburr(
     if let Some(reason) = detach_reason {
         skipped.push(PlanSkip {
             feature: format!("auto-deburr ({:.2} mm break)", cfg.width),
-            why: format!(
-                "an existing tabless release cut (`{reason}`) leaves the part detached or unverified on this setup, so auto-deburr refuses to run on an unheld part"
-            ),
+            why: if job.is_rotary() {
+                format!("auto-deburr requires a held part, but {reason}")
+            } else {
+                format!("an existing tabless release cut (`{reason}`) leaves the part detached or unverified on this setup, so auto-deburr refuses to run on an unheld part")
+            },
             ..PlanSkip::plain()
         });
         return Ok(());
     }
 
-    if at < ops.len() {
+    if ops[at..].iter().any(|op| matches!(op.target, Target::Outline { .. })) {
         skipped.push(PlanSkip {
             feature: "auto-deburr outer perimeter".to_string(),
             why: "auto-deburr runs before the release cut and skips the outer perimeter because attachment after the outline is not assured".to_string(),
@@ -10647,7 +10837,7 @@ fn blank_levels(
             .filter(|i| !face.loops.is_hole(*i) && face.loops.depth(*i) == 0)
             .map(|i| i as u64 + 1)
             .collect();
-        let probe = CamOperation {
+        let mut probe = CamOperation {
             id: format!("plan-{}-pocket", ops.len() + 1),
             face: Some(index as u64),
             member_faces: group.members.clone(),
@@ -10859,32 +11049,23 @@ fn blank_levels(
             // `measure` accepted, and `cam.plan.accept` threw the plan back where the flutes could not
             // reach (t_ab3b255a: the E13g lid's carried side, whose level rows would otherwise leave
             // that setup with no plan at all).
-            if !work.fits(inner) {
-                // A price alone cannot resolve a partial roof. Before banking
-                // any clearance there, test the proposed stepover against the
-                // same part map and chord walk used for a contour crossing a
-                // step. A centre ray alone can miss a lip at the far rim.
-                if !stepped
-                    && surface.is_some_and(|mesh| mesh.over_floor(face))
-                    && let Some(target) = part.as_ref()
-                {
-                    let spec = CamOperation {
-                        tool: Some(tool.number),
-                        cut: solidcraft_doc::cam::CamOverrides {
-                            stepover: if open { step } else { work.within_budget_stepover(inner, tool.tool.diameter) },
-                            ..Default::default()
-                        },
-                        ..probe.clone()
+            // A partial roof can be outside the actual swept path. Preserve
+            // that path when it clears, and measure a clipped replacement
+            // only when the candidate crosses retained material.
+            probe.clip_shelves = false;
+            if !work.fits(inner) && !(stepped
+                && crate::cmd::cam::plan::floor_components(&level_cleared).is_ok_and(|parts| parts.len() > 1))
+            {
+                if !stepped && surface.is_some_and(|mesh| mesh.over_floor(face)) {
+                    let Some(target) = part.as_ref() else {
+                        refusals.push(format!("T{} needs a surface map to check the shelf", tool.number));
+                        continue;
                     };
-                    match plan_proposed_on_face(s, job, &spec, Some(stock), cmd) {
+                    let mut trial = CamOperation { tool: Some(tool.number), ..probe.clone() };
+                    trial.cut.stepover = if open { step } else { work.within_budget_stepover(inner, tool.tool.diameter) };
+                    match plan_proposed_on_face(s, job, &trial, Some(stock), cmd) {
                         Ok((path, _)) => {
-                            if let Some(hit) = crate::cmd::cam::plan::contour_crosses_a_step(&path, tool, target, radius) {
-                                refusals.push(format!(
-                                    "T{} crosses material over face {index} at ({:.2}, {:.2}), {:.2} mm below the part surface at z = {:.2} mm",
-                                    tool.number, hit.at[0], hit.at[1], hit.into, hit.surface
-                                ));
-                                continue;
-                            }
+                            probe.clip_shelves = crate::cmd::cam::plan::contour_crosses_a_step(&path, tool, target, radius).is_some();
                         }
                         Err(e) => {
                             refusals.push(format!("T{}: {e}", tool.number));
@@ -10892,8 +11073,10 @@ fn blank_levels(
                         }
                     }
                 }
-                priced = Some((tool, work));
-                break;
+                if !probe.clip_shelves {
+                    priced = Some((tool, work));
+                    break;
+                }
             }
             let mut spec = CamOperation { tool: Some(tool.number), ..probe.clone() };
             spec.cut.stepover = step;
@@ -12340,7 +12523,7 @@ fn has_loop(target: &Target, ordinal: u64) -> bool {
         Target::Pocket { loops, .. } | Target::Drill { loops, .. } | Target::Bore { loops, .. } | Target::Finish { loops, .. } => loops.contains(&ordinal),
         Target::Engrave { loops, .. } => loops.contains(&ordinal),
         Target::Outline { loop_ordinal, .. } => *loop_ordinal == ordinal,
-        Target::Face { .. } | Target::Level { .. } | Target::Through { .. } | Target::Deburr { .. } => false,
+        Target::Face { .. } | Target::Level { .. } | Target::Through { .. } | Target::Deburr { .. } | Target::Surface => false,
     }
 }
 
@@ -12423,8 +12606,10 @@ impl Plan {
         }
         let (mut face, mut drill, mut bore, mut pocket, mut finish, mut outline, mut level, mut through, mut engrave, mut deburr) =
             (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+        let mut surfaces = 0;
         for op in &self.ops {
             match op.target {
+                Target::Surface => surfaces += 1,
                 Target::Face { .. } => face += 1,
                 Target::Drill { .. } => drill += 1,
                 Target::Bore { .. } => bore += 1,
@@ -12439,6 +12624,9 @@ impl Plan {
             }
         }
         let mut parts: Vec<String> = Vec::new();
+        if surfaces > 0 {
+            parts.push(format!("{surfaces} surface rest pass(es)"));
+        }
         if face > 0 {
             parts.push("the facing pass".to_string());
         }
@@ -12838,6 +13026,7 @@ impl PlanOp {
                     "cleared to the wall in one pass".to_string()
                 }
             ),
+            Target::Surface => format!("{tool} follows sloped material left above the part with a localized ball-nose raster"),
             Target::Engrave { loops, .. } if loops.is_empty() => self.advisory.clone().unwrap_or_default(),
             Target::Engrave { loops, area, width, depth } => format!(
                 "loop {} is a modelled groove — {:.3} mm across at the surface, {:.1} mm² of it — so no mill in the rack \
@@ -12899,6 +13088,7 @@ impl PlanOp {
                     if *through { ", cut through and broken out" } else { "" }
                 )
             }
+            Target::Finish { .. } if self.spec.op == "contour" => self.advisory.clone().unwrap_or_default(),
             Target::Finish { loops, area, depth, leave, .. } => format!(
                 "loop {} is what the roughing pass before this one left standing, so this is the finishing pass: a light one at {:.2} mm deep over {:.0} mm² that takes its {:.2} mm allowance off the wall and lands the floor the rough stepped over on the model, with {tool} — the last pass is light and the one before it is not",
                 loops.first().copied().unwrap_or(0),
@@ -16022,6 +16212,17 @@ mod power_hold_tests {
 #[cfg(test)]
 mod mouth_tests {
     use super::*;
+
+    #[test]
+    fn wave17_bore_retains_ten_micron_depth_increment() {
+        let mut stock = StockModel::blank([16., 16., 8.]);
+        let hole = Hole { centre: P2::ORIGIN, diameter: 4.0 };
+        stock.cut_disc(hole.centre, 3.0, 4.0);
+        assert!(bore_disc_cleared(&stock, &hole, 4.0));
+        assert!(!bore_disc_cleared(&stock, &hole, 4.01));
+        stock.cut_disc(hole.centre, 3.0, 4.01);
+        assert!(bore_disc_cleared(&stock, &hole, 4.01));
+    }
 
     fn circle(centre: P2, r: f64, n: usize) -> Vec<P2> {
         (0..n)

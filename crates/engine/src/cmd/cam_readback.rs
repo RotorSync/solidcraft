@@ -463,14 +463,12 @@ pub fn read_for_post(text: &str, post: &str) -> Readback {
             // the depth the tool happens to be at — which the check rightly calls a gouge the plan
             // has no move for. The rate is set above, which is the whole content of the block.
             //
-            // `G2 I… J…` with no axis word is **not** that: by the dialect's own rule its end point
-            // is the point it starts from, so it is a full circle, and that is how the bore's helix
-            // is written (a turn at depth, then a step). Dropping it makes the post's own arcs look
-            // like straight moves to everything downstream.
-            let whole_turn = !near(motion, 0.0) && !near(motion, 1.0) && i_word.is_some() && j_word.is_some();
-            if !whole_turn {
+            if near(motion, 0.0) || near(motion, 1.0) {
                 continue;
             }
+        }
+        if (near(motion, 2.0) || near(motion, 3.0)) && axe[0].is_none() && axe[1].is_none() {
+            rb.unreadable.push(Said { line, what: "a native arc needs an explicit X or Y endpoint".into() });
         }
         let before = pos.all();
         let after = pos.applied(axe);
@@ -880,99 +878,37 @@ pub fn round_trip(post: &Posted, rb: &Readback) -> Trip {
                         course = Some(target);
                         continue;
                     };
-                    match post.arcs {
-                        ArcMode::G2G3 => {
-                            if pair_by_endpoint(post, rb, &mut at, &mut op_of, oi, target, next, trip.segments, &op.id, &mut trip) {
-                                trip.carried.push(None);
-                                course = Some(target);
-                                continue;
-                            }
-                            let Some(m) = rb.moves.get(at) else {
-                                trip.faults.push(missing(&rb.moves, at, trip.segments, target, &op.id));
-                                trip.carried.push(None);
-                                course = Some(target);
-                                continue;
-                            };
-                            // A post that can interpolate an arc may still linearise one it will
-                            // not: the Carvera dialect writes `G2`/`G3` in the XY plane, so a
-                            // *helical* arc — a bore's entry — goes out as chords while the flat
-                            // ones stay arcs. The chain is accepted here on exactly the terms the
-                            // chord-mode post is held to, so a straight move is still a fault.
-                            if !matches!(m.kind, Kind::Arc { .. }) {
-                                let start = course.unwrap_or([0.0; 3]);
-                                let rate = expected_rate(seg, settings);
-                                if let Ok(Some(k)) = chord_chain(post, rb, &mut at, &mut op_of, oi, start, target, arc.center, arc.clockwise, rate) {
-                                    tool_held(&rb.moves[k], slot.as_ref(), &op.id, &mut trip);
-                                    trip.carried.push(Some(k));
-                                    course = Some(target);
-                                    continue;
-                                }
-                            }
-                            let mut bad = Vec::new();
-                            match m.kind {
-                                Kind::Arc { centre, clockwise } => {
-                                    let here = post.stock(m.to);
-                                    let c = post.stock([centre[0], centre[1], 0.0]);
-                                    if !near3(here, target, POS_TOL_MM) {
-                                        bad.push(format!(
-                                            "the plan's arc {} ends at X{:.3} Y{:.3} Z{:.3}",
-                                            trip.segments, target[0], target[1], target[2]
-                                        ));
-                                    }
-                                    if !near2([c[0], c[1]], arc.center, POS_TOL_MM) {
-                                        bad.push(format!("the plan's arc {} turns about X{:.3} Y{:.3}", trip.segments, arc.center[0], arc.center[1]));
-                                    }
-                                    if clockwise != arc.clockwise {
-                                        bad.push(format!(
-                                            "the plan's arc {} turns {}",
-                                            trip.segments,
-                                            if arc.clockwise { "clockwise (`G2`)" } else { "counter-clockwise (`G3`)" }
-                                        ));
-                                    }
-                                }
-                                _ => bad.push(format!(
-                                    "the plan's move {} is an arc to X{:.3} Y{:.3} Z{:.3} about X{:.3} Y{:.3} {} and the file \
-                                     has a {} instead — an arc that came out as a straight move",
-                                    trip.segments,
-                                    target[0],
-                                    target[1],
-                                    target[2],
-                                    arc.center[0],
-                                    arc.center[1],
-                                    if arc.clockwise { "clockwise" } else { "counter-clockwise" },
-                                    if matches!(m.kind, Kind::Rapid) { "`G0`" } else { "`G1`" }
-                                )),
-                            }
-                            if let (Some(want), Some(got)) = (expected_rate(seg, settings), m.feed)
-                                && (want - got).abs() > RATE_TOL_MM_MIN
-                            {
-                                bad.push(format!("the plan's arc {} runs at F{} mm/min", trip.segments, trim_num(want)));
-                            }
-                            if bad.is_empty() {
+                    let start = course.unwrap_or([0.0; 3]);
+                    let rate = expected_rate(seg, settings);
+                    let first = at;
+                    let result = if post.arcs == ArcMode::G2G3 && rb.moves.get(at).is_some_and(|m| matches!(m.kind, Kind::Arc { .. })) {
+                        // A turn occupies two blocks. Pair against the antipode first:
+                        // endpoint lookahead would skip that block as an extra move.
+                        native_arc(post, rb, at, start, target, arc.center, arc.clockwise, rate).map(|last| {
+                            op_of[at..=last].fill(oi);
+                            at = last + 1;
+                            Some(last)
+                        })
+                    } else {
+                        // A native post may linearise a turn that fails at file precision.
+                        chord_chain(post, rb, &mut at, &mut op_of, oi, start, target, arc.center, arc.clockwise, rate)
+                    };
+                    match result {
+                        Ok(last) => {
+                            for m in &rb.moves[first..at] {
                                 tool_held(m, slot.as_ref(), &op.id, &mut trip);
-                                op_of[at] = oi;
-                                trip.carried.push(Some(at));
-                                at += 1;
-                            } else {
-                                trip.faults.push(format!("line {}: {} — {}", m.line, describe(m, post), bad.join(", ")));
-                                trip.carried.push(None);
                             }
+                            trip.carried.push(last);
                         }
-                        ArcMode::Chord => {
-                            let start = course.unwrap_or([0.0; 3]);
-                            let rate = expected_rate(seg, settings);
-                            match chord_chain(post, rb, &mut at, &mut op_of, oi, start, target, arc.center, arc.clockwise, rate) {
-                                Ok(last) => {
-                                    if let Some(k) = last {
-                                        tool_held(&rb.moves[k], slot.as_ref(), &op.id, &mut trip);
-                                    }
-                                    trip.carried.push(last);
-                                }
-                                Err(why) => {
-                                    trip.faults.push(format!("the plan's move {}: {why}", trip.segments));
-                                    trip.carried.push(None);
-                                }
-                            }
+                        Err(why) => {
+                            let line = rb.moves.get(first).map_or(0, |m| m.line);
+                            let detail = if post.arcs == ArcMode::G2G3 && rb.moves.get(first).is_some_and(|m| matches!(m.kind, Kind::Feed)) {
+                                "an arc that came out as a straight move: "
+                            } else {
+                                ""
+                            };
+                            trip.faults.push(format!("line {line}: the plan's move {}: {detail}{why}", trip.segments));
+                            trip.carried.push(None);
                         }
                     }
                 }
@@ -1231,6 +1167,60 @@ fn slot_of(tool: &str) -> Option<i64> {
     tool.strip_prefix('T').and_then(|n| n.parse::<i64>().ok())
 }
 
+/// Match native blocks independently of the post. A whole turn must pass its
+/// antipode at half depth, and each block must carry the correct sweep. The
+/// sweep check catches a rounded short arc turned into almost a full circle.
+#[allow(clippy::too_many_arguments)]
+fn native_arc(
+    post: &Posted,
+    rb: &Readback,
+    at: usize,
+    start: [f64; 3],
+    target: [f64; 3],
+    centre: [f64; 2],
+    clockwise: bool,
+    rate: Option<f64>,
+) -> Result<usize, String> {
+    let full = dist2([target[0], target[1]], [start[0], start[1]]) < 1e-9;
+    let antipode = [2.0 * centre[0] - start[0], 2.0 * centre[1] - start[1], (target[2] + start[2]) / 2.0];
+    let mut expected_start = start;
+    let mut k = at;
+    for expected_end in full.then_some(antipode).into_iter().chain([target]) {
+        let Some(m) = rb.moves.get(k) else {
+            return Err("missing native arc block".into());
+        };
+        let (Kind::Arc { centre: c, clockwise: cw }, Some(from)) = (m.kind, m.from) else {
+            return Err(format!("line {}: expected a native arc with a known start", m.line));
+        };
+        let c = [c[0] - post.frame.dx, c[1] - post.frame.dy];
+        let a = post.stock(from);
+        let b = post.stock(m.to);
+        let r0 = dist2([a[0], a[1]], c);
+        let r1 = dist2([b[0], b[1]], c);
+        let sweep = |p: [f64; 3], q: [f64; 3], o: [f64; 2]| {
+            let d = (q[1] - o[1]).atan2(q[0] - o[0]) - (p[1] - o[1]).atan2(p[0] - o[0]);
+            (if clockwise { -d } else { d }).rem_euclid(std::f64::consts::TAU)
+        };
+        let error = (sweep(expected_start, expected_end, centre) - sweep(a, b, c)).abs();
+        // The centre and endpoint are each rounded once to the nearest micron.
+        const HALF_WORD: f64 = 0.000501;
+        if !near3(a, expected_start, POS_TOL_MM)
+            || !near3(b, expected_end, HALF_WORD)
+            || !near2(c, centre, HALF_WORD)
+            || cw != clockwise
+            || (from[0] == m.to[0] && from[1] == m.to[1])
+            || r0 == 0.0 || r1 == 0.0 || (r0 - r1).abs() > POS_TOL_MM
+            || error > 2.0 * (POS_TOL_MM / r0.min(r1)).min(1.0).asin()
+            || rate.is_some_and(|want| m.feed.is_none_or(|got| (want - got).abs() > RATE_TOL_MM_MIN))
+        {
+            return Err(format!("line {}: native arc geometry, direction or feed differs from the plan", m.line));
+        }
+        expected_start = expected_end;
+        k += 1;
+    }
+    Ok(k - 1)
+}
+
 /// A chord-mode arc: the chain of `G1` blocks on the planned circle, in the planned direction,
 /// ending at the planned point. Returns the index of the last block, or `None` when the arc is a
 /// single point (which has no chain to consume).
@@ -1247,13 +1237,20 @@ fn chord_chain(
     clockwise: bool,
     rate: Option<f64>,
 ) -> Result<Option<usize>, String> {
+    // A linearized arc is subject to the same vertical feed limit as any
+    // other G1. Derive the limit independently from each parsed block.
+    let plunge = post.doc.operations.get(op).and_then(|row| row.settings.plunge);
+    let chord_rate = |m: &Move| {
+        let limit = m.from.zip(plunge).and_then(|(a, p)| descent_limit(a, m.to, p));
+        rate.map(|nominal| limit.map_or(nominal, |max| nominal.min(max)))
+    };
     let radius = dist2([start[0], start[1]], centre);
     if !radius.is_finite() || radius <= CHORD_TOLERANCE_MM {
         // A degenerate arc: the post writes it as one straight move to the end.
         if let Some(m) = rb.moves.get(*at)
             && matches!(m.kind, Kind::Feed)
             && near3(post.stock(m.to), target, POS_TOL_MM)
-            && rate.is_none_or(|want| m.feed.is_some_and(|got| (want - got).abs() <= RATE_TOL_MM_MIN))
+            && chord_rate(m).is_none_or(|want| m.feed.is_some_and(|got| (want - got).abs() <= RATE_TOL_MM_MIN))
         {
             op_of[*at] = op;
             *at += 1;
@@ -1274,6 +1271,19 @@ fn chord_chain(
     let dz = target[2] - start[2];
     // XY rounding at the file's precision translates to angular uncertainty.
     let angle_tol = (POS_TOL_MM / radius).min(1.0).asin();
+    // On steep helices XY rounding can hide most of a turn's progress.
+    // Use the post's equal-angle subdivision count in that case, checking
+    // XY and Z separately instead of amplifying XY uncertainty into Z.
+    let z_uncertainty = dz.abs() * angle_tol / sweep;
+    let steep = z_uncertainty > POS_TOL_MM;
+    let z_tol = POS_TOL_MM + z_uncertainty.min(POS_TOL_MM);
+    let span = dist2([target[0], target[1]], [start[0], start[1]]);
+    let count = if post.arcs == ArcMode::G2G3 && (1e-9..=POS_TOL_MM).contains(&span) && sweep < std::f64::consts::PI {
+        1.0
+    } else {
+        let step = 2.0 * (1.0 - CHORD_TOLERANCE_MM / radius).acos();
+        (sweep / step).ceil().max(4.0)
+    };
     // The chain is walked on a cursor and only committed when it reaches the arc's end: a post may
     // linearise this arc (a helix) or not, and a probe that fails must leave the file where it was.
     let mut k = *at;
@@ -1287,16 +1297,10 @@ fn chord_chain(
         if dr > CHORD_TOLERANCE_MM + POS_TOL_MM {
             break;
         }
-        if let (Some(want), Some(got)) = (rate, m.feed)
-            && (want - got).abs() > RATE_TOL_MM_MIN
+        if let Some(want) = chord_rate(m)
+            && m.feed.is_none_or(|got| (want - got).abs() > RATE_TOL_MM_MIN)
         {
-            return Err(format!(
-                "line {}: a chord of the arc runs at F{} mm/min where the plan's arc runs at F{}: the text does not \
-                 carry the rate the plan states",
-                m.line,
-                trim_num(got),
-                trim_num(want)
-            ));
+            return Err(format!("line {}: a chord of the arc must run at F{} mm/min", m.line, trim_num(want)));
         }
         // Direction: the chord must turn the way the plan's arc does.
         let cross = (prev[0] - centre[0]) * (here[1] - centre[1]) - (prev[1] - centre[1]) * (here[0] - centre[0]);
@@ -1317,15 +1321,20 @@ fn chord_chain(
         }
         let dot = (prev[0] - centre[0]) * (here[0] - centre[0]) + (prev[1] - centre[1]) * (here[1] - centre[1]);
         progress += sign * cross.atan2(dot);
-        let want_z = start[2] + dz * (progress / sweep).clamp(0.0, 1.0);
-        if progress > sweep + angle_tol || (here[2] - want_z).abs() > POS_TOL_MM + dz.abs() * angle_tol / sweep {
+        let fraction = if steep { (chords + 1) as f64 / count } else { (progress / sweep).clamp(0.0, 1.0) };
+        let want_z = start[2] + dz * fraction;
+        let prior_z = m.from.map_or(prev[2], |p| post.stock(p)[2]);
+        if fraction > 1.0 || (progress - sweep * fraction).abs() > angle_tol
+            || (here[2] - want_z).abs() > z_tol
+            || (dz != 0.0 && (here[2] - prior_z) * dz.signum() < -1e-9)
+        {
             return Err(format!("line {}: arc progress disagrees with the planned helix, expected Z{want_z:.4}", m.line));
         }
         seen.push(k);
         k += 1;
         chords += 1;
         prev = here;
-        if near3(here, target, POS_TOL_MM) && (progress - sweep).abs() <= angle_tol {
+        if (!steep || fraction == 1.0) && near3(here, target, POS_TOL_MM) && (progress - sweep).abs() <= angle_tol {
             last = Some(k - 1);
             break;
         }
@@ -1385,16 +1394,9 @@ pub fn program_of(plan: &Program, rb: &Readback, trip: &Trip, post: &Posted, cho
         for seg in &op.segments {
             match trip.carried.get(seg_index).copied().flatten() {
                 Some(k) => {
-                    if seg.kind == "arc" {
-                        // The file carries this arc as one `G2`/`G3` or as a chain of chords, and the
-                        // round trip has already proved the chain is on the planned circle, turns the
-                        // planned way and reaches the planned end. The simulator is handed the **plan's
-                        // own chord chain** rather than the file's: the post linearises at its own (much
-                        // finer) tolerance, so the two chains are the same circle walked in a different
-                        // number of steps, and two step counts are two rasters — the two reports would
-                        // disagree about a cell instead of about the program. Nothing is hidden by it:
-                        // a centre, direction or end the file got wrong is a round-trip fault, and
-                        // the operation's own cutter is what the chain runs under.
+                    if seg.kind == "arc" && post.arcs == ArcMode::Chord {
+                        // The default chord profile retains its matched raster. Native
+                        // arcs and their fallback lines take the parsed-block path below.
                         if let Some(arc) = seg.arc.as_ref() {
                             // Same rule as `push_file_move`: the operation the round trip placed
                             // this block in is the authority on the cutter, because a hand-fitted
@@ -1425,9 +1427,6 @@ pub fn program_of(plan: &Program, rb: &Readback, trip: &Trip, post: &Posted, cho
                                     slot: slot_i,
                                     op,
                                     index: moves.len(),
-                                    // An arc written as one `G2`/`G3` is one block, so every chord of
-                                    // the chain names its line: the operator who jumps there sees
-                                    // the single block that produced the whole sweep.
                                     line: u32::try_from(rb.moves.get(k).map_or(0, |m| m.line)).unwrap_or(0),
                                 });
                                 prev = Some(end);
@@ -1446,7 +1445,7 @@ pub fn program_of(plan: &Program, rb: &Readback, trip: &Trip, post: &Posted, cho
                                 // within `POS_TOL_MM`, so taking the plan's value here hides nothing a
                                 // fault would not have caught; it stops the two reports disagreeing
                                 // about a cell.
-                                let snap = (next == k).then(|| Snap { to: seg.to, centre: seg.arc.as_ref().map(|a| a.center) });
+                                let snap = (next == k && seg.kind != "arc").then_some(seg.to);
                                 at[next] = moves.len();
                                 push_file_move(&mut moves, &mut prev, m, next, plan, trip, post, chord, snap);
                             }
@@ -1499,14 +1498,6 @@ pub fn program_of(plan: &Program, rb: &Readback, trip: &Trip, post: &Posted, cho
     Program { moves, ops: plan.ops.clone(), tools: plan.tools.clone(), spindle: Some(spindle) }
 }
 
-/// Where a block that carries a planned segment *should* end: the plan's own value, taken instead
-/// of the file's three-decimal rounding of it.
-#[derive(Clone, Copy, Debug)]
-struct Snap {
-    to: [f64; 3],
-    centre: Option<[f64; 2]>,
-}
-
 /// One block of the file as the simulator's move (or the chord chain its arc is walked as), with
 /// the cutter the file had loaded and the operation the round trip placed it in.
 #[allow(clippy::too_many_arguments)]
@@ -1519,7 +1510,7 @@ fn push_file_move(
     trip: &Trip,
     post: &Posted,
     chord: f64,
-    snap: Option<Snap>,
+    snap: Option<[f64; 3]>,
 ) {
     // **The cutter is the plan's own, not the word the file happens to carry.** The round trip
     // above has already proved every block belongs to its operation, and that a load the file does
@@ -1535,16 +1526,16 @@ fn push_file_move(
         |o| o.tool.min(plan.tools.len().saturating_sub(1)),
     );
     let radius = plan.tools.get(slot).map_or(0.0, |t| t.radius);
-    let to = snap.map_or_else(|| post.stock(m.to), |s| s.to);
+    let to = snap.unwrap_or_else(|| post.stock(m.to));
     match m.kind {
         Kind::Arc { centre, clockwise } => {
-            let start = prev.unwrap_or(to);
-            let c = snap.and_then(|s| s.centre).unwrap_or_else(|| {
-                let c = post.stock([centre[0], centre[1], 0.0]);
-                [c[0], c[1]]
-            });
-            for end in arc_points(start, to, [c[0], c[1]], clockwise, chord) {
-                let from = prev.unwrap_or(end);
+            // Use the rounded modal start even if the preceding linear move
+            // was snapped for raster alignment. Every half has its own line.
+            let start = m.from.map_or(to, |p| post.stock(p));
+            let c = [centre[0] - post.frame.dx, centre[1] - post.frame.dy];
+            *prev = Some(start);
+            for end in arc_points(start, to, c, clockwise, chord) {
+                let from = prev.unwrap_or(start);
                 moves.push(VerifyMove { arc_pad: super::cam_verify::arc_padding(from, end, c), feed: m.feed, from, to: end, rapid: false, radius, slot, op, index: moves.len(), line: u32::try_from(m.line).unwrap_or(0) });
                 *prev = Some(end);
             }
@@ -1586,7 +1577,7 @@ fn arc_points(start: [f64; 3], end: [f64; 3], centre: [f64; 2], clockwise: bool,
         let f = f64::from(k) / f64::from(n);
         let a = a0 + sweep * f;
         let p = [centre[0] + radius * a.cos(), centre[1] + radius * a.sin(), start[2] + (end[2] - start[2]) * f];
-        out.push(p);
+        out.push(if k == n { end } else { p });
     }
     out
 }

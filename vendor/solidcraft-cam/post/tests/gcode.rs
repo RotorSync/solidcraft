@@ -970,3 +970,73 @@ fn wave11_in_file_probe_cannot_start_a_hand_loaded_cutter() {
     let normal = CarveraPost::new().render(&job).unwrap();
     assert!(!normal.lines().any(|l| l.starts_with("M6 ")));
 }
+
+#[test]
+fn wave17_full_circle_and_helical_turn_have_explicit_endpoints() {
+    let job = r#"{
+        "schema":"solidcraft-cam/toolpath/1", "units":"mm",
+        "stock":{"size":[40,40,10], "origin":"top_center"},
+        "tools":[{"id":"T1","type":"flat","diameter":3,"rpm":12000}],
+        "operations":[{"id":"op1","type":"bore","tool":"T1",
+            "settings":{"feed":800,"plunge":200},
+            "segments":[
+                {"kind":"rapid","to":[-5,0,-1]},
+                {"kind":"arc","to":[-5,0,-1],"arc":{"center":[0,0],"clockwise":true}},
+                {"kind":"arc","to":[-5,0,-3],"arc":{"center":[0,0],"clockwise":false}}
+            ]
+        }]
+    }"#;
+    for g in [render_grbl(job), CarveraPost::new().with_arcs().render(&load(job).unwrap()).unwrap()] {
+        let arcs: Vec<_> = g.lines().filter(|l| l.starts_with("G2 ") || l.starts_with("G3 ")).collect();
+        assert_eq!(arcs, [
+            "G2 X25.000 I5.000 J0.000 F800",
+            "G2 X15.000 I-5.000 J0.000",
+            "G3 X25.000 Z-2.000 I5.000 J0.000",
+            "G3 X15.000 Z-3.000 I-5.000 J0.000",
+        ]);
+    }
+}
+
+#[test]
+fn wave17_rounded_collapsed_or_inconsistent_arc_becomes_feed() {
+    for end in ["[5,0.0002,-1]", "[0,5.003,-1]"] {
+        let job = r#"{
+            "schema":"solidcraft-cam/toolpath/1", "units":"mm",
+            "stock":{"size":[40,40,10], "origin":"top_center"},
+            "tools":[{"id":"T1","type":"flat","diameter":3,"rpm":12000}],
+            "operations":[{"id":"op1","type":"contour","tool":"T1",
+                "settings":{"feed":800,"plunge":200},
+                "segments":[
+                    {"kind":"rapid","to":[5,0,-1]},
+                    {"kind":"arc","to":END,"arc":{"center":[0,0],"clockwise":false}}
+                ]
+            }]
+        }"#.replace("END", end);
+        let g = render_grbl(&job);
+        assert!(g.contains("\nG1 "), "{g}");
+        assert!(!g.contains("\nG3 "), "{g}");
+    }
+}
+
+#[test]
+fn wave17_collapsed_helix_clamps_linear_descent_to_plunge_feed() {
+    let job = r#"{
+        "schema":"solidcraft-cam/toolpath/1", "units":"mm",
+        "stock":{"size":[40,40,10], "origin":"top_center"},
+        "tools":[{"id":"T1","type":"flat","diameter":3,"rpm":12000}],
+        "operations":[{"id":"op1","type":"bore","tool":"T1",
+            "settings":{"feed":800,"plunge":200},
+            "segments":[
+                {"kind":"rapid","to":[5,0,-1]},
+                {"kind":"arc","to":[5,0.0002,-3],"feed":800,"arc":{"center":[0,0],"clockwise":false}},
+                {"kind":"feed","to":[6,0,-3]}
+            ]
+        }]
+    }"#;
+    for text in [render_grbl(job), render_carvera(job), CarveraPost::new().with_arcs().render(&load(job).unwrap()).unwrap()] {
+        let mut feeds = text.lines().filter(|l| l.starts_with("G1 "));
+        let descent = feeds.next().expect("linearized descent");
+        assert!(descent.contains(" Z-") && descent.ends_with(" F200"), "{text}");
+        assert!(feeds.any(|line| line.contains("X26.000") && line.ends_with(" F800")), "{text}");
+    }
+}
