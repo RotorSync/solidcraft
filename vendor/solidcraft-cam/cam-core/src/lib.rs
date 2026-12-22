@@ -27,6 +27,7 @@
     )
 )]
 
+pub mod calibration;
 pub mod contour;
 pub mod direction;
 pub mod dxf;

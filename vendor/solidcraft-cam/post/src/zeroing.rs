@@ -98,9 +98,14 @@ fn head(z: &Zeroing) -> Vec<String> {
 /// [`MAX_PROBE_FEED_MM_MIN`], a travel past [`MAX_PROBE_TRAVEL_MM`], a gap the travel cannot
 /// cover, a probe tip that does not fit the bore, a rotary index that is not half a turn.
 pub fn render(z: &Zeroing, frame: &Frame) -> Result<Vec<String>, PostError> {
+    render_with_park(z, frame, &crate::model::Rotary::default())
+}
+
+pub(crate) fn render_with_park(z: &Zeroing, frame: &Frame, park: &crate::model::Rotary) -> Result<Vec<String>, PostError> {
     z.check()?;
     let kind = z.kind.trim().to_ascii_lowercase();
     let mut out = head(z);
+    out.extend(["M5".into(), "G4 S3".into()]);
     // `M493.2 T<slot>` is the hand-loaded declaration: no axis motion, no probing, no ATC cycle.
     // `M6 T<slot>` is the alternative that fetches the probe from the rack (and measures it);
     // never the other way round, because an ATC cycle on a machine whose probe is already in the
@@ -125,7 +130,7 @@ pub fn render(z: &Zeroing, frame: &Frame) -> Result<Vec<String>, PostError> {
         "face" => face(z, frame, &mut out),
         "bore" => centre(z, frame, &mut out, false),
         "boss" => centre(z, frame, &mut out, true),
-        "rotary" => rotary(z, frame, &mut out),
+        "rotary" => rotary(z, frame, park, &mut out),
         other => Err(PostError::BadZeroing(format!(
             "`{other}` is not a zeroing routine this post writes: corner, face, bore, boss or rotary"
         ))),
@@ -169,38 +174,44 @@ fn capture(reg: &str, system: u32) -> String {
 /// **corner** — the two faces that meet at the corner, X and Y.
 ///
 /// The probe stands off the corner by the tip radius plus the gap, travels along each face's
-/// normal, and the zero is written one tip radius in from each contact: the tip's *centre*
-/// touches the face, the face is the zero.
+/// normal, then corrects each hit by the ball radius and subtracts the face's programmed
+/// work coordinate. This preserves the cutting origin even at the opposite corner.
 fn corner(z: &Zeroing, frame: &Frame, out: &mut Vec<String>) -> Result<(), PostError> {
     let r = z.tip / 2.0;
     let (sx, sy) = z.corner_sides();
     let at = frame.point(z.at);
+    // The commanded coordinate tracks the ball centre. Keep the full
+    // requested clearance below the ball on both approaches and the exit.
+    let clear = coord(at[2] + r + z.clearance);
     let (x0, y0) = (stand_off(at[0], sx, r, z.gap), stand_off(at[1], sy, r, z.gap));
 
     out.push(comment(&format!(
         "probe :: corner {} — the {} and {} faces, one hit each",
         z.corner, if sx < 0.0 { "-X" } else { "+X" }, if sy < 0.0 { "-Y" } else { "+Y" }
     )));
-    out.push(format!("G90 G0 Z{}", coord(at[2] + z.clearance)));
-    out.push(format!("G0 X{} Y{}", coord(x0), coord(y0)));
+    out.push(format!("G90 G0 Z{clear}"));
+    out.push(format!("G0 X{} Y{}", coord(x0), coord(at[1] - sy * (r + z.gap))));
     out.push(format!("G0 Z{}", coord(at[2] + z.work_z)));
     // X: travel toward the face (`-sx`), capture, retract away from it (`+sx`).
     out.push(probe_line("X", -sx * z.travel, z.feed));
     out.push(capture("101", 5021));
     out.push(jog("X", sx * z.retract));
-    out.push(format!("G90 G0 Y{}", coord(y0)));
+    // Cross the corner above stock, then descend outside Y with X inset.
+    out.push(format!("G90 G0 Z{clear}"));
+    out.push(format!("G0 X{} Y{}", coord(at[0] - sx * (r + z.gap)), coord(y0)));
+    out.push(format!("G0 Z{}", coord(at[2] + z.work_z)));
     out.push(probe_line("Y", -sy * z.travel, z.feed));
     out.push(capture("102", 5022));
     out.push(jog("Y", sy * z.retract));
-    out.push(format!("G90 G0 Z{}", coord(at[2] + z.clearance)));
+    out.push(format!("G90 G0 Z{clear}"));
     // Both zeroes in one write, so the WCS does not move under a move that is still to come.
     out.push(format!(
         "G10 L2 P{} X[{}] Y[{}]",
         z.wcs,
-        offset_expr("101", -sx * r),
-        offset_expr("102", -sy * r)
+        offset_expr("101", -sx * r - at[0]),
+        offset_expr("102", -sy * r - at[1])
     ));
-    out.push(comment("probe :: X0 Y0 are the two probed faces; Z is left as it was"));
+    out.push(comment("probe :: the measured faces locate the job origin; Z is left as it was"));
     Ok(())
 }
 
@@ -309,67 +320,37 @@ fn centre(z: &Zeroing, frame: &Frame, out: &mut Vec<String>, boss: bool) -> Resu
     Ok(())
 }
 
-/// **rotary** — the 4th axis's centreline, from one face probed at A0 and its opposite at A180.
-///
-/// The two hits of a pair sit symmetrically about the axis *as measured from the tip's centre*,
-/// so their midpoint is the axis plus one part-radius plus one tip-radius: both are known, both
-/// are subtracted. Nothing here assumes the part is centred in the chuck — only that the two
-/// faces are opposed, which is what "the opposite face" means.
-///
-/// Between the index and back, the approach is the one `M495`'s `R` buys: Z clear, Y clear,
-/// *then* the A move, then back in. A and Y move together on a 4th-axis machine, so a Y that
-/// stayed in while A turned would sweep the probe through the chuck.
-fn rotary(z: &Zeroing, frame: &Frame, out: &mut Vec<String>) -> Result<(), PostError> {
+/// Measure +Z and +Y at opposite indices. Park in machine coordinates
+/// before every rotation, including the initial orientation and return.
+fn rotary(z: &Zeroing, frame: &Frame, park: &crate::model::Rotary, out: &mut Vec<String>) -> Result<(), PostError> {
     let r = z.tip / 2.0;
     let (ry, rz) = (z.radius[0], z.radius[1]);
-    let at = frame.point(z.at);
-    let axis = z.axis.trim().to_ascii_uppercase();
-    let axis = if axis.is_empty() { "A".to_string() } else { axis };
-
-    out.push(comment(&format!(
-        "probe :: rotary — a face at {axis}0 and its opposite at {axis}{}, top ({}-Z) and front (-Y)",
-        trim_num(z.index_deg),
-        axis
-    )));
-    out.push(format!("G90 G0 Z{}", coord(at[2] + z.clearance)));
-    out.push(format!("G0 {axis}0"));
-    out.push(format!("G0 X{} Y{}", coord(at[0]), coord(at[1] + ry + r + z.gap)));
-    // A0: the top face first (it is the one the operator can see), then the front face.
-    out.push(format!("G0 Z{}", coord(at[2] + rz + r + z.gap)));
-    out.push(probe_line("Z", -z.travel, z.feed));
-    out.push(capture("101", 5023));
-    out.push(jog("Z", z.retract));
-    out.push(format!("G0 Z{}", coord(at[2] + rz + r + z.gap)));
-    out.push(format!("G0 Y{}", coord(at[1] + ry + r + z.gap)));
-    out.push(probe_line("Y", -z.travel, z.feed));
-    out.push(capture("102", 5022));
-    out.push(jog("Y", z.retract));
-
-    // R-style index: out in Z, out in Y, then turn, then back in Y before Z.
-    out.push(format!("G90 G0 Z{}", coord(at[2] + z.clearance)));
-    out.push(format!("G0 Y{}", coord(at[1])));
-    out.push(format!("G0 {axis}{}", trim_num(z.index_deg)));
-    out.push(format!("G0 Y{}", coord(at[1] + ry + r + z.gap)));
-    out.push(comment("probe :: the opposite faces are up now — same two probes, same bounds"));
-
-    out.push(format!("G0 Z{}", coord(at[2] + rz + r + z.gap)));
-    out.push(probe_line("Z", -z.travel, z.feed));
-    out.push(capture("103", 5023));
-    out.push(jog("Z", z.retract));
-    out.push(format!("G0 Z{}", coord(at[2] + rz + r + z.gap)));
-    out.push(format!("G0 Y{}", coord(at[1] + ry + r + z.gap)));
-    out.push(probe_line("Y", -z.travel, z.feed));
-    out.push(capture("104", 5022));
-    out.push(jog("Y", z.retract));
-
-    // Safe way home: clear, then turn back to A0, then park.
-    out.push(format!("G90 G0 Z{}", coord(at[2] + z.clearance)));
-    out.push(format!("G0 Y{}", coord(at[1])));
-    // Absolute, and `0` rather than `-index_deg`: `G0 A-180` is still half a turn round, so the
-    // part would be left upside down while the comment said it was back at zero.
-    out.push(format!("G0 {axis}0"));
-    out.push(format!("G0 Z{}", coord(at[2] + z.clearance)));
-    // `#<a0>+#<a180>` over two, less the part radius and the tip radius; `#2000` for Z.
+    let [x, y, depth] = frame.point(z.at);
+    let axis = &z.axis;
+    let clear = format!("G0 Z{}", coord(depth + z.clearance));
+    let index = |out: &mut Vec<String>, a: f64| {
+        out.push("G90".into());
+        out.push(format!("G53 G0 Z{}", coord(park.park_z)));
+        out.push(format!("G53 G0 Y{}", coord(park.safe_y)));
+        out.push(format!("G0 {axis}{}", trim_num(a)));
+    };
+    for (a, top, side) in [(0., "101", "102"), (z.index_deg, "103", "104")] {
+        index(out, a);
+        out.push(format!("G0 X{} Y{}", coord(x), coord(y)));
+        out.push(format!("G0 Z{}", coord(depth + rz + r + z.gap)));
+        out.push(probe_line("Z", -z.travel, z.feed));
+        out.push(capture(top, 5023));
+        out.push(jog("Z", z.retract));
+        out.push("G90".into());
+        out.push(clear.clone());
+        out.push(format!("G0 Y{}", coord(y + ry + r + z.gap)));
+        out.push(format!("G0 Z{}", coord(depth)));
+        out.push(probe_line("Y", -z.travel, z.feed));
+        out.push(capture(side, 5022));
+        out.push(jog("Y", z.retract));
+    }
+    index(out, 0.);
+    // `#<a0>+#<a180>` over two, less the blank radius and the tip radius; `#2000` for Z.
     out.push(format!(
         "G10 L2 P{} Y[[#102+#104]/2{}] Z[[#101+#103]/2{}-#2000]",
         z.wcs,
@@ -377,8 +358,8 @@ fn rotary(z: &Zeroing, frame: &Frame, out: &mut Vec<String>) -> Result<(), PostE
         offset_expr_terms(-(rz + r))
     ));
     out.push(comment(&format!(
-        "probe :: Y0 Z0 are the axis centreline: midpoint less the {} mm part radius and the {} mm \
-         tip radius; A is back at 0",
+        "probe :: Y0 Z0 are the axis centreline: midpoint less the {} mm blank radius and the {} mm \
+         tip radius; {axis} is back at 0",
         trim_num(ry),
         trim_num(r)
     )));
@@ -412,10 +393,11 @@ pub const MAX_PROBE_TRAVEL_MM: f64 = 25.0;
 impl Zeroing {
     /// The sides of the corner, as `(x, y)`: `-1` where the stand-off is on the low side.
     pub fn corner_sides(&self) -> (f64, f64) {
-        match self.corner.trim().to_ascii_lowercase().as_str() {
-            "bottom_right" => (1.0, -1.0),
-            "top_left" => (-1.0, 1.0),
-            "top_right" => (1.0, 1.0),
+        let key: String = self.corner.to_ascii_lowercase().chars().filter(char::is_ascii_alphanumeric).collect();
+        match key.as_str() {
+            "frontright" | "bottomright" => (1.0, -1.0),
+            "backleft" | "topleft" => (-1.0, 1.0),
+            "backright" | "topright" => (1.0, 1.0),
             _ => (-1.0, -1.0),
         }
     }
@@ -444,6 +426,36 @@ impl Zeroing {
             "rotary" => format!("rotary centre at A{}", trim_num(self.index_deg)),
             other => other.to_string(),
         }
+    }
+
+    /// Check against the current blank at export too, including restored jobs.
+    pub fn check_stock(&self, size: [f64; 3]) -> Result<(), PostError> {
+        self.check_corner_stock(size)?;
+        // These dimensions also enter G10. Inflating a radius for clearance
+        // would move the measured centreline by the same amount.
+        if self.kind.trim().eq_ignore_ascii_case("rotary") {
+            for (radius, span) in self.radius.iter().zip(&size[1..]) {
+                if !span.is_finite() || !radius.is_finite() || (radius - span / 2.).abs() > 1e-6 {
+                    return Err(PostError::BadZeroing("rotary radii must match half the physical blank width and height".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn check_corner_stock(&self, size: [f64; 3]) -> Result<(), PostError> {
+        if self.kind.trim().eq_ignore_ascii_case("corner") {
+            let (sx, sy) = self.corner_sides();
+            let inset = self.tip / 2. + self.gap;
+            if !self.at.iter().all(|v| v.is_finite()) || (self.at[0] - sx * size[0] / 2.).abs() > 1e-6
+                || (self.at[1] - sy * size[1] / 2.).abs() > 1e-6
+                || self.at[2].abs() > 1e-6 || self.work_z <= -size[2] || self.work_z >= 0.
+                || size[0].min(size[1]) <= inset + 0.001 || self.wcs != 0
+            {
+                return Err(PostError::BadZeroing("corner must match the stock, touch inside both edges and update the active WCS".into()));
+            }
+        }
+        Ok(())
     }
 
     /// Refuse a routine whose numbers cannot be honest.
@@ -507,6 +519,9 @@ impl Zeroing {
             ));
         }
         let kind = self.kind.trim().to_ascii_lowercase();
+        if kind == "corner" && self.clearance <= self.tip / 2. + 0.001 {
+            return bad("corner clearance must exceed the stylus radius, including coordinate rounding".into());
+        }
         if kind == "bore" || kind == "boss" {
             if !self.diameter.is_finite() || self.diameter <= 0.0 {
                 return bad(format!(
@@ -535,7 +550,10 @@ impl Zeroing {
             }
         }
         if kind == "rotary" {
-            if (self.index_deg.abs() - 180.0).abs() > 1e-9 {
+            if !matches!(self.axis.as_str(), "A" | "B" | "C") {
+                return bad("rotary axis must be exactly A, B or C".into());
+            }
+            if self.index_deg.abs() != 180.0 {
                 return bad(format!(
                     "the rotary routine indexes {:.3}°: only half a turn puts the opposite face where \
                      the first one was, which is what makes the midpoint the axis",
@@ -544,14 +562,14 @@ impl Zeroing {
             }
             if !self.radius[0].is_finite() || self.radius[0] <= 0.0 || !self.radius[1].is_finite() || self.radius[1] <= 0.0 {
                 return bad(format!(
-                    "the part's half-size about the axis is {:?} mm in Y and Z: both have to be more \
+                    "the blank's half-size about the axis is {:?} mm in Y and Z: both have to be more \
                      than nothing for the stand-off to sit outside the part",
                     self.radius
                 ));
             }
             // The first move of a rotary routine descends onto the top face from above the part, so
             // the clearance has to clear the part, not only the stand-off.
-            if self.clearance <= self.radius[1] + self.gap + 1.0 {
+            if self.clearance <= self.radius[1] + self.tip / 2.0 + self.gap + 1.0 {
                 return bad(format!(
                     "the clearance {:.3} mm above the axis is not above the part, whose top is \
                      {:.3} mm up and whose probe stands {:.3} mm clear of it: a lift that starts \
@@ -561,8 +579,8 @@ impl Zeroing {
                     self.gap
                 ));
             }
-            if self.radius[0] + self.tip / 2.0 + self.gap < 0.0 {
-                return bad("the rotary stand-off is inside the part".to_string());
+            if self.gap <= 0.001 || self.travel - self.gap <= 0.001 {
+                return bad("rotary stand-off and search must clear the blank after coordinate rounding".into());
             }
         }
         if !matches!(
@@ -575,6 +593,9 @@ impl Zeroing {
         }
         // The Carvera wireless probe (slot T0) is Z-only: lateral X/Y probing snaps the probe.
         // Only Z-face probing is allowed with T0; XY routines require the wired 3D probe (e.g. T999990).
+        if self.slot != 0 && !crate::calibration::wired(self.slot) {
+            return Err(PostError::BadZeroing("expected T0 or a reserved Community 3D probe number".into()));
+        }
         if self.slot == 0 && kind != "face" {
             return bad(format!(
                 "the Carvera wireless probe (T0) is Z-only and cannot run `{kind}` X/Y probing; \

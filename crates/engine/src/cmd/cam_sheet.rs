@@ -279,8 +279,14 @@ pub fn sheet_of(
         // `CamJob::setup_zero_sentence` — the same resolution the posted file is written through —
         // so the page cannot name a corner the program did not use, and the paragraph an operator
         // used to type onto this page by hand ("subtract 174.625 from Y") is generated instead.
+        let probe = probe_sheet(job, 1);
+        let action = if probe.is_some() {
+            "Check registration before probing. Locate X0 Y0"
+        } else {
+            "BY HAND — nothing here writes or checks this origin on the machine: touch X0 Y0"
+        };
         let zero_corner_words = format!(
-            "BY HAND — nothing here writes or checks this origin on the machine: touch X0 Y0 {} — {}. Every X and Y in this program is measured from that corner",
+            "{action} {} — {}. Every X and Y in this program is measured from that corner",
             crate::cmd::cam_flip::zero_corner_phrase(fold.as_ref(), &a_corners, &b_corners, zero_corner),
             job.setup_zero_sentence(1)
         );
@@ -295,6 +301,7 @@ pub fn sheet_of(
             .as_ref()
             .map_or_else(|| "over, in the flip this page prints above".to_string(), |f| f.over_words());
         CamSheetSideView {
+            probe,
             setup: "b".to_string(),
             blank_xy: centre,
             corners: side.map_or([[0.0; 2]; 4], |s| s.corners),
@@ -348,7 +355,7 @@ pub fn sheet_of(
         origin: job.setup_zero_sentence(0),
         origin_kind: job.origin.kind.clone(),
         origin_zero: origin_frame_zero(job.setup_zero(0).zero, job.stock.size),
-        probe: probe_sheet(job),
+        probe: probe_sheet(job, 0),
         // The no-go volumes, in the blank's own frame: what the operator measures the real clamp
         // against before the program runs. The fixtures are printed the same way and in the same
         // frame, because at the machine they are the same job: one hand holds the rule.
@@ -434,6 +441,7 @@ pub fn sheet_of(
             sheet.skipped.retain(|s| s.setup == 1);
             if let Some(side) = sheet.second.clone() {
                 sheet.setup = job.setup_label(1);
+                sheet.probe = side.probe;
                 sheet.operations = side.operations;
                 sheet.anchors = side.anchors;
                 sheet.resume = side.resume;
@@ -1215,12 +1223,15 @@ fn compressor_text(sheet: &CamSetupSheetView) -> String {
 
 /// The probing page, when the job asks for one: what the probe finds, where it lives, and how to
 /// run the routine by hand if the automated one is skipped.
-fn probe_sheet(job: &CamJob) -> Option<CamProbeSheetView> {
+fn probe_sheet(job: &CamJob, setup: u8) -> Option<CamProbeSheetView> {
     let p = &job.setup.probe;
     if p.is_default() {
         return None;
     }
-    let v = crate::cmd::cam_probe::view(job);
+    let v = crate::cmd::cam_probe::view_for_setup(job, setup);
+    if v.zero_line.is_empty() {
+        return None;
+    }
     Some(CamProbeSheetView {
         label: v.label,
         probe: format!(
@@ -1577,11 +1588,11 @@ pub fn text_of(sheet: &CamSetupSheetView) -> Vec<String> {
     // The probing routine, before the tools table: it runs before the first tool, so the operator
     // reads it in the order the program runs it. Absent for a job zeroed by hand, whose page then
     // reads exactly as it always did.
-    if let Some(p) = sheet.probe.as_ref().filter(|_| first) {
+    let probe_text = |out: &mut Vec<String>, p: &CamProbeSheetView| {
         out.push("PROBING".to_string());
         out.push(thin.clone());
-        labelled(&mut out, "Probe", &p.probe, width);
-        labelled(&mut out, "Finds", &p.label, width);
+        labelled(out, "Probe", &p.probe, width);
+        labelled(out, "Finds", &p.label, width);
         out.push(format!(
             "Bound      feed {} mm/min · at most {} mm a hit · {} mm clear of the face · tolerates the zero being {} mm out",
             f2(p.feed),
@@ -1589,15 +1600,18 @@ pub fn text_of(sheet: &CamSetupSheetView) -> Vec<String> {
             f2(p.gap),
             f2(p.tolerance)
         ));
-        labelled(&mut out, "Sets zero", &p.zero_line, width);
+        labelled(out, "Sets zero", &p.zero_line, width);
         for (i, step) in p.steps.iter().enumerate() {
-            labelled(&mut out, &format!("  {}.", i + 1), step, width);
+            labelled(out, &format!("  {}.", i + 1), step, width);
         }
         out.push("IF THE ROUTINE STOPS".to_string());
         for line in &p.if_it_fails {
-            labelled(&mut out, "  ·", line, width);
+            labelled(out, "  ·", line, width);
         }
         out.push(String::new());
+    };
+    if let Some(p) = sheet.probe.as_ref().filter(|_| first) {
+        probe_text(&mut out, p);
     }
     // The no-go volumes, before the tools: the operator places the real clamp before the first
     // tool is loaded, and each row is the extents to place it by.
@@ -1863,7 +1877,7 @@ pub fn text_of(sheet: &CamSetupSheetView) -> Vec<String> {
     // fixture's numbers, so the page's own footer (inside the side-B block below) carries B's.
     if first {
         out.push(String::new());
-        out.push(thin);
+        out.push(thin.clone());
         out.push(format!(
             "DEEPEST Z {} mm below the top of the blank   ·   ESTIMATE {}",
             f3(sheet.min_z),
@@ -1942,7 +1956,11 @@ pub fn text_of(sheet: &CamSetupSheetView) -> Vec<String> {
             out.push(format!("Holding    pinned on `{}` and `{}`", side.pins[0], side.pins[1]));
         }
         out.push(String::new());
-        out.push("MANUAL — THE RE-ZERO IS YOURS: the software cannot touch this off, and nothing checks it".to_string());
+        if let Some(p) = &side.probe {
+            probe_text(&mut out, p);
+        } else {
+            out.push("MANUAL — THE RE-ZERO IS YOURS: the software cannot touch this off, and nothing checks it".to_string());
+        }
         labelled(&mut out, "Zero", &side.zero, width);
         labelled(&mut out, "Z", &side.z_note, width);
         // **The numbers to type, on the page the operator reads after the flip.** Side B is a new
@@ -2311,12 +2329,12 @@ pub fn html_of(sheet: &CamSetupSheetView) -> String {
         h.push_str(&svg_of(&sheet.drawing));
         h.push_str(&format!("<p class=\"muted\">{} — drawn on the blank, X to the right and Y away from the operator</p>\n", esc(&sheet.origin)));
     }
-    if let Some(p) = sheet.probe.as_ref().filter(|_| first) {
+    let probe_html = |h: &mut String, p: &CamProbeSheetView| {
         h.push_str("<h2>Probing</h2>\n<table class=\"kv\">\n");
-        kv(&mut h, "Probe", &esc(&p.probe));
-        kv(&mut h, "Finds", &esc(&p.label));
+        kv(h, "Probe", &esc(&p.probe));
+        kv(h, "Finds", &esc(&p.label));
         kv(
-            &mut h,
+            h,
             "Bound",
             &format!(
                 "feed {} mm/min · at most {} mm a hit · {} mm clear of the face · tolerates the zero being {} mm out",
@@ -2326,7 +2344,7 @@ pub fn html_of(sheet: &CamSetupSheetView) -> String {
                 f2(p.tolerance)
             ),
         );
-        kv(&mut h, "Sets zero", &format!("<code>{}</code>", esc(&p.zero_line)));
+        kv(h, "Sets zero", &format!("<code>{}</code>", esc(&p.zero_line)));
         h.push_str("</table>\n<ol class=\"steps\">\n");
         for step in &p.steps {
             h.push_str(&format!("<li>{}</li>\n", esc(step)));
@@ -2336,6 +2354,9 @@ pub fn html_of(sheet: &CamSetupSheetView) -> String {
             h.push_str(&format!("<li>{}</li>\n", esc(line)));
         }
         h.push_str("</ul>\n");
+    };
+    if let Some(p) = sheet.probe.as_ref().filter(|_| first) {
+        probe_html(&mut h, p);
     }
     if !sheet.keepouts.is_empty() {
         volumes_html(&mut h, "Keep-outs", "The tool must not enter these. Place the clamp inside the box, margin included.", &sheet.keepouts);
@@ -2557,13 +2578,14 @@ pub fn html_of(sheet: &CamSetupSheetView) -> String {
             h.push_str(&format!("<li>{}</li>\n", esc(step)));
         }
         h.push_str("</ol>\n");
-        // The one step on this page that nothing in the software does: the second program's
-        // numbers are right only if the operator touches the new corner off. It is called out in a
-        // box rather than buried in a table row, because a re-zero skipped is a cut in the air.
-        h.push_str(&format!(
-            "<div style=\"border:1.2pt solid #141414; background:#ffe9a8; padding:2.5mm 3mm; margin:2mm 0 4mm; font-weight:700; font-size:11pt\">MANUAL RE-ZERO — the software cannot do this, and nothing here checks it: {}</div>\n",
-            esc(&side.zero)
-        ));
+        if let Some(p) = &side.probe {
+            probe_html(&mut h, p);
+        } else {
+            h.push_str(&format!(
+                "<div style=\"border:1.2pt solid #141414; background:#ffe9a8; padding:2.5mm 3mm; margin:2mm 0 4mm; font-weight:700; font-size:11pt\">MANUAL RE-ZERO — the software cannot do this, and nothing here checks it: {}</div>\n",
+                esc(&side.zero)
+            ));
+        }
         h.push_str("<h2>Where the blank goes</h2>\n<table class=\"kv\">\n");
         kv(&mut h, "Starts from", &esc(&side.stock));
         kv(

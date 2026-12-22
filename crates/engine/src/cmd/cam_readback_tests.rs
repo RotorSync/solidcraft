@@ -481,12 +481,15 @@ fn a_machine_coordinate_park_and_a_probe_variable_are_counted_and_not_read_as_mo
     lines.splice(
         at..at,
         [
+            "M5".to_string(),
+            "G4 S3".to_string(),
             "#<probe_z> = -12.345".to_string(),
             "G38.2 Z-20.000 F60".to_string(),
             "G53 G0 Y-100.000 Z-3.000".to_string(),
             // The zero the routine writes: arithmetic over registers, which this reader cannot and
             // must not evaluate. It is the machine's own block, counted, never a fault.
             "G10 L2 P0 X[[#101+#102]/2] Y[[#103+#104]/2] Z[#101-#2000]".to_string(),
+            "M6 T1".to_string(),
         ],
     );
     let broken = format!("{}\n", lines.join("\n"));
@@ -1178,4 +1181,44 @@ fn wave17_tiny_sweep_helix_rejects_intermediate_z_excursion() {
             }
         }
     }
+}
+
+#[test]
+fn wave20_every_probe_requires_stopped_spindle() {
+    for code in ["G10 L2 P0 X[#101]M3", "M4 S[#100]", "M05 X[1]"] {
+        let rb = cam_readback::read(code);
+        assert!(!rb.faults().is_empty());
+        assert_eq!(rb.spindle.len(), 1);
+        assert_eq!(rb.spindle[0].word.on, !code.starts_with("M05"));
+    }
+    for unsafe_block in ["M3 S5000", "M4 S5000", "M3 S[#101]", "G10 L2 P0 X[#101]M4",
+                         "#101=#5021 M05", "G38.2 Z-1 M3", "M03[#2]", "M3 S1\nM5"] {
+        let program = format!("M5\nG4 S3\nM493.2 T999990\nG38.2 X1 F30\nM6 T1\n{unsafe_block}\nG38.2 Z-2 F40");
+        assert!(!cam_readback::read(&program).faults().is_empty(), "{program}");
+    }
+    for nc in ["G38.2 Z-1", "G38.2 Z[#100]", "M495 X0", "M5\nG4 S2.9999999999\nG38.2 Z-1"] {
+        assert!(!cam_readback::read(nc).faults().is_empty(), "{nc}");
+    }
+    assert!(cam_readback::read("M5\nG4 S3\nG38.2 X1 F20").faults().is_empty());
+    let prerun = cam_post::CarveraPost::default()
+        .with_probe(cam_post::ProbeStyle::Prerun, cam_post::ProbeConfig::default())
+        .prerun(&document(false)).unwrap().join("\n");
+    assert!(prerun.starts_with("M5\nG4 S3\nM495"));
+    assert!(cam_readback::read(&prerun).faults().is_empty());
+    assert!(!cam_readback::read(&prerun.replacen("M5", "M3", 1)).faults().is_empty());
+}
+
+#[test]
+fn wave20_touch_invalidates_park_and_cutter() {
+    let probe = "M5\nG4 S3\nG38.2 Z-1 F30";
+    let faults = cam_readback::read(&format!("{probe}\nG0 A180\nM3 S5000")).faults();
+    assert!(faults.iter().any(|f| f.line == 4 && f.what.contains("park")));
+    assert!(faults.iter().any(|f| f.line == 5 && f.what.contains("cutter load")));
+    let y_only_faults = cam_readback::read(&format!("{probe}\nG53 G0 Y-100\nG0 A180")).faults();
+    assert!(y_only_faults.iter().any(|f| f.what.contains("park")), "Y-only G53 must not satisfy rotary park: {y_only_faults:?}");
+    let parked = format!("{probe}\nG53 G0 Z-3\nG53 G0 Y-100\nG0 A180");
+    for reload in ["", "M6 T999990"] {
+        assert!(!cam_readback::read(&format!("{parked}\n{reload}\nM4 S5000")).faults().is_empty());
+    }
+    assert!(cam_readback::read(&format!("{parked}\nM6 T1\nM3 S5000")).faults().is_empty());
 }

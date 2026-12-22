@@ -5,6 +5,15 @@
 
 /// Tools that are one command: the tool reads as that command's label.
 pub const TOOL_COMMANDS: &[(&str, &str)] = &[
+    ("cam_export", "cam.gcode.export"),
+    ("cam_fixture_suggest", "cam.fixture.suggest"),
+    ("cam_inspect", "cam.job"),
+    ("cam_plan", "cam.plan"),
+    ("cam_prepare", "cam.job.create"),
+    ("cam_probe_plan", "cam.probe.plan"),
+    ("cam_probe_solve", "cam.probe.solve"),
+    ("cam_toolpath", "cam.toolpath.add"),
+    ("cam_verify", "cam.verify"),
     ("crash_reports", "diagnostics.crash_reports"),
     ("export", "file.export"),
     ("inspect_design", "document.inspect"),

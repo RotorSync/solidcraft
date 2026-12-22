@@ -976,6 +976,10 @@ impl MachineProfile {
     /// A field this profile contradicts itself on, if any: the machine's own numbers must agree
     /// (the 8 mm shank is a collet's bore, the feed clamp is a number, the rack has a slot).
     pub fn problem(&self) -> Option<String> {
+        if self.id == DEFAULT_PROFILE && (self.atc.probe_slot != 0 || self.atc.empty_slot != -1
+            || !self.atc.probe_tool_numbers.contains(&9999) || self.atc.probe_tool_numbers_from != Some(999990)) {
+            return Some("Community probe and empty spindle reservations are missing".into());
+        }
         if self.id.trim().is_empty() {
             return Some("no id".to_string());
         }

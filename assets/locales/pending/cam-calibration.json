@@ -1,0 +1,7 @@
+{
+  "en": {
+    "cmd.cam.fixture.suggest": "Suggest Fixtures and Tabs",
+    "cmd.cam.probe.plan": "Plan Probe Calibration",
+    "cmd.cam.probe.solve": "Solve Probe Calibration"
+  }
+}

@@ -1894,6 +1894,7 @@ pub struct CamOriginView {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct CamProbeParams {
+    /// Register-based work zeroing requires Community firmware.
     /// `corner | face | bore | boss | rotary | none`.
     ///
     /// * `corner` — the two faces that meet at a blank corner: `M495.3`'s own job, done with two
@@ -1912,8 +1913,7 @@ pub struct CamProbeParams {
     pub at: Option<[f64; 3]>,
     /// `bore` / `boss`: the feature's nominal diameter, mm.
     pub diameter: Option<f64>,
-    /// `rotary`: how far the part reaches from the axis to the face, `[y, z]` mm (default: half the
-    /// part's own size in those axes).
+    /// For rotary probing, half the physical blank width and height in mm. Explicit values must match.
     pub radius: Option<[f64; 2]>,
     /// `corner` / `bore` / `boss`: how deep below the zero the side faces are probed, mm (default 2,
     /// negative is below).
@@ -1927,7 +1927,7 @@ pub struct CamProbeParams {
     pub feed: Option<f64>,
     /// Retract after each hit, mm (default 2).
     pub retract: Option<f64>,
-    /// Z to lift to between moves, mm above the zero (default 10).
+    /// Lift above the datum in mm. For corners this is the space below the ball and must exceed the stylus radius.
     pub clearance: Option<f64>,
     /// The probe tip's diameter, mm (default: the rack's T0 probe, else 3.175).
     pub tip: Option<f64>,
@@ -1963,7 +1963,7 @@ pub struct CamProbeView {
     pub in_stock: [f64; 3],
     /// `bore` / `boss`: the nominal diameter, mm.
     pub diameter: f64,
-    /// `rotary`: the part's half-size about the axis, `[y, z]` mm.
+    /// For rotary probing, half the physical blank width and height in mm.
     pub radius: [f64; 2],
     /// The probing feed, mm/min.
     pub feed: f64,
@@ -4557,8 +4557,7 @@ pub struct CamSetupSheetView {
     /// This page *is* the registration for the clamp route: the operator re-zeros X0 Y0 on the
     /// blank's new front-left corner as it now lies and Z on the new top face, and the sentence
     /// that says so is the only thing standing between the job and a second side cut in the air.
-    /// **Nothing writes or checks that origin**, and the page says so: it is a step the operator
-    /// performs and the software cannot.
+    /// A programmed probe routine carries its own expression for this setup.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub second: Option<CamSheetSideView>,
 }
@@ -4571,6 +4570,9 @@ pub struct CamSetupSheetView {
 /// the grid is right — and a job that *is* pinned says so and gives the pin ids instead.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct CamSheetSideView {
+    /// The second program's probing instructions in its own work frame.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe: Option<CamProbeSheetView>,
     /// `b`.
     pub setup: String,
     /// The blank's centre on the plate for this setup, `[x, y]` mm.
@@ -5321,4 +5323,108 @@ pub struct CamMachRack {
     /// The narrowest internal corner this cutter can leave, mm: its own radius, raised to its
     /// corner radius for a bull or ball nose.
     pub corner_reach_mm: f64,
+}
+
+// Transient calibration and fixture contracts. Never part of the design format.
+
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeSolveParams {
+    pub kind: String,
+    pub tip: f64,
+    pub tolerance: f64,
+    pub corner: Option<String>,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub z: Option<f64>,
+    pub bottom: Option<f64>,
+    pub nominal: Option<f64>,
+    pub hits: Option<[f64; 4]>,
+    pub search: Option<[f64; 4]>,
+    pub points: Option<[[f64; 2]; 4]>,
+    pub edge: Option<Vec<[f64; 2]>>,
+    pub rotary: Option<Vec<[f64; 3]>>,
+    pub half_size: Option<[f64; 2]>,
+    pub reference: Option<[f64; 2]>,
+    pub dialect: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeContact {
+    pub at: [f64; 3],
+    pub axis: String,
+    pub direction: i8,
+    pub a: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProbePlanParams {
+    pub dialect: String,
+    pub mode: String,
+    pub slot: Option<i64>,
+    pub contacts: Vec<ProbeContact>,
+    pub clearance: f64,
+    pub top_z: f64,
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+    pub gap: f64,
+    pub travel: f64,
+    pub uncertainty: f64,
+    pub overtravel: f64,
+    pub stopping: f64,
+    pub search_feed: f64,
+    pub precision_feed: f64,
+    pub radius: f64,
+    pub corridors_confirmed: bool,
+    pub stock_g38_confirmed: Option<bool>,
+    pub chuck_face_x: Option<f64>,
+    pub assembly_radius: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FixtureSuggestParams {
+    /// free, existing, plate_holes or t_slots.
+    pub source: Option<String>,
+    /// current or all.
+    pub scope: Option<String>,
+    pub setup: Option<u8>,
+    /// Explicit T-slot mounting positions in stock coordinates.
+    pub t_slots: Option<Vec<[f64; 2]>>,
+    /// Clamp footprint X, Y and height above stock, mm.
+    pub size: Option<[f64; 3]>,
+    pub margin: Option<f64>,
+    /// Outside contour operation to optimise.
+    pub id: Option<String>,
+    pub tabs: Option<CamTabsParam>,
+    /// Additional forbidden boundary intervals in mm.
+    pub forbidden: Option<Vec<[f64; 2]>>,
+    /// keep through all setups or release on last setup.
+    pub retention: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct ProbePlanReply {
+    pub mode: String,
+    pub manifest: serde_json::Value,
+    pub gcode: String,
+    pub readback: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct ProbeSolveReply {
+    pub status: String,
+    pub result: Option<serde_json::Value>,
+    pub reason: Option<String>,
+    pub max_error: Option<f64>,
+    pub adjustment: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct FixtureSuggestReply {
+    pub candidates: Vec<serde_json::Value>,
+    pub tabs: Vec<serde_json::Value>,
+    pub setups: Vec<u8>,
 }

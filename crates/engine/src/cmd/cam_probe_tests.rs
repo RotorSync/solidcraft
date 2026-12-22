@@ -155,7 +155,7 @@ fn a_bore_routine_reads_the_picked_hole_s_diameter_off_the_model() {
 #[test]
 fn a_rotary_routine_reports_the_centreline_the_index_and_the_bound() {
     let mut s = bored_plate();
-    let view = run(&mut s, "cam.probe", json!({"kind": "rotary", "slot": 999990, "radius": [15.0, 3.0], "clearance": 40.0}));
+    let view = run(&mut s, "cam.probe", json!({"kind": "rotary", "slot": 999990, "clearance": 40.0}));
     let p = &view["job"]["probe"];
     assert_eq!(p["kind"], "rotary");
     assert_eq!(p["axes"], json!(["y", "z"]), "the axis centreline is Y and Z, not X: {p}");
@@ -458,4 +458,322 @@ fn wireless_probe_t0_refuses_lateral_probing_at_cam_probe_and_allows_face() {
     let ok = run(&mut s, "cam.probe", json!({"kind": "face"}));
     assert_eq!(ok["job"]["probe"]["kind"], "face");
     assert_eq!(ok["job"]["probe"]["slot"], 0);
+}
+#[test]
+fn wave20_reserved_slots_and_cutter_reload() {
+    use crate::{cmd::cam_readback::read, machine};
+    for id in ["carvera_c1", "carvera_c1_stock"] {
+        let p = machine::profile(id).unwrap();
+        for t in [-1, 0, 9999, 999990, 999999, 1000000, 1000001] {
+            assert!(p.check_cutter(t, 3.175).is_err(), "{id} T{t}");
+            let rb = read(&format!("M5\nG4 S3\nM493.2 T999990\nM6 T{t}\nM3 S5000\n"));
+            assert!(!rb.faults().is_empty(), "T{t}");
+        }
+    }
+    assert!(
+        read("M5\nG4 S3\nM493.2 T999990\nM6 T1\nM3 S5000\n")
+            .faults()
+            .is_empty()
+    );
+    assert!(!read("M493.2 T9999\nM6 T1").faults().is_empty());
+}
+
+#[test]
+fn wave20_corner_signs_stop_before_declaration() {
+    let mut s = bored_plate();
+    run(&mut s, "cam.job.origin", json!({"kind":"stock_corner"}));
+    for (corner, x, y) in [
+        ("front_left", -1., -1.),
+        ("front_right", 1., -1.),
+        ("top_left", -1., 1.),
+        ("back_right", 1., 1.),
+    ] {
+        run(
+            &mut s,
+            "cam.probe",
+            json!({"kind":"corner","corner":corner,"slot":9999}),
+        );
+        let block = super::block(s.cam.as_ref().unwrap()).unwrap();
+        assert_eq!(block.corner_sides(), (x, y));
+        let a = run(
+            &mut s,
+            "cam.probe.solve",
+            json!({"kind":"corner","tip":2,"tolerance":0.02,"x":x,"y":y,"corner":corner}),
+        );
+        assert_eq!(a["result"]["corner"], json!([0., 0.]));
+    }
+    run(
+        &mut s,
+        "cam.toolpath.add",
+        json!({"op":"drill","depth":4.0}),
+    );
+    let nc = exported(&mut s, "wave20");
+    assert!(nc.contains("M5\nG4 S3\nM493.2 T9999"), "{nc}");
+}
+
+fn calibration() -> Value {
+    json!({"dialect":"carvera_community","mode":"preview","slot":999990,
+ "contacts":[{"axis":"X","direction":1,"at":[30,0,-2]}],
+ "min":[-50,-50,-10],"max":[50,50,20],"top_z":0,"clearance":8,"gap":2,
+ "uncertainty":0.25,"travel":3,"stopping":0.1,"overtravel":1.5,"radius":1,
+ "search_feed":60,"precision_feed":15,"corridors_confirmed":true})
+}
+
+#[test]
+fn wave20_strict_calibration_readback() {
+    let mut s = Session::default();
+    let v = calibration();
+    let plan = run(&mut s, "cam.probe.plan", v.clone());
+    let m = serde_json::from_value(v).unwrap();
+    let p = crate::machine::profile("carvera_c1").unwrap();
+    let nc = plan["gcode"].as_str().unwrap();
+    for (a, b) in [
+        ("M5", ""),
+        ("M5", "M5M03"),
+        ("T999990", "T0"),
+        ("T999990", "T-1"),
+        ("G0 Z8", "G0 Z-8"),
+        ("X3.000 F60", "X30 F60"),
+        ("F15", "F65"),
+        ("G4 S1", "M4"),
+        ("G4 S1", "M0 (confirm probe released before resume)"),
+        ("G4 S1", ""),
+        ("G4 S3", "G4 S2.9999999999"),
+        ("G4 S3", "G4 S2.999999999999999999"),
+        ("M2", "G10 L2"),
+        ("M2", "G91"),
+        ("M2", "M495"),
+        ("M2", "#101=#5021"),
+        ("G1 X28", "G1 X29"),
+    ] {
+        let altered = nc.replacen(a, b, 1);
+        assert!(
+            crate::cmd::cam_readback::validate_calibration(&altered, &m, &p).is_err(),
+            "{a} -> {b} {nc}"
+        );
+    }
+}
+
+#[test]
+fn wave20_modes_and_capability_guards() {
+    let mut s = Session::default();
+    let mut v = calibration();
+    v["mode"] = json!("dry_run");
+    assert_eq!(
+        run(&mut s, "cam.probe.plan", v.clone())["gcode"],
+        "(dry run - no motion)\n"
+    );
+    v["mode"] = json!("program");
+    v["dialect"] = json!("grbl");
+    v["slot"] = Value::Null;
+    let a = run(&mut s, "cam.probe.plan", v.clone());
+    assert!(
+        a["gcode"]
+            .as_str()
+            .unwrap()
+            .contains("G91\nG38.2 X3.000 F15.000\nG90")
+    );
+    v["dialect"] = json!("carvera_stock");
+    v["slot"] = json!(0);
+    error(&mut s, "cam.probe.plan", v.clone());
+    v["stock_g38_confirmed"] = json!(true);
+    error(&mut s, "cam.probe.plan", v.clone());
+    v["contacts"] = json!([{"at":[0,0,1],"axis":"Z","direction":-1}]);
+    run(&mut s, "cam.probe.plan", v);
+    for (k, n) in [
+        ("slot", -1),
+        ("slot", 0),
+        ("slot", 2),
+        ("travel", 26),
+        ("overtravel", 1),
+        ("clearance", 1),
+        ("stopping", 0),
+        ("precision_feed", 60),
+    ] {
+        let mut v = calibration();
+        v[k] = json!(n);
+        error(&mut s, "cam.probe.plan", v);
+    }
+}
+
+#[test]
+fn wave20_rotary_park_jaw_guard() {
+    let mut s = Session::default();
+    let mut v = calibration();
+    v["contacts"] = json!([{"axis":"Y","direction":1,"at":[30,0,-2],"a":0},{"axis":"Y","direction":1,"at":[30,0,-2],"a":180}]);
+    v["chuck_face_x"] = json!(0);
+    v["assembly_radius"] = json!(9);
+    let a = run(&mut s, "cam.probe.plan", v.clone());
+    let nc = a["gcode"].as_str().unwrap();
+    assert_eq!(
+        nc.matches("G53 G0 Z-3.000\nG53 G0 Y-100.000\nG0 A").count(),
+        2
+    );
+    let m = serde_json::from_value(v.clone()).unwrap();
+    let p = crate::machine::profile("carvera_c1").unwrap();
+    assert!(
+        crate::cmd::cam_readback::validate_calibration(
+            &nc.replacen("G53 G0 Y-100.000", "", 1),
+            &m,
+            &p
+        )
+        .is_err()
+    );
+    v["chuck_face_x"] = json!(10);
+    error(&mut s, "cam.probe.plan", v);
+}
+
+#[test]
+fn wave20_axis_injection_rejected_before_mutation() {
+    let mut s = bored_plate();
+    let before = s.doc.cam.clone();
+    for axis in ["", "a", " A", "A ", "A\nM3", "A\t", "AX", "X", "Ａ"] {
+        error(&mut s, "cam.probe", json!({"kind":"rotary","slot":999990,"radius":[15.,3.],"clearance":40.,"axis":axis}));
+        assert_eq!(s.doc.cam, before);
+    }
+}
+
+#[test]
+fn wave20_active_firmware_overrides_saved_setup() {
+    let mut s = bored_plate();
+    let before = s.doc.cam.clone();
+    run(&mut s, "cam.probe.plan", calibration());
+    run(&mut s, "machine.set", json!({"profile":"carvera_c1_stock"}));
+    assert_eq!(before, s.doc.cam);
+    assert!(error(&mut s, "cam.probe.plan", calibration()).contains("active machine"));
+    run(&mut s, "machine.set", json!({"profile":"carvera_c1"}));
+    run(&mut s, "cam.probe.plan", calibration());
+}
+
+#[test]
+fn wave20_integer_dwell_and_carvera_release_gate() {
+    let mut s = Session::default();
+    let plan = run(&mut s, "cam.probe.plan", calibration());
+    let nc = plan["gcode"].as_str().unwrap();
+    assert!(nc.contains("G4 S1\nG38.2"));
+    assert!(!nc.contains("M0"));
+    let mut grbl = calibration();
+    grbl["dialect"] = json!("grbl");
+    grbl["slot"] = Value::Null;
+    let plan = run(&mut s, "cam.probe.plan", grbl);
+    assert!(plan["gcode"].as_str().unwrap().contains("M0 (confirm probe released before resume)"));
+}
+
+#[test]
+fn wave20_rotary_defaults_to_midspan_and_axis_depth() {
+    let mut s = bored_plate();
+    run(&mut s, "cam.probe", json!({"kind":"rotary","slot":999990,"clearance":40.}));
+    let job = s.cam.as_ref().unwrap();
+    let z = super::block(job).unwrap();
+    assert_eq!(z.at, [0., 0., -job.stock.size[2] / 2.]);
+}
+
+#[test]
+fn wave20_unequal_round_rotary_stock_is_rejected() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40, "width":20, "height":20, "body_name":"Bar"}));
+    s.selection = vec![crate::Sel::Body { name: "Bar".into() }];
+    run(&mut s, "cam.job.create", json!({"rotary":{"diameter":40., "length":60.}}));
+    let err = error(&mut s, "cam.job.set", json!({"stock": [60., 40., 30.]}));
+    assert!(err.contains("equal Y and Z"), "unexpected error: {err}");
+    // Even if loaded with unequal round stock, both cam.probe and export-time checked_block refuse it.
+    std::sync::Arc::make_mut(&mut s.doc).cam.as_mut().unwrap().stock.size = [60., 40., 30.];
+    let job = s.cam.as_mut().unwrap();
+    job.stock.size = [60., 40., 30.];
+    job.setup.stock.size = [60., 40., 30.];
+    let err2 = error(&mut s, "cam.probe", json!({"kind":"rotary", "slot":999990, "tip":2., "gap":2.}));
+    assert!(err2.contains("equal Y and Z"), "unexpected error: {err2}");
+}
+
+#[test]
+fn wave20_rotary_rapid_uses_oversized_blank() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40, "width":20, "height":20, "body_name":"Bar"}));
+    s.selection = vec![crate::Sel::Body { name: "Bar".into() }];
+    run(&mut s, "cam.job.create", json!({"rotary":{"diameter":40., "length":60.}}));
+    let request = json!({"kind":"rotary", "slot":999990, "tip":2., "gap":2.});
+    run(&mut s, "cam.probe", request.clone());
+    let job = s.cam.as_ref().unwrap();
+    let block = super::checked_block(job).unwrap().unwrap();
+    assert_eq!(block.radius, [20., 20.]);
+    let frame = cam_post::emit::Frame { dx: 0., dy: -block.at[1], dz: -block.at[2] };
+    let lines = cam_post::zeroing::render(&block, &frame).unwrap();
+    for approach in ["G0 Z23.000", "G0 Y23.000"] {
+        assert_eq!(lines.iter().filter(|l| l.as_str() == approach).count(), 2);
+    }
+    for invalid in [[10., 10.], [20., 10.], [21., 20.]] {
+        let mut bad = request.clone();
+        bad["radius"] = json!(invalid);
+        assert!(error(&mut s, "cam.probe", bad).contains("physical blank"));
+    }
+    // Restore an old routine measured against the part. Recheck at export.
+    let job = s.cam.as_mut().unwrap();
+    job.setup.probe.radius = [10., 10.];
+    assert!(crate::cmd::cam::post::document_of(job, None).unwrap_err().to_string().contains("physical blank"));
+}
+
+#[test]
+fn wave20_clear_probe_keeps_stock_machine() {
+    let mut s = bored_plate();
+    run(&mut s, "cam.probe", json!({"kind":"face"}));
+    run(&mut s, "machine.set", json!({"profile":"carvera_c1_stock"}));
+    assert_eq!(s.cam.as_ref().unwrap().setup.machine, "carvera_c1_stock");
+    run(&mut s, "cam.probe", json!({"clear":true}));
+    assert_eq!(run(&mut s, "machine.get", json!({}))["machine"]["id"], "carvera_c1_stock");
+    assert_eq!(s.doc.cam.as_ref().unwrap().machine, "carvera_c1_stock");
+    assert!(error(&mut s, "cam.probe.plan", calibration()).contains("active machine"));
+}
+
+#[test]
+fn wave20_flipped_sheet_matches_exported_g10() {
+    use crate::cmd::cam_sheet::{html_of, sheet_of, text_of};
+    let mut s = bored_plate();
+    let top = top_face(&s);
+    let body = s.model.state().bodies.first().unwrap().body.clone();
+    let bottom = body.faces(body.size() * 2e-3).unwrap().iter()
+        .filter(|f| f.plane_normal.is_some_and(|n| n.z <= -0.999))
+        .max_by(|a, b| a.area.total_cmp(&b.area)).unwrap().index as u64;
+    run(&mut s, "cam.job.create", json!({
+        "face":{"body":"Plate","index":top}, "placements":[{},{"flip":true}],
+        "tools":[{"number":2,"kind":"drill","diameter":8.,"shank":3.175,"rpm":8000,"plunge":100}]
+    }));
+    run(&mut s, "cam.toolpath.add", json!({"op":"drill","depth":2.,"setup":1,"face":{"body":"Plate","index":bottom}}));
+    run(&mut s, "cam.probe", json!({"kind":"corner","slot":999990}));
+    let path = scratch("flipped").join("side-b.nc");
+    run(&mut s, "cam.gcode.export", json!({"path":path.to_string_lossy(),"setup":"b","force":true}));
+    let nc = std::fs::read_to_string(path).unwrap();
+    let line = nc.lines().find(|l| l.starts_with("G10 L2")).unwrap();
+    let job = s.cam.as_ref().unwrap();
+    let both = sheet_of(job, None, None, vec![], None, None);
+    assert_ne!(both.probe.as_ref().unwrap().zero_line, line);
+    assert_eq!(both.second.as_ref().unwrap().probe.as_ref().unwrap().zero_line, line);
+    let b = sheet_of(job, None, None, vec![], None, Some(1));
+    let probe = b.probe.as_ref().unwrap();
+    assert_eq!(probe.zero_line, line);
+    assert!(probe.steps.iter().any(|step| step.contains(line)));
+    assert!(html_of(&b).contains(line));
+    assert!(text_of(&b).join(" ").split_whitespace().collect::<Vec<_>>().join(" ").contains(line));
+}
+
+#[test]
+fn wave20_stock_refuses_register_zeroing_even_for_t0() {
+    use cam_post::PostProcessor as _;
+    let mut s = bored_plate();
+    run(&mut s, "cam.toolpath.add", json!({"op":"drill", "depth":4.}));
+    run(&mut s, "cam.probe", json!({"kind":"face"}));
+    let job = s.cam.as_ref().unwrap();
+    let prepared = crate::cmd::cam::post::document_of(job, None).unwrap();
+    let community = crate::cmd::cam::post::post_for(&job.machine);
+    assert!(community.render(&prepared).unwrap().contains("#2000"));
+    run(&mut s, "machine.set", json!({"profile":"carvera_c1_stock"}));
+    let job = s.cam.as_ref().unwrap();
+    let stock = crate::cmd::cam::post::post_for(&job.machine);
+    assert!(stock.render(&prepared).unwrap_err().to_string().contains("Community firmware"));
+    let why = crate::cmd::cam::post::document_of(job, None).unwrap_err().to_string();
+    assert!(why.contains("Community firmware"), "{why}");
+    assert!(super::view(job).zero_line.is_empty());
+    assert!(super::view(job).steps.is_empty());
+    assert!(error(&mut s, "cam.probe", json!({"kind":"face"})).contains("Community firmware"));
+    run(&mut s, "cam.probe", json!({"clear":true}));
+    assert!(crate::cmd::cam::post::document_of(s.cam.as_ref().unwrap(), None).unwrap().zeroing.is_none());
 }

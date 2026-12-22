@@ -161,6 +161,9 @@ pub struct CarveraPost {
     /// The machine's collet table and the `S` indices its firmware acts on. Empty (the
     /// default) writes no collet operand.
     pub machine: MachineStyle,
+    /// Community register assignments and arithmetic in zeroing blocks.
+    /// A post without a confirmed firmware profile must not emit these.
+    pub register_zeroing: bool,
     pub probe: ProbeConfig,
     /// Where every lift to clear the work goes: a tool change, the park before the program
     /// ends, and the program's own first approach. [`Z_CHANGE`] unless the job raises it to
@@ -185,6 +188,7 @@ impl Default for CarveraPost {
             arc_mode: ArcMode::Chord,
             work_offset: None,
             machine: MachineStyle::default(),
+            register_zeroing: false,
             probe: ProbeConfig::default(),
             clearance_z: Z_CHANGE,
             air_cut: None,
@@ -197,6 +201,12 @@ impl Default for CarveraPost {
 impl CarveraPost {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Enable register-based zeroing on confirmed Community firmware.
+    pub fn with_register_zeroing(mut self) -> Self {
+        self.register_zeroing = true;
+        self
     }
 
     /// Same post, emitting real `G2`/`G3` blocks instead of chords.
@@ -341,6 +351,8 @@ impl CarveraPost {
         let prefix = if self.probe.buffer { "buffer " } else { "" };
 
         Ok(vec![
+            format!("{prefix}M5"),
+            format!("{prefix}G4 S{DWELL_S}"),
             format!(
                 "{prefix}M495 X{x} Y{y} C{} D{}",
                 probe_num(x1),
@@ -407,6 +419,9 @@ impl PostProcessor for CarveraPost {
     }
 
     fn render(&self, job: &Toolpath) -> Result<String, PostError> {
+        if job.zeroing.is_some() && !self.register_zeroing {
+            return Err(PostError::BadZeroing("register arithmetic in zeroing requires Community firmware".into()));
+        }
         let preamble = match self.probe.style {
             ProbeStyle::InFile => self.render_in_file_preamble(job)?,
             ProbeStyle::None | ProbeStyle::Prerun => Vec::new(),

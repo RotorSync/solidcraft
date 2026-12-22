@@ -78,6 +78,29 @@ fn expect_schema() -> Value {
 pub const CORE_TOOLS: &[&str] =
     &["find_commands", "call_command", "batch", "inspect_design", "measure", "body_topology", "pending", "skill_reference"];
 
+/// Preserve nested engine contracts, including references, while representing
+/// nullable properties using the MCP clients' portable union spelling.
+fn cam_schema(mut schema: Value) -> Value {
+    fn normalize(node: &mut Value) {
+        match node {
+            Value::Object(obj) => {
+                if let Some(types) = obj.get("type").and_then(Value::as_array) {
+                    let choices = types.iter().map(|t| json!({"type":t})).collect();
+                    obj.remove("type");
+                    obj.insert("anyOf".into(), Value::Array(choices));
+                }
+                for child in obj.values_mut() {
+                    normalize(child);
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(normalize),
+            _ => {}
+        }
+    }
+    normalize(&mut schema);
+    schema
+}
+
 /// Every tool, with its JSON schema, as the server has them by default. The same list serves the
 /// headless and the bridged backend.
 pub fn tool_definitions() -> Vec<Value> {
@@ -759,6 +782,21 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                 }),
                 &["skill"],
             ),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "cam_fixture_suggest", "Rank stock clamp locations and retaining tab phases", "Rank stock clamp locations and retaining tab phases. Leaves the active design and setup unchanged.",
+            cam_schema(solidcraft_engine::schema::input_schema_for::<solidcraft_engine::schema::cam::FixtureSuggestParams>().to_value()),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "cam_probe_plan", "Render and independently check a guarded calibration program", "Render and independently check a guarded calibration program. Leaves the active design and setup unchanged.",
+            cam_schema(solidcraft_engine::schema::input_schema_for::<solidcraft_engine::schema::cam::ProbePlanParams>().to_value()),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "cam_probe_solve", "Solve measured ball contacts without changing work offsets", "Solve measured ball contacts without changing work offsets. Leaves the active design and setup unchanged.",
+            cam_schema(solidcraft_engine::schema::input_schema_for::<solidcraft_engine::schema::cam::ProbeSolveParams>().to_value()),
             Effect::ReadOnly,
         ),
         tool(
@@ -1647,6 +1685,9 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
         "new_design" => exec(b, "file.new", pick(a, &["name", "new_tab"])),
         "open" => exec(b, "doc.open", open_params(a)),
         "save" => exec(b, "file.save", pick(a, &["path", "format", "overwrite"])),
+        "cam_fixture_suggest" => exec(b, "cam.fixture.suggest", Value::Object(a.clone())),
+        "cam_probe_plan" => exec(b, "cam.probe.plan", Value::Object(a.clone())),
+        "cam_probe_solve" => exec(b, "cam.probe.solve", Value::Object(a.clone())),
         "cam_inspect" => cam_inspect(b, a),
         "cam_prepare" => cam_prepare(b, a),
         "cam_plan" => cam_plan(b, a),
@@ -2218,7 +2259,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
             Err(format!("`{command}` is a tool, not a command: call it on its own"))
         }
         "version" => Err("`version` is a tool, not a command: call it on its own".into()),
-        "cam_inspect" | "cam_prepare" | "cam_plan" | "cam_toolpath" | "cam_verify" | "cam_export" => {
+        "cam_fixture_suggest" | "cam_probe_plan" | "cam_probe_solve" | "cam_inspect" | "cam_prepare" | "cam_plan" | "cam_toolpath" | "cam_verify" | "cam_export" => {
             Err(format!("`{command}` is a CAM tool, not an engine command: call it on its own (or use cam.* commands inside a batch)"))
         }
         // An engine command: the step goes as it is.
@@ -2239,9 +2280,12 @@ const TOOL_STEPS: &[&str] = &[
     "body_topology",
     "call_command",
     "cam_export",
+    "cam_fixture_suggest",
     "cam_inspect",
     "cam_plan",
     "cam_prepare",
+    "cam_probe_plan",
+    "cam_probe_solve",
     "cam_toolpath",
     "cam_verify",
     "cancel",

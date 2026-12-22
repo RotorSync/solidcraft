@@ -390,7 +390,9 @@ fn o04_wireless_probe_is_z_only() {
         1,
     );
     let job_z = load(&z_face).expect("z face zeroing loads");
-    let g_z = CarveraPost::new().render(&job_z).expect("Z-only face probe renders");
+    assert!(CarveraPost::new().render(&job_z).unwrap_err().to_string().contains("Community firmware"));
+    let community = CarveraPost::new().with_register_zeroing();
+    let g_z = community.render(&job_z).expect("Z-only face probe renders");
     assert!(g_z.contains("G38.2 Z"), "o04: expected G38.2 Z probe move:\n{g_z}");
     assert!(
         !g_z.contains("G38.2 X") && !g_z.contains("G38.2 Y"),
@@ -404,7 +406,7 @@ fn o04_wireless_probe_is_z_only() {
         1,
     );
     let job_xy = load(&xy_corner).expect("xy corner zeroing json loads");
-    let res = CarveraPost::new().render(&job_xy);
+    let res = community.render(&job_xy);
     assert!(
         res.is_err(),
         "o04 [Austin Rule O]: wireless probe (M493.2 T0) is Z-ONLY, yet CarveraPost emitted \

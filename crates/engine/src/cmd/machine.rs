@@ -138,6 +138,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     s.cam_machine = Some(wanted.clone());
     let job_kept = if let Some(job) = &mut s.cam {
         job.machine.clone_from(&wanted);
+        job.setup.machine.clone_from(&wanted.id);
         true
     } else {
         false

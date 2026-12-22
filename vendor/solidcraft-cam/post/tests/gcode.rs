@@ -486,7 +486,7 @@ fn stock_origin_decides_the_xy_shift() {
 /// The probe sequences of §8.2 and §8.3, and the rule that the post emits neither by
 /// default.
 #[test]
-fn the_probe_sequences_are_opt_in_and_spelled_as_documented() {
+fn wave20_prerun_stops_before_m495() {
     let job = load(&fixture("square20.json")).expect("job");
     let plain = CarveraPost::new();
     assert!(plain.prerun(&job).unwrap().is_empty(), "off by default");
@@ -497,6 +497,8 @@ fn the_probe_sequences_are_opt_in_and_spelled_as_documented() {
     assert_eq!(
         prerun.prerun(&job).unwrap(),
         vec![
+            "M5".to_string(),
+            "G4 S3".to_string(),
             "M495 X10.00 Y10.00 C30.00 D30.00".to_string(),
             "M495 X10.00 Y10.00 O0.00 F0.00".to_string(),
             "M495 X10.00 Y10.00 O0.00 F0.00 A20.00 B20.00 I5 J5 H2 P1".to_string(),

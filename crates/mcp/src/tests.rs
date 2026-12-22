@@ -589,6 +589,9 @@ fn handshake_and_tools_list() {
         "quit_app",
         "preferences",
         "agent_cursor",
+        "cam_fixture_suggest",
+        "cam_probe_plan",
+        "cam_probe_solve",
         "cam_inspect",
         "cam_prepare",
         "cam_plan",
@@ -7965,4 +7968,58 @@ fn wave15_mcp_calibration_forwarding() {
     assert_eq!(saved["flex"]["operations"][0]["stickout_mm"], 18.);
     assert_eq!(saved["flex"]["operations"][0]["core_ratio"], 0.7);
     assert_eq!(saved["failures"], 0);
+}
+#[test]
+fn wave20_calibration_inventory_schema_dispatch() {
+    let defs = tool_definitions();
+    for (name, key) in [
+        ("cam_probe_plan", "contacts"),
+        ("cam_probe_solve", "tip"),
+        ("cam_fixture_suggest", "tabs"),
+    ] {
+        let matches = defs
+            .iter()
+            .filter(|t| t["name"] == name)
+            .collect::<Vec<_>>();
+        assert_eq!(matches.len(), 1);
+        assert!(matches[0]["inputSchema"]["properties"][key].is_object());
+    }
+    let mut s = server();
+    let a = tool(
+        &mut s,
+        "cam_probe_solve",
+        json!({"kind":"z_top","tip":2,"z":8,"tolerance":0.05}),
+    );
+    assert_eq!(a["result"]["z_top"], 7.);
+    let p = tool(
+        &mut s,
+        "cam_probe_plan",
+        json!({"mode":"dry_run","dialect":"grbl",
+ "contacts":[{"axis":"Z","direction":-1,"at":[0,0,1]}],"min":[-20,-20,-5],"max":[20,20,10],
+ "top_z":0,"clearance":6,"gap":2,"travel":3,"stopping":0.1,"uncertainty":0.2,"radius":1,
+ "overtravel":1.5,"search_feed":60,"precision_feed":15,"corridors_confirmed":true}),
+    );
+    assert_eq!(p["readback"], "passed");
+    for (command, params) in [
+        (
+            "solid.box",
+            json!({"length":40,"width":30,"height":6,"body_name":"Plate"}),
+        ),
+        (
+            "select.set",
+            json!({"items":[{"type":"body","name":"Plate"}]}),
+        ),
+        (
+            "cam.job.create",
+            json!({"tool_diameter":3.175,"stock":[70,60,6],"face_allowance":0}),
+        ),
+    ] {
+        tool(
+            &mut s,
+            "execute",
+            json!({"command":command,"params":params}),
+        );
+    }
+    let a = tool(&mut s, "cam_fixture_suggest", json!({"source":"free"}));
+    assert_eq!(a["candidates"][0]["status"], "provisional");
 }

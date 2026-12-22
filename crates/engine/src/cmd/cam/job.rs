@@ -892,6 +892,13 @@ pub(crate) fn job_set(s: &mut Session, p: &Value) -> Result<Value> {
         if size.iter().any(|v| !v.is_finite() || *v <= 0.0) {
             return Err(bad(CMD, "stock must be three positive numbers of millimetres"));
         }
+        if setup.rotary.as_ref()
+            .and_then(|r| super::section::BlankSection::of_stock(&setup.stock.shape, size, r.centre))
+            .is_some_and(|b| !b.is_bar())
+            && (size[1] - size[2]).abs() > 1e-6
+        {
+            return Err(bad(CMD, "round rotary stock must have equal Y and Z dimensions"));
+        }
         setup.stock.size = size;
     }
     // Where the part sits in the blank. Judged by `plan_job` against the blank it now has, which
@@ -18075,12 +18082,17 @@ pub(crate) fn settle_rebuilt(s: &mut Session) -> Result<()> {
 pub(crate) fn ensure_cam(s: &mut Session) -> Result<()> {
     const CMD: &str = "cam.job";
     let want = s.doc.cam.clone();
-    let Some(setup) = want else {
+    let Some(mut setup) = want else {
         s.cam = None;
         job_changed(s);
         s.cam_restore_error = None;
         return Ok(());
     };
+    // machine.set is session-only until the next setup edit. Compare and
+    // rebuild the live job with that profile even if the document predates it.
+    if let Some(profile) = &s.cam_machine {
+        setup.machine.clone_from(&profile.id);
+    }
     if s.cam.as_ref().is_some_and(|job| job.setup == setup) {
         s.cam_restore_error = None;
         return Ok(());

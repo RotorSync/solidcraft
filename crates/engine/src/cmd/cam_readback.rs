@@ -265,7 +265,9 @@ pub fn read_for_post(text: &str, post: &str) -> Readback {
     let mut rate: Option<f64> = None;
     let mut slot = 0_i64;
     let mut needs_cutter = false;
+    let mut probe_stopped = false;
     let mut parked = false;
+    let mut z_parked = false;
     let mut last_word: Option<usize> = None;
     for (i, raw) in text.lines().enumerate() {
         rb.lines += 1;
@@ -283,6 +285,27 @@ pub fn read_for_post(text: &str, post: &str) -> Readback {
         // head of the block: the zero itself is written `G10 L2 P0 X[[#101+#102]/2] Y[…]/2`, and
         // the post writes no arithmetic anywhere but here.
         if code.contains(['[', '#', '$']) {
+            // No supported expression needs an M word. Never let arithmetic
+            // mask a spindle command, or credit an ambiguous M5 as a stop.
+            // Only G10 may occur on an expression line.
+            let compact: String = code.chars().filter(|c| !c.is_ascii_whitespace())
+                .map(|c| c.to_ascii_uppercase()).collect();
+            let rest = compact.strip_prefix("G10L2P").unwrap_or(&compact);
+            if compact.contains('M') || rest.contains('G') {
+                // Retain the spindle timeline for diagnostics, even on a
+                // refused line. Never assume an expression-valued RPM.
+                for suffix in compact.split('M').skip(1) {
+                    let end = suffix.bytes().take_while(|c| c.is_ascii_digit() || matches!(c, b'.' | b'+' | b'-')).count();
+                    let Ok(m) = suffix[..end].parse::<f64>() else { continue };
+                    if matches!(m, 3.0 | 4.0 | 5.0) {
+                        let word = SpindleWord { op: None, on: m != 5., clockwise: m != 4., rpm: 0., dwell_s: 0. };
+                        rb.spindle.push(SpindleAt { at_move: rb.moves.len(), word });
+                    }
+                }
+                rb.forbidden.push(Said { line, what: "machine or motion command mixed with an expression".into() });
+                probe_stopped = false;
+                needs_cutter = true;
+            }
             rb.machine_blocks += 1;
             pos = Pos::default();
             continue;
@@ -302,6 +325,8 @@ pub fn read_for_post(text: &str, post: &str) -> Readback {
         };
         let mut motions: Vec<f64> = Vec::new();
         let mut machine_coords = false;
+        let mut touch = false;
+        let mut offset_write = false;
         let mut relative = false;
         let mut dwell = false;
         let mut p_word = None;
@@ -333,7 +358,11 @@ pub fn read_for_post(text: &str, post: &str) -> Readback {
                                 trim_num(g)
                             ),
                         });
-                    } else if near(g, 53.0) || near(g, 38.2) || near(g, 10.0) {
+                    } else if near(g, 38.2) {
+                        touch = true;
+                    } else if near(g, 10.0) {
+                        offset_write = true;
+                    } else if near(g, 53.0) {
                         machine_coords = true;
                     } else if near(g, 91.0) {
                         relative = true;
@@ -378,14 +407,28 @@ pub fn read_for_post(text: &str, post: &str) -> Readback {
         if change && (tool.is_none() || spindle_on || spindle_off) {
             rb.unreadable.push(Said { line, what: "expected a separate M6 T block".into() });
         }
-        // Carvera drops the wireless probe before loading the first cutter.
-        let preamble = !grbl && rb.spindle.is_empty() && rb.moves.is_empty();
-        if !grbl && ((change && tool == Some(-1.0)) || words.iter().any(|w| w.letter == 'M' && near(w.num, 493.2))) {
-            rb.probe_preamble |= preamble;
+        // A dedicated probe stop precedes the cutter timeline. Consume it only
+        // on a probe declaration, after checking the actual dwell.
+        let declaration = words.iter().any(|w| w.letter == 'M' && near(w.num, 493.2));
+        let reserved = words.iter().any(|w| w.letter == 'T' && (w.num <= 0. || w.num == 9999. || w.num >= 999990.));
+        if change && words.iter().filter(|w| w.letter == 'T').count() != 1 {
+            rb.unreadable.push(Said { line, what: "a tool change needs exactly one T word".into() });
+        }
+        let probe_load = !grbl && (declaration || change && reserved);
+        if probe_load {
+            if probe_stopped && rb.moves.is_empty() && rb.spindle.len() == 1
+                && rb.spindle.last().is_some_and(|p| !p.word.on && p.word.dwell_s >= cam_post::carvera::DWELL_S) {
+                rb.spindle.pop();
+            }
+            if !probe_stopped && tool != Some(-1.) {
+                rb.forbidden.push(Said { line, what: "probe requires initial M5 and stop dwell".into() });
+            }
             needs_cutter = true;
         }
-        if change && let Some(t) = tool && !(preamble && t == -1.0) {
-            if t > 0.0 && t.fract() == 0.0 && !spindle_on {
+        let preamble = !grbl && rb.spindle.is_empty() && rb.moves.is_empty();
+        rb.probe_preamble |= preamble && probe_load;
+        if change && let Some(t) = tool && !(preamble && probe_load) {
+            if t > 0.0 && t.fract() == 0.0 && !spindle_on && !probe_load && words.iter().filter(|w| w.letter == 'T').count() == 1 {
                 needs_cutter = false;
             }
             let n = slot_number(t);
@@ -402,17 +445,33 @@ pub fn read_for_post(text: &str, post: &str) -> Readback {
         // A dwell on the tool-change block cannot settle a preceding spindle stop.
         if dwell && !change && let Some(prev) = preceding.and_then(|k| rb.spindle.get_mut(k)) {
             prev.word.dwell_s = match (s_word, p_word) {
-                (Some(s), None) if !grbl && s.fract() == 0.0 => s,
+                (Some(s), None) if !grbl && words.iter().all(|w| w.letter != 'S' || w.integer) => s,
                 (None, Some(p)) if grbl => p,
                 (None, Some(p)) => p / 1000.0,
                 _ => 0.0,
             };
+            probe_stopped |= !prev.word.on && prev.word.dwell_s >= cam_post::carvera::DWELL_S;
         }
         if !dwell && s_word.is_some() && !words.iter().any(|w| w.letter == 'M')
             && let Some(prev) = rb.spindle.last().filter(|p| p.word.on)
         {
             spindle_on = true;
             clockwise = prev.word.clockwise;
+        }
+        if spindle_on || spindle_off { probe_stopped = false; }
+        // A touch ends at an unknown contact position with a probe fitted,
+        // even if no tool declaration preceded it. Neither interlock carries over.
+        if touch {
+            parked = false;
+            z_parked = false;
+            needs_cutter = true;
+        }
+        let probing = touch || (!grbl && words.iter().any(|w| w.letter == 'M' && (495.0..496.0).contains(&w.num)));
+        if probing && (!probe_stopped || dwell) {
+            rb.forbidden.push(Said { line, what: "probing requires a preceding M5 and stop dwell".into() });
+        }
+        if spindle_on && spindle_off {
+            rb.forbidden.push(Said { line, what: "conflicting spindle words".into() });
         }
         if spindle_on && needs_cutter {
             rb.forbidden.push(Said { line, what: "spindle start after probing requires a cutter load (M6 T…)".into() });
@@ -433,19 +492,30 @@ pub fn read_for_post(text: &str, post: &str) -> Readback {
             continue;
         }
         // On standalone M495 probe blocks A/B/C describe the probing rectangle.
-        let probe_box = preamble && motions.is_empty() && words.first().is_some_and(|w| w.letter == 'M' && near(w.num, 495.0));
+        let probe_box = !grbl && probe_stopped && motions.is_empty() && words.first().is_some_and(|w| w.letter == 'M' && near(w.num, 495.0));
         if let Some((letter, value)) = index_word && !probe_box {
             rb.indexes.push(IndexWord { line, letter, value, after_park: parked });
         }
-        if machine_coords || relative {
+        if machine_coords || relative || touch || offset_write {
             // The machine moved in its own coordinates (a park, a probe, a relative nudge): the
             // work-frame position is not known after it, and the post says so by forgetting it
             // (`Emitter::forget_position`).
             rb.machine_blocks += 1;
             pos = Pos::default();
-            parked = machine_coords;
+            let g53_rapid = machine_coords && !relative && !touch && !offset_write
+                && motions.as_slice() == [0.];
+            if g53_rapid {
+                if let Some(z) = axe[2] {
+                    z_parked = z >= -10.0;
+                }
+                parked = z_parked && axe[1].is_some();
+            } else {
+                z_parked = false;
+                parked = false;
+            }
             continue;
         }
+        z_parked = false;
         parked = false;
         let motion = motions.last().copied();
         if let Some(f) = f_word {
@@ -550,6 +620,7 @@ fn code_of(line: &str) -> String {
 struct Tok {
     letter: char,
     num: f64,
+    integer: bool,
 }
 
 /// Split a block into words, refusing what this reader cannot honestly read.
@@ -590,7 +661,7 @@ fn lex(code: &str) -> Result<Vec<Tok>, String> {
         if !num.is_finite() {
             return Err(format!("`{text}` is not a finite number in `{}`", code.trim()));
         }
-        out.push(Tok { letter, num });
+        out.push(Tok { letter, num, integer: !text.contains('.') });
     }
     Ok(out)
 }
@@ -1586,3 +1657,194 @@ fn arc_points(start: [f64; 3], end: [f64; 3], centre: [f64; 2], clockwise: bool,
 #[path = "cam_readback_tests.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests;
+/// Strict calibration grammar, independent of the renderer and of the
+/// permissive cutting-file reader. Consume every word, including after M2.
+pub(crate) fn validate_calibration(
+    text: &str,
+    m: &cam_post::calibration::CalibrationManifest,
+    profile: &crate::machine::MachineProfile,
+) -> Result<(), String> {
+    use cam_post::calibration::{Axis, Dialect, Mode};
+    let grbl = m.dialect == Dialect::Grbl;
+    let stock = m.dialect == Dialect::CarveraStock;
+    if (!grbl && (stock != (profile.id == "carvera_c1_stock")))
+        || !m.corridors_confirmed
+        || !(1..=128).contains(&m.contacts.len())
+        || !(m.uncertainty > 0.
+            && m.stopping > 0.
+            && m.overtravel > 0.
+            && m.gap > m.uncertainty + m.stopping
+            && m.travel > m.gap + m.uncertainty
+            && m.travel <= 25.
+            && m.travel - m.gap + m.uncertainty + m.stopping <= m.overtravel
+            && m.radius > 0.
+            && m.clearance >= m.top_z + m.radius + m.uncertainty + 1.
+            && m.clearance <= m.max[2]
+            && m.precision_feed > 0.
+            && m.precision_feed < m.search_feed
+            && m.search_feed <= 300.
+            && m.search_feed <= profile.feeds.max_feed_xy
+            && (m.search_feed / 60.).powi(2)
+                <= 2. * m.stopping * profile.feeds.acceleration_xyz.unwrap_or(0.))
+    {
+        return Err("unsafe calibration limits".into());
+    }
+    for (i, span) in [profile.travel.x, profile.travel.y, profile.travel.z]
+        .into_iter()
+        .enumerate()
+    {
+        if !(m.max[i] > m.min[i] && m.max[i] - m.min[i] <= span) {
+            return Err("invalid travel window".into());
+        }
+    }
+    if grbl && m.slot.is_some()
+        || !grbl
+            && !m.slot.is_some_and(|t| {
+                t == 0
+                    || t > 0
+                        && t <= profile.atc.max_tool_number
+                        && (profile.atc.probe_tool_numbers.contains(&t)
+                            || profile.atc.probe_tool_numbers_from.is_some_and(|f| t >= f))
+            })
+        || stock && (m.slot != Some(0) || m.stock_g38_confirmed != Some(true))
+    {
+        return Err("undeclared probe capability".into());
+    }
+    if m.mode == Mode::DryRun {
+        return if text == "(dry run - no motion)\n" {
+            Ok(())
+        } else {
+            Err("nonempty dry run".into())
+        };
+    }
+    let mut lines = text.lines().enumerate();
+    let mut block = |want: &[(char, f64)]| -> Result<(), String> {
+        let (i, raw) = lines.next().ok_or("missing calibration block")?;
+        if want.is_empty() {
+            return if raw == "(manual 3D probe)" {
+                Ok(())
+            } else {
+                Err("missing manual declaration".into())
+            };
+        }
+        let code = if want == [('M', 0.)] {
+            raw.strip_suffix(" (confirm probe released before resume)")
+                .ok_or("release check missing")?
+        } else {
+            raw
+        };
+        let got = lex(code)?;
+        // Controller integer fields are discrete. Reject fractional spellings
+        // even when conversion to f64 would round them to the same integer.
+        if got.len() != want.len()
+            || got.iter().zip(want).any(|(w, (l, n))| {
+                w.letter != *l || match l {
+                    'S' | 'T' => !w.integer || w.num != *n,
+                    'G' | 'M' => w.num != *n,
+                    _ => !near(w.num, *n),
+                }
+            })
+        {
+            return Err(format!(
+                "unexpected calibration instruction at line {}",
+                i + 1
+            ));
+        }
+        Ok(())
+    };
+    block(&[('M', 5.)])?;
+    block(&[('G', 4.), (if grbl { 'P' } else { 'S' }, 3.)])?;
+    block(&[('G', 21.), ('G', 90.), ('G', 94.), ('G', 54.)])?;
+    if let Some(t) = m.slot {
+        block(&[('M', 493.2), ('T', t as f64)])?
+    } else {
+        block(&[])?
+    }
+    let clear = [('G', 0.), ('Z', m.clearance)];
+    block(&clear)?;
+    let rotary = m.contacts.iter().any(|h| h.a.is_some());
+    let park = if rotary {
+        let r = profile.rotary.as_ref().ok_or("no A axis")?;
+        if stock || grbl {
+            return Err("unsupported rotary".into());
+        }
+        Some((
+            r.park_z,
+            r.safe_y,
+            r.chuck.as_ref().ok_or("missing jaws")?.jaws.proud,
+        ))
+    } else {
+        None
+    };
+    for h in &m.contacts {
+        let (i, axis) = match h.axis {
+            Axis::X => (0, 'X'),
+            Axis::Y => (1, 'Y'),
+            Axis::Z => (2, 'Z'),
+        };
+        if !matches!(h.direction, 1 | -1)
+            || i == 2 && h.direction != -1
+            || i != 2 && m.slot == Some(0)
+        {
+            return Err("invalid direction or lateral T0".into());
+        }
+        let sign = f64::from(h.direction);
+        let mut from = h.at;
+        from[i] -= sign * m.gap;
+        let mut far = from;
+        far[i] += sign * (m.travel + m.stopping);
+        if !(from[2] <= m.clearance && h.at[2] <= m.top_z + m.radius)
+            || (0..3).any(|j| {
+                ![from[j], far[j]]
+                    .iter()
+                    .all(|v| (m.min[j]..=m.max[j]).contains(v))
+            })
+        {
+            return Err("outside approach envelope".into());
+        }
+        if let Some((z, y, jaw)) = park {
+            let angle = h.a.ok_or("missing index")?;
+            let body = m.assembly_radius.ok_or("missing probe envelope")?;
+            if ![0., 90., 180., 270.].contains(&angle)
+                || !(body >= m.radius
+                    && from[0].min(far[0]) > m.chuck_face_x.ok_or("missing face")? + jaw + body)
+            {
+                return Err("unsafe index".into());
+            }
+            block(&[('G', 53.), ('G', 0.), ('Z', z)])?;
+            block(&[('G', 53.), ('G', 0.), ('Y', y)])?;
+            block(&[('G', 0.), ('A', angle)])?;
+            block(&clear)?;
+        }
+        block(&[('G', 0.), ('X', from[0]), ('Y', from[1])])?;
+        block(&[('G', 1.), ('Z', from[2]), ('F', m.search_feed)])?;
+        for feed in [m.search_feed, m.precision_feed] {
+            if feed == m.precision_feed {
+                if grbl {
+                    block(&[('M', 0.)])?
+                } else {
+                    block(&[('G', 4.), ('S', 1.)])?
+                }
+            }
+            if grbl {
+                block(&[('G', 91.)])?
+            }
+            block(&[('G', 38.2), (axis, sign * m.travel), ('F', feed)])?;
+            if grbl {
+                block(&[('G', 90.)])?
+            }
+            block(&[('G', 1.), (axis, from[i]), ('F', m.search_feed)])?;
+        }
+        block(&clear)?;
+    }
+    if let Some((z, y, _)) = park {
+        block(&[('G', 53.), ('G', 0.), ('Z', z)])?;
+        block(&[('G', 53.), ('G', 0.), ('Y', y)])?;
+    }
+    block(&[('G', 90.)])?;
+    block(&[('M', 2.)])?;
+    if lines.next().is_some() {
+        return Err("trailing instructions".into());
+    }
+    Ok(())
+}

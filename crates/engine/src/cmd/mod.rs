@@ -30,6 +30,7 @@ pub mod cam_coverage;
 pub mod cam_edges;
 pub mod cam_exchange;
 pub mod cam_field;
+pub mod cam_fixture;
 pub mod cam_flip;
 pub(crate) mod cam_access;
 pub mod cam_hold;
@@ -795,6 +796,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(cam_keepout::COMMANDS.iter());
     v.extend(cam_origin::COMMANDS.iter());
     v.extend(cam_plan::COMMANDS.iter());
+    v.extend(cam_fixture::COMMANDS.iter());
     v.extend(cam_probe::COMMANDS.iter());
     v.extend(cam_sheet::COMMANDS.iter());
     v.extend(cam_exchange::COMMANDS.iter());

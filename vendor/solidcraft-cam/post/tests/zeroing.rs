@@ -25,13 +25,18 @@ fn job_with(zeroing: &str) -> String {
 }
 
 fn render(zeroing: &str) -> String {
-    let job = post::load(&job_with(zeroing)).expect("the document loads");
-    CarveraPost::new().render(&job).expect("the program renders")
+    let mut job = post::load(&job_with(zeroing)).expect("the document loads");
+    if zeroing == ROTARY {
+        // This fixture probes a 50 × 60 bar with the reference work zero.
+        job.stock.size = [40., 50., 60.];
+        job.stock.zero = Some([-20., -20., 0.]);
+    }
+    CarveraPost::new().with_register_zeroing().render(&job).expect("the program renders")
 }
 
 fn error(zeroing: &str) -> String {
     let job = post::load(&job_with(zeroing)).expect("the document loads");
-    match CarveraPost::new().render(&job) {
+    match CarveraPost::new().with_register_zeroing().render(&job) {
         Ok(text) => panic!("expected a refusal, got a program:\n{text}"),
         Err(e) => e.to_string(),
     }
@@ -197,7 +202,7 @@ const ROTARY: &str = r#"{
 // ------------------------------------------------------------------ the four routines
 
 #[test]
-fn a_corner_routine_probes_both_faces_and_writes_both_zeroes() {
+fn wave20_corner_faces_preserve_cutting_origin() {
     // The card's first routine: two faces, X and Y. `M495.3` does the same job in one firmware call;
     // this writes the same motion out, so each hit is bounded and each is visible in the file.
     let program = render(CORNER);
@@ -214,9 +219,11 @@ fn a_corner_routine_probes_both_faces_and_writes_both_zeroes() {
     // Each hit is captured from the machine position it stopped at...
     assert!(block.contains(&"#101=#5021".to_string()), "the X hit is captured: {block:#?}");
     assert!(block.contains(&"#102=#5022".to_string()), "the Y hit is captured");
-    // ...and the zero is one write, one tip radius in from each contact, so the *face* is X0 Y0.
+    // The default frame names this very corner.
     let zero = zero_line(&block);
-    assert_eq!(zero, "G10 L2 P0 X[#101+1.587] Y[#102+1.587]", "the corner is the zero, not the contact point");
+    let regs = [(101, 98.4125), (102, 198.4125)];
+    assert!((eval_expr_in(&zero, 'X', &regs) - 100.).abs() < 0.001);
+    assert!((eval_expr_in(&zero, 'Y', &regs) - 200.).abs() < 0.001);
     // Z is left alone: a corner routine measures X and Y and nothing else.
     assert!(!zero.contains('Z'), "a corner routine must not move Z0: {zero}");
 }
@@ -283,7 +290,7 @@ fn a_boss_routine_probes_from_outside_and_lifts_between_hits() {
 }
 
 #[test]
-fn the_rotary_routine_indexes_to_half_a_turn_and_back_with_the_safe_approach() {
+fn wave20_rotary_park_absolute_retract_and_touch_coordinates() {
     let program = render(ROTARY);
     let block = block_of(&program);
     let hits = probe_hits(&block);
@@ -296,9 +303,20 @@ fn the_rotary_routine_indexes_to_half_a_turn_and_back_with_the_safe_approach() {
     let at180 = block.iter().position(|l| l == "G0 A180").expect("the index to A180");
     let back0 = block.iter().rposition(|l| l == "G0 A0").expect("the index back to A0");
     assert!(at180 < back0, "it indexes to A180 and then back to A0: {block:#?}");
-    // Immediately before the turn: a Z lift and a Y clear, in that order. Immediately after: Y in.
-    assert!(block[at180 - 1].starts_with("G0 Y"), "Y clears before the turn: {:?}", &block[at180 - 1]);
-    assert!(block[at180 - 2].starts_with("G90 G0 Z"), "Z retracts before Y moves: {:?}", &block[at180 - 2]);
+    for (i, line) in block.iter().enumerate() {
+        if line.starts_with("G0 A") {
+            assert_eq!(block[i-2], "G53 G0 Z-3.000");
+            assert_eq!(block[i-1], "G53 G0 Y-100.000");
+        } else if line.starts_with("G91") {
+            assert_eq!(block[i+1], "G90");
+        } else if line.starts_with("G38.2 Z") {
+            assert_eq!(block[i-2], "G0 X20.000 Y20.000");
+            assert!(block[i-1].starts_with("G0 Z33.58"));
+        } else if line.starts_with("G38.2 Y") {
+            assert!(block[i-2].starts_with("G0 Y48.58"));
+            assert_eq!(block[i-1], "G0 Z0.000");
+        }
+    }
     // The zero is the midpoint of each opposed pair, less the part radius and the tip radius.
     let zero = zero_line(&block);
     assert_eq!(zero, "G10 L2 P0 Y[[#102+#104]/2-26.587] Z[[#101+#103]/2-31.587-#2000]", "{zero}");
@@ -523,7 +541,7 @@ fn an_air_cut_of_a_program_that_probes_is_refused() {
     // The probe's own Z words are not the program's, so lifting them would leave the probe short of
     // the part — which is exactly the file an operator must not be handed as "the same program".
     let job = post::load(&job_with(CORNER)).expect("loads");
-    let why = match CarveraPost::new().with_air_cut(25.0).render(&job) {
+    let why = match CarveraPost::new().with_register_zeroing().with_air_cut(25.0).render(&job) {
         Ok(text) => panic!("expected a refusal:\n{text}"),
         Err(e) => e.to_string(),
     };
@@ -561,7 +579,7 @@ fn wireless_probe_t0_allows_z_face_and_refuses_xy_routines() {
 }
 
 #[test]
-fn the_frame_puts_the_routines_numbers_in_the_program_s_coordinates() {
+fn wave20_corner_inset_and_shifted_frame() {
     // A job whose zero is the middle of the blank: the corner routine's stand-off is the blank's
     // corner *minus* the zero, so the block's first XY move is the corner in work coordinates.
     let json = job_with(CORNER).replace(
@@ -569,12 +587,44 @@ fn the_frame_puts_the_routines_numbers_in_the_program_s_coordinates() {
         "\"origin\": \"top_center\", \"zero\": [0.0, 0.0, 0.0]",
     );
     let job = post::load(&json).expect("loads");
-    let text = CarveraPost::new().render(&job).expect("renders");
+    let text = CarveraPost::new().with_register_zeroing().render(&job).expect("renders");
     let block = block_of(&text);
+    let regs = [(101, 78.4125), (102, 178.4125)];
+    let zero = zero_line(&block);
+    assert!((eval_expr_in(&zero, 'X', &regs) - 100.).abs() < 0.001);
+    assert!((eval_expr_in(&zero, 'Y', &regs) - 200.).abs() < 0.001);
     // The corner is at stock (−20, −20) and the zero is the stock centre, so work = stock: the
-    // stand-off is −20 − (1.5875 + 2) ≈ −23.588 in both axes.
+    // Stand off on the measured axis only. Cross at clearance between faces.
     assert!(
-        block.iter().any(|l| l.starts_with("G0 X-23.58") && l.contains("Y-23.58")),
+        block.iter().any(|l| l.starts_with("G0 X-23.58") && l.contains("Y-16.41"))
+            && block.windows(2).any(|w| w[0].starts_with("G90 G0 Z11.58") && w[1].starts_with("G0 X-16.41") && w[1].contains("Y-23.58")),
         "the stand-off is the corner in work coordinates: {block:#?}"
     );
+}
+#[test]
+fn wave20_post_axis_injection() {
+    let mut z: post::Zeroing = serde_json::from_str(ROTARY).unwrap();
+    for bad in ["", "a", " A", "A ", "A\nM3", "A\r", "AM4", "X", "Ａ"] {
+        z.axis = bad.into();
+        assert!(z.check().is_err());
+    }
+    for axis in ["A", "B", "C"] {
+        z.axis = axis.into();
+        assert!(z.check().is_ok());
+    }
+}
+
+#[test]
+fn wave20_corner_crossover_clears_six_mm_ball() {
+    let mut z: post::Zeroing = serde_json::from_str(CORNER).unwrap();
+    let frame = post::emit::Frame { dx: 0., dy: 0., dz: 0. };
+    z.tip = 6.;
+    z.gap = 1.;
+    z.clearance = 2.5;
+    assert!(post::zeroing::render(&z, &frame).is_err());
+    z.clearance = 6.;
+    let lines = post::zeroing::render(&z, &frame).unwrap();
+    let cross = lines.iter().position(|s| s == "G0 X-16.000 Y-24.000").unwrap();
+    assert_eq!(lines[cross - 1], "G90 G0 Z9.000");
+    assert_eq!(lines.iter().filter(|s| *s == "G90 G0 Z9.000").count(), 3);
 }

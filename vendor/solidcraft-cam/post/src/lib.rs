@@ -11,6 +11,7 @@
 //!
 //! Both are pure: give one a [`Toolpath`] and get a `String`. No filesystem, no machine.
 
+pub mod calibration;
 pub mod carvera;
 pub mod emit;
 pub mod grbl;

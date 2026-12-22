@@ -1158,17 +1158,107 @@ contradicting it.
 
 ### High-level CAM MCP tools (recommended for agents)
 
-Agents can prepare, customize, verify, and export CAM jobs directly through six dedicated MCP tools
+Agents can prepare, customize, verify, and export CAM jobs directly through nine dedicated MCP tools
 without stitching together raw `execute` calls:
 
 | MCP Tool | Arguments | What it does |
 |---|---|---|
+| `cam_probe_plan` | `dialect`, `mode`, contacts and bounds below | Render standalone probing and check every block. No transmission. |
+| `cam_probe_solve` | `kind`, `tip`, `tolerance`, measured contacts below | Fit calibration results in mm without writing any offsets. |
+| `cam_fixture_suggest` | `scope?`, `setup?`, `source?`, `size?`, `margin?`, `t_slots?`, `id?`, `tabs?`, `forbidden?`, `retention?` | Rank clamp boxes and replan retaining tabs on a private copy. |
 | `cam_inspect` | `machinability?`, `setup?` | Read-only overview of the current design's CAM state (`has_job`, `job`, solid `bodies`, and optional `machinability` report). |
 | `cam_prepare` | `body?`, `face?`, `material?`, `machine?`, `stock?`, `margin?`, `face_allowance?`, `corner?`, `corner_margin?`, `tools?`, `flex_fail_um?`, `plan?` (default `true`), `auto_load?`, `alternatives?`, `accept?` (default `true`), `deburr_loops?`, `deburr_width?`, `deburr_tool?`, `verify?` (default `true`) | One-shot CAM job preparation: creates/configures the job (auto-selecting the sole body if `body` is omitted), runs `cam.plan`, accepts planned operations, optionally adds an exact CAD-loop `deburr` pass, and runs `cam.verify`. Returns `{job, plan?, accepted?, deburr?, verify?}`. |
 | `cam_plan` | `strategy?` (auto, adaptive, offset or raster), `entry?`, `ramp_angle?`, `setup?`, `auto_load?`, `alternatives?`, `accept?`, `ops?` | Runs `cam.plan` for the active or named setup (0 = Side A, 1 = Side B) and optionally accepts all or selected proposed operation IDs in the same call. |
 | `cam_toolpath` | `strategy?`, `entry?`, `ramp_angle?`, `action?` (`add`/`set`/`remove`/`move`/`order`), `op?`, `id?`, `index?`, `to?`, `setup?`, `tool?`, `depth?`, `width?`, `region?`, `edges?`, `face?`, `side?`, `tabs?`, `coolant?`, `stepdown?`, `stepover?`, `feed?`, `plunge?`, `rpm?`, `stock_to_leave?`, `clear_region?`, `refresh_cut?` | Adds, edits, removes, moves, or auto-orders CAM operations, including exact CAD-loop `region: {loops: [...]}` for adaptive or conventional pockets, contours, engraves, and `deburr`. |
 | `cam_verify` | `setup?`, `cell_mm?`, `limit?`, `flex_tools?`, `flex_fail_um?`, `accept_finding?` (`{id, reason}`) | Runs `cam.verify` on the active or named setup (auto-coarsening large blanks when `cell_mm` is omitted), optionally acknowledging a known finding first via `cam.verify.accept`. |
 | `cam_export` | `path`, `setup?`, `force?` (default `false`) | Posts verified G-code via `cam.gcode.export` (runs `cam.verify` first and refuses to post on any failure unless `force: true` is explicitly passed). |
+
+#### Standalone probe calibration
+
+`cam.probe.plan` takes expected **ball centres** in a known G54 frame. Each contact
+specifies a single approach axis and sign. Supply measured travel limits in that
+frame, the highest obstruction in `top_z`, a certified minimum stopping allowance
+including controller latency, available stylus overtravel, and the expected positional
+uncertainty. Confirm the homed initial lift, vertical approach corridors, assembly
+clearance, tool length, probe wiring, feed mode and rotary setup before setting
+`corridors_confirmed`. The command cannot check physical installation or read a
+live switch. This synthetic example only exercises planning.
+
+```json
+{
+  "dialect": "carvera_community", "mode": "dry_run", "slot": 999990,
+  "contacts": [{"axis": "X", "direction": 1, "at": [30, 0, -2]}],
+  "min": [-50, -50, -10], "max": [50, 50, 20], "top_z": 0,
+  "clearance": 8, "gap": 2, "uncertainty": 0.25, "travel": 3,
+  "stopping": 0.1, "overtravel": 1.5, "radius": 1,
+  "search_feed": 60, "precision_feed": 15, "corridors_confirmed": true
+}
+```
+
+`dry_run` emits a comment only. **Both `preview` and `program` contain real motion.**
+The first touch retracts to the absolute start. Carvera waits one second before
+the slower G38.2, which must abort before motion on an already triggered input.
+Confirm this firmware behaviour as part of the Stock capability check.
+GRBL pauses at M0 for manual release confirmation. Collect readings externally.
+No levelling or offset write is included. A plan and its independent readback
+only cover the supplied window and contacts. Review the manifest and controller
+configuration before any use.
+
+Community accepts T9999 and T999990 through T1000000 for 3D touches. T0 is
+Z-only and T-1 is empty. For `carvera_stock`, specify T0 and
+`stock_g38_confirmed: true` only after checking firmware support. For `grbl`,
+omit the slot and fit the probe manually. GRBL uses relative touches and restores
+absolute mode after each, with the C1 travel and acceleration limits as additional
+planning bounds. Community rotary contacts require `a` on every contact (0, 90,
+180 or 270), `chuck_face_x` and `assembly_radius`. X increases away from the jaws.
+The profile supplies machine-coordinate Z and Y parks. Confirm the entire swing
+and tailstock are clear.
+
+`cam.probe.solve` takes **measured** ball centres in one frame, tip **diameter**,
+and positive `tolerance` in mm. It returns `solved`, `partial`, `out_of_tolerance`
+or `refused`. Adjustment text is advisory and appears only for solved measurements.
+
+- `flat`, `corner`, `center`, `z_top`, `skew` accept `x`, `y`, `corner` (default
+  front left), top `z`, known bottom surface `bottom`, optional nominal thickness,
+  and outside `hits` in low-X, high-X, low-Y, high-Y order. Thickness stays null
+  without a bottom. Supply `edge` as XY points along the front or back face for
+  a least-squares fit. With that fit, x and y locate one ball on the adjacent face.
+- `bore`, `boss`, `pin` use the same ordered precision `hits`, optional `search`
+  readings and `nominal` diameter. Scalar hits assume diametral chords. Use four
+  full XY `points` in that order to fit an off-centre circle.
+- `rotary` uses `reference` [Y,Z], `half_size` [half width,half height] and
+  `rotary` rows [A,front Y,top Z] for A0/A180 and optionally A90/A270.
+  For a pin, use equal radii and diametral contacts. Positive A rotates +Y toward
+  +Z. Two angles have no redundancy. The tolerance covers offset magnitude,
+  runout radius and residuals. Machine dY/dZ and A0 eccentricity are separate.
+  Nothing updates the job's rotary blank.
+
+#### Clamp and tab suggestions
+
+`cam.fixture.suggest` reads the current simulation setup (default 0) or explicit
+`setup`. Use `scope: "all"` for a shared stock-frame box. `free` tries edge sites,
+`plate_holes` uses measured plate locations, `t_slots` needs explicit XY mounting
+points, and `existing` checks declared volumes. Supply the complete clamp
+`size` [width,depth,height] above stock (default [6,6,4]) and margin (default 1).
+Candidates are individual alternatives. Inspect every setup check before using
+either `fixture_set` or `keepout_set` as parameters to the corresponding set command.
+`verified_clear` covers planned motions under the supplied assembly model.
+`provisional` lacks motion, `unverified` lacks evidence and `blocked` indicates an
+exclusion or intersection. Conservative boxes can discard otherwise usable sites. A clamp must share a
+surviving material path with the finished part. The check follows the probe
+approach, touch and retract envelope. Unknown mounted stickout, probe assembly
+or park motion precludes a verified result. Overall tool length alone cannot
+establish holder clearance.
+
+For tabs, request an outside contour by `id` with e.g.
+`"tabs": {"count":4,"width":4,"height":1.5}`. Supply additional `forbidden`
+intervals in boundary mm, including any unmodelled hazards. The helper folds
+expanded exclusions modulo one pitch and replays up to six widest feasible
+phases. It checks holding against the stock model on subsequent rows and flips.
+`retention` defaults to `keep`. `release_last` permits release on the last row of
+the final flipped setup. An empty list means no candidate passed. Apply each
+element of a chosen `toolpath_set` to `cam.toolpath.set` in order. Recheck the
+combined fixture and toolpath with `cam_verify` after any edit.
 
 #### Mounted cutter measurements
 

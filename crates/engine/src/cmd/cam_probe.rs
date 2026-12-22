@@ -61,6 +61,48 @@ pub fn block(job: &CamJob) -> Option<cam_post::Zeroing> {
     })
 }
 
+/// Apply the same gates to new routines and restored ones, including at export.
+pub(crate) fn checked_block(job: &CamJob) -> std::result::Result<Option<cam_post::Zeroing>, String> {
+    let Some(b) = block(job) else { return Ok(None) };
+    // Even a T0 face touch captures #5023 and writes Z[#101-#2000].
+    if job.machine.firmware != crate::machine::Firmware::Community {
+        return Err("register arithmetic in zeroing requires Community firmware. Clear the routine and use stock-safe Z probing.".into());
+    }
+    b.check().and_then(|()| b.check_stock(job.stock.size)).map_err(|e| e.to_string())?;
+    if b.kind == "rotary" {
+        let axis = [job.rotary_axis_y(), job.rotary_axis_z()];
+        if !b.at.iter().all(|v| v.is_finite()) || b.at[0].abs() >= job.stock.size[0] / 2.
+            || (b.at[1] - axis[0]).abs() > 1e-6 || (b.at[2] - axis[1]).abs() > 1e-6
+        {
+            return Err("rotary probing must start on the nominal axis within the blank length".into());
+        }
+        if let Some(blank) = job.blank_section() {
+            // An off-axis cylinder gives chords, not diameters. A bar still
+            // presents flat faces, provided both hits are reachable at both indexes.
+            if !blank.is_bar() {
+                if blank.centre != [0., 0.] {
+                    return Err("centre the round blank before rotary zeroing".into());
+                }
+                if (job.stock.size[1] - job.stock.size[2]).abs() > 1e-6
+                    || (blank.width - blank.height).abs() > 1e-6
+                {
+                    return Err("round rotary stock must have equal Y and Z dimensions".into());
+                }
+            }
+            for angle in [0., b.index_deg] {
+                let section = blank.at(angle);
+                for ([lo, hi], radius) in [section.y, section.z].into_iter().zip(b.radius) {
+                    let distance = radius + b.gap - hi;
+                    if lo >= -0.001 || hi <= 0.001 || distance <= 0.001 || distance >= b.travel - 0.001 {
+                        return Err(format!("rotary approach or search is unsafe for the physical blank at {angle} degrees"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(b))
+}
+
 /// The zeroing block's point, in the stock frame the program's coordinates are in.
 fn at_in_stock(job: &CamJob, p: &CamProbe) -> [f64; 3] {
     let at = p.at.unwrap_or_else(|| default_point(job, p));
@@ -85,9 +127,15 @@ fn default_point(job: &CamJob, p: &CamProbe) -> [f64; 3] {
         "corner" => zero,
         // A face's Z at the stated XY, or the centre of the face the origin names.
         "face" => [zero[0], zero[1], zero[2]],
-        "bore" | "boss" | "rotary" => zero,
+        "rotary" => rotary_point(job),
         _ => zero,
     }
+}
+
+// Probe midway along the stock, away from the chuck-end origin. The
+// expected centreline is independent of the selected work zero.
+fn rotary_point(job: &CamJob) -> [f64; 3] {
+    [job.frame.centre.x, job.frame.centre.y + job.rotary_axis_y(), job.frame.top + job.rotary_axis_z()]
 }
 
 /// The one line of the routine that sets the zero, as the program writes it — `""` for a job with
@@ -95,12 +143,10 @@ fn default_point(job: &CamJob, p: &CamProbe) -> [f64; 3] {
 ///
 /// Read out of the rendered block rather than rebuilt, so the sheet, the view and the SD card
 /// cannot disagree about the arithmetic.
-pub fn zero_line(job: &CamJob) -> String {
-    let Some(block) = block(job) else {
-        return String::new();
-    };
-    let frame = cam_post::emit::Frame { dx: -job.origin.zero[0], dy: -job.origin.zero[1], dz: -job.origin.zero[2] };
-    cam_post::zeroing::render(&block, &frame)
+fn zero_line(job: &CamJob, setup: u8, block: &cam_post::Zeroing) -> String {
+    let [x, y, z] = job.setup_zero(setup).zero;
+    let frame = cam_post::emit::Frame { dx: -x, dy: -y, dz: -z };
+    cam_post::zeroing::render(block, &frame)
         .ok()
         .and_then(|lines| lines.into_iter().find(|l| l.starts_with("G10 L2")))
         .unwrap_or_default()
@@ -108,17 +154,23 @@ pub fn zero_line(job: &CamJob) -> String {
 
 /// The job's probing routine, as `cam.job` and the sheet report it.
 pub fn view(job: &CamJob) -> CamProbeView {
+    view_for_setup(job, 0)
+}
+
+pub(crate) fn view_for_setup(job: &CamJob, setup: u8) -> CamProbeView {
     let p = &job.setup.probe;
-    let block = block(job);
+    let block = checked_block(job);
     let at = p.at.unwrap_or_else(|| default_point(job, p));
     let (kind, label, axes) = match block.as_ref() {
-        None => ("none".to_string(), "no probing — the zero is set by hand".to_string(), Vec::new()),
-        Some(b) => (
+        Ok(None) => ("none".to_string(), "no probing — the zero is set by hand".to_string(), Vec::new()),
+        Err(reason) => (p.kind.clone(), format!("Zeroing refused. {reason}"), Vec::new()),
+        Ok(Some(b)) => (
             b.kind.clone(),
             b.title(),
             b.want_axes().iter().map(|a| a.to_string()).collect(),
         ),
     };
+    let zero_line = block.ok().flatten().map(|b| zero_line(job, setup, &b)).unwrap_or_default();
     CamProbeView {
         kind,
         label,
@@ -135,16 +187,16 @@ pub fn view(job: &CamJob) -> CamProbeView {
         slot: p.slot,
         index_deg: p.index_deg,
         axes,
-        zero_line: zero_line(job),
-        steps: steps(job, p),
-        if_it_fails: if_it_fails(job, p),
+        steps: steps(job, setup, p, &zero_line),
+        if_it_fails: if zero_line.is_empty() { Vec::new() } else { if_it_fails(job, setup) },
+        zero_line,
     }
 }
 
 /// The routine in the operator's language, one step per line: the same sequence the program runs,
 /// so a routine whose automated run is skipped can be driven by hand from this list.
-pub fn steps(job: &CamJob, p: &CamProbe) -> Vec<String> {
-    if p.is_default() {
+fn steps(job: &CamJob, setup: u8, p: &CamProbe, zero_line: &str) -> Vec<String> {
+    if zero_line.is_empty() {
         return Vec::new();
     }
     let kind = p.kind.trim().to_ascii_lowercase();
@@ -175,18 +227,22 @@ pub fn steps(job: &CamJob, p: &CamProbe) -> Vec<String> {
         "corner" => {
             let (sx, sy) = corner_sides(&corner_name(p));
             out.push(format!(
-                "Two hits: one toward the {} face, one toward the {} face, both {} mm below the blank's top. The zero goes on the two faces, one tip radius ({} mm) in from each contact.",
+                "Two hits: one toward the {} face, one toward the {} face, both {} mm below the blank's top. The post compensates the tip radius ({} mm) and the corner displacement from the cutting origin.",
                 if sx < 0.0 { "-X" } else { "+X" },
                 if sy < 0.0 { "-Y" } else { "+Y" },
                 num(-p.work_z),
                 num(p.tip / 2.0)
             ));
         }
-        "face" => out.push(format!(
-            "One hit straight down onto the face, at X{} Y{} — the machine prints `[PRB:…:1]` when it touches and `Z0` is that surface.",
-            num(p.at.unwrap_or([0.0; 3])[0]),
-            num(p.at.unwrap_or([0.0; 3])[1])
-        )),
+        "face" => {
+            let at = at_in_stock(job, p);
+            let zero = job.setup_zero(setup).zero;
+            out.push(format!(
+                "One hit straight down onto the face at X{} Y{}. The machine prints `[PRB:…:1]` when it touches. That surface is `Z0`.",
+                num(at[0] - zero[0]),
+                num(at[1] - zero[1])
+            ));
+        }
         "bore" => out.push(format!(
             "Four hits inside a Ø{} hole, {} mm below the surface: out along +X, then -X, then +Y, then -Y. The centre is the midpoint of each opposed pair, so the tip's radius cancels exactly.",
             num(p.diameter),
@@ -198,7 +254,7 @@ pub fn steps(job: &CamJob, p: &CamProbe) -> Vec<String> {
             num(-p.work_z)
         )),
         "rotary" => out.push(format!(
-            "The 4th axis turns to A0, probes the top face and the front face, turns to A{} with the probe lifted clear in Z and Y (the `R` approach), and probes the same two directions again. The axis centre is the midpoint of the two top hits and of the two front hits, less the part's {} mm half-height and the {} mm tip radius.",
+            "The 4th axis turns to A0, probes the top face and the +Y face, turns to A{} with the probe lifted clear in Z and Y (the `R` approach), and probes the same two directions again. The axis centre is the midpoint of the two top hits and of the two +Y hits, less the blank's {} mm half-height and the {} mm tip radius.",
             num(p.index_deg),
             num(p.radius[1]),
             num(p.tip / 2.0)
@@ -207,12 +263,12 @@ pub fn steps(job: &CamJob, p: &CamProbe) -> Vec<String> {
     }
     out.push(format!(
         "The program's last line of the block writes the zero: `{}`. The cutting moves after it are in that zero — there is nothing to type into the controller.",
-        zero_line(job)
+        zero_line
     ));
-    if !job.origin.default {
+    if !job.origin.default && kind != "corner" {
         out.push(format!(
-            "The routine measures the job's own zero ({}), so the program's X0 Y0 Z0 and the probed point are the same point by construction.",
-            job.origin.label
+            "Check the programmed zero for this setup. {}.",
+            job.setup_zero_sentence(setup)
         ));
     }
     out.push(
@@ -222,13 +278,10 @@ pub fn steps(job: &CamJob, p: &CamProbe) -> Vec<String> {
 }
 
 /// What stops the routine, in the words the controller prints, and what to do about it.
-pub fn if_it_fails(job: &CamJob, p: &CamProbe) -> Vec<String> {
-    if p.is_default() {
-        return Vec::new();
-    }
+fn if_it_fails(job: &CamJob, setup: u8) -> Vec<String> {
     vec![
-        "`ALARM: Probe fail` — a hit reached its full travel without touching anything. The face is not where the model says it is, or the part has moved. Nothing is broken: the machine stopped. Jog to the part, check the measurement (the job says the zero is at ".to_string()
-            + &job.origin.label
+        "`ALARM: Probe fail` — a hit reached its full travel without touching anything. The face is not where the model says it is, or the part has moved. Nothing is broken: the machine stopped. Jog to the part, check the measurement (the setup places zero ".to_string()
+            + &job.zero_note(setup)
             + "), re-zero the job if the part really is elsewhere, and run again. Do not increase `travel` to make it reach.",
         "`Error:ZProbe triggered before move` — the probe was already touching when the move began. The spindle is sitting on the part, or the probe is shorted. Lift Z clear by hand, then run again.".to_string(),
         "`ERROR: Probe not calibrated` — the firmware refused a Z zero because the probe's length was never measured on the setter. This build's `G10 L2` path does not raise it, but `M495` and `M495.3` do: calibrate the probe (`M491` with the probe in the collet, or `M6 T0` on an ATC machine) before running a routine that sets Z.".to_string(),
@@ -265,9 +318,10 @@ fn set_probe(s: &mut Session, v: &Value) -> Result<Value> {
         ));
     };
     let mut setup = job.setup.clone();
+    setup.machine.clone_from(&job.machine.id);
     if q.clear || q.kind.as_deref().map(str::trim).is_some_and(|k| k.eq_ignore_ascii_case("none")) {
         setup.probe = CamProbe::default();
-        let job = crate::cmd::cam::plan_setup(s, &setup, None, CMD)?;
+        let job = crate::cmd::cam::plan_setup(s, &setup, Some(job.machine.clone()), CMD)?;
         s.cam = Some(job);
         crate::cmd::cam::job_changed(s);
         crate::cmd::cam::write_setup(s);
@@ -303,6 +357,7 @@ fn set_probe(s: &mut Session, v: &Value) -> Result<Value> {
     }
     let at = q.at.unwrap_or(match kind.as_str() {
         "corner" => corner_point(job, q.corner.as_deref().unwrap_or("front_left")),
+        "rotary" => rotary_point(job),
         _ => job.origin.at,
     });
     // A bore's or a boss's diameter: the operator's number, else the picked hole's own.
@@ -316,8 +371,21 @@ fn set_probe(s: &mut Session, v: &Value) -> Result<Value> {
         })?,
         _ => 0.0,
     };
-    // A rotary routine's stand-off: the part's own half-size about the axis, unless the caller says.
-    let radius = q.radius.unwrap_or([job.part_size[1] / 2.0, job.part_size[2] / 2.0]);
+    // At 0 and 180 degrees the physical spans are the blank's Y and Z
+    // dimensions, even for a bar whose tallest indexed face is at 90 degrees.
+    let radius = q.radius.unwrap_or_else(|| {
+        if kind == "rotary" {
+            [job.stock.size[1] / 2., job.stock.size[2] / 2.]
+        } else {
+            [job.part_size[1] / 2., job.part_size[2] / 2.]
+        }
+    });
+    if q.corner.as_deref().is_some_and(|name| !name.trim().is_empty() && solidcraft_doc::cam::CamCorner::parse(name).is_none()) {
+        return Err(bad(CMD, "unknown stock corner"));
+    }
+    if q.axis.as_deref().is_some_and(|a| !matches!(a, "A" | "B" | "C")) {
+        return Err(bad(CMD, "rotary axis must be exactly A, B or C"));
+    }
     let probe = CamProbe {
         kind: kind.clone(),
         corner: {
@@ -332,18 +400,19 @@ fn set_probe(s: &mut Session, v: &Value) -> Result<Value> {
         travel: q.travel.unwrap_or(base.travel),
         feed: q.feed.unwrap_or(base.feed),
         retract: q.retract.unwrap_or(base.retract),
-        // The clearance is a height above the *zero*, and the job states it above the stock top.
-        clearance: q
-            .clearance
-            .unwrap_or(job.settings.safe_z - job.origin.zero[2]),
+        // The rotary lift is measured from the axis, independent of the work zero.
+        clearance: q.clearance.unwrap_or_else(|| {
+            let datum = if kind == "rotary" { job.rotary_axis_z() } else { job.origin.zero[2] };
+            job.settings.safe_z - datum
+        }),
         tip: q.tip.unwrap_or_else(|| rack_probe_tip(job)),
         declare: q.declare.clone().unwrap_or_else(|| "hand".to_string()).to_ascii_lowercase(),
         slot: q.slot.unwrap_or(PROBE_SLOT),
         index_deg: q.index_deg.unwrap_or(base.index_deg),
-        axis: q.axis.clone().unwrap_or_else(|| base.axis.clone()).to_ascii_uppercase(),
+        axis: q.axis.clone().unwrap_or_else(|| base.axis.clone()),
         wcs: q.wcs.unwrap_or(base.wcs),
     };
-    if probe.slot < 0 {
+    if probe.slot != 0 && (job.machine.id != crate::machine::DEFAULT_PROFILE || !cam_post::calibration::wired(probe.slot)) {
         return Err(bad(
             CMD,
             format!("probe slot {} is invalid: use 0 for the wireless Z probe or 999990 for the wired 3D probe", probe.slot),
@@ -360,12 +429,8 @@ fn set_probe(s: &mut Session, v: &Value) -> Result<Value> {
     }
     setup.probe = probe;
     // Planned before anything is written: a routine the post would refuse leaves the job alone.
-    let job = crate::cmd::cam::plan_setup(s, &setup, None, CMD)?;
-    let view = block(&job);
-    if let Some(b) = &view {
-        b.check()
-            .map_err(|e| bad(CMD, format!("the routine is refused: {e}")))?;
-    }
+    let job = crate::cmd::cam::plan_setup(s, &setup, Some(job.machine.clone()), CMD)?;
+    checked_block(&job).map_err(|e| bad(CMD, format!("the routine is refused: {e}")))?;
     s.cam = Some(job);
     crate::cmd::cam::job_changed(s);
     crate::cmd::cam::write_setup(s);
@@ -396,23 +461,33 @@ fn rack_probe_tip(job: &CamJob) -> f64 {
         .map_or(job.machine.probe.tip_mm, |t| t.tool.diameter)
 }
 
-/// The commands of the job's probing routine.
-pub const COMMANDS: &[CommandSpec] = &[CommandSpec::new("cam.probe", "Probe Work Zero", crate::checked!("cam.probe", set_probe))
+mod calibration;
+
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec::new("cam.probe.plan", "Plan Probe Calibration", crate::checked!("cam.probe.plan", calibration::plan))
+        .contract(&crate::schema::TypedContract::<crate::schema::cam::ProbePlanParams>::new())
+        .output(output_schema_for::<crate::schema::cam::ProbePlanReply>)
+        .noundo(),
+    CommandSpec::new("cam.probe.solve", "Solve Probe Calibration", crate::checked!("cam.probe.solve", calibration::solve))
+        .contract(&crate::schema::TypedContract::<crate::schema::cam::ProbeSolveParams>::new())
+        .output(output_schema_for::<crate::schema::cam::ProbeSolveReply>)
+        .noundo(),
+    CommandSpec::new("cam.probe", "Probe Work Zero", crate::checked!("cam.probe", set_probe))
     .at("MANUFACTURE", "SETUP")
     .icon("measure")
     .contract(&PROBE_CONTRACT)
     .output(output_schema_for::<crate::schema::cam::CamJobResult>)
     .params(
-        "kind?: corner | face | bore | boss | rotary | none — what the wireless probe finds: a corner's two faces, Z at a \
+        "Community firmware required for register zeroing. kind?: corner | face | bore | boss | rotary | none — a corner's two faces, Z at a \
          stated XY, a bore's or boss's centre from four hits, the 4th axis's centreline from a face at A0 and its opposite \
          at A180, or `none` to remove the routine; corner?: front_left | front_right | back_left | back_right (the \
          same words the sheet prints; `bottom_*`/`top_*` are read as aliases); at?: the \
          point in the model (a face's XY, a bore's nominal centre, a rotary's nominal centreline; default: the job's own \
-         zero); diameter?: a bore's or boss's nominal diameter (default: the picked hole's); radius?: a rotary part's \
+         zero); diameter?: a bore's or boss's nominal diameter (default: the picked hole's); radius?: must match the rotary blank's \
          half-size about the axis, [y, z]; work_z?: how far below the zero the side faces are probed; gap?: how far clear of \
          the expected face the probe stands; travel?: the most one hit may travel — the bound that stops the machine \
          instead of the probe; feed?: probing feed mm/min (default 60, the firmware's own); retract?: mm after each hit; \
-         clearance?: Z to lift to between moves, above the zero; tip?: the probe tip's diameter (default: the rack's T0 \
+         clearance?: lift above the datum, measured below the ball for corners; tip?: the probe tip's diameter (default: the rack's T0 \
          probe); declare?: hand | atc — `M493.2 T0` (no motion) or `M6 T0` (fetch from the rack); index_deg?: the rotary \
          index (default 180); axis?: the rotary axis letter; wcs?: the work coordinate system to write (0 = current); \
          clear?: true removes the routine → sets the routine, re-plans the job, and returns the job with the routine's \

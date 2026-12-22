@@ -931,6 +931,9 @@ pub(super) fn trim_lift(v: f64) -> String {
 /// ignore.
 pub(crate) fn post_for(machine: &MachineProfile) -> cam_post::CarveraPost {
     let mut post = cam_post::CarveraPost::new();
+    if machine.firmware == crate::machine::Firmware::Community {
+        post = post.with_register_zeroing();
+    }
     if machine.dialect.arc_mode.eq_ignore_ascii_case("ij_arcs") {
         post = post.with_arcs();
     }
@@ -1169,7 +1172,7 @@ pub(crate) fn document_of(job: &CamJob, setup: Option<u8>) -> Result<cam_post::m
     // The zeroing routine rides into the document the post reads, so the post renders it in the one
     // place a program is written. A job with no routine adds no key at all, which is what keeps
     // every program posted before this existed byte-identical.
-    let json = match crate::cmd::cam_probe::block(job) {
+    let json = match crate::cmd::cam_probe::checked_block(job).map_err(EngineError::Other)? {
         None => json,
         Some(block) => {
             let mut doc: Value =

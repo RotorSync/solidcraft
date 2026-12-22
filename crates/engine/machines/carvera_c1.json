@@ -605,6 +605,8 @@
     "present": true,
     "slots": 6,
     "probe_slot": 0,
+    "probe_tool_numbers": [9999],
+    "probe_tool_numbers_from": 999990,
     "empty_slot": -1,
     "max_tool_number": 1000000,
     "operands": {

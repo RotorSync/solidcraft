@@ -68,6 +68,13 @@ pub(crate) fn program(
     provenance: Option<&Provenance>,
 ) -> Result<String, PostError> {
     crate::validate(job)?;
+    if post_name == "carvera" {
+        for tool in &job.tools {
+            if tool.slot().is_some_and(|n| n == 0 || n == 9999 || n >= 999990) {
+                return Err(PostError::BadToolId(tool.id.clone()));
+            }
+        }
+    }
     if air_cut.is_some() && !probe_preamble.is_empty() {
         return Err(PostError::AirCutWithProbe);
     }
@@ -96,7 +103,10 @@ pub(crate) fn program(
         if air_cut.is_some() {
             return Err(PostError::AirCutWithProbe);
         }
-        let lines = crate::zeroing::render(z, &frame)?;
+        z.check()?;
+        z.check_stock(job.stock.size)?;
+        let park = job.rotary.clone().unwrap_or_default();
+        let lines = crate::zeroing::render_with_park(z, &frame, &park)?;
         let n = lines.len();
         for line in lines {
             em.push(line);
@@ -107,6 +117,9 @@ pub(crate) fn program(
             "probe :: {n} lines, one G10 L2; cutting moves below are in the zero it wrote"
         )));
         em.forget_position();
+    }
+    if !probe_preamble.is_empty() && job.zeroing.is_none() {
+        em.spindle_off(style.dwell_word, style.dwell_s);
     }
     for line in probe_preamble {
         em.push(line.clone());
@@ -143,7 +156,7 @@ pub(crate) fn program(
             // A hand-loaded tool relies on being fitted and zeroed before
             // the run. In-file probing replaces it, and this dialect forbids
             // an operator pause to refit it, even if the probe is dropped.
-            if tool.hand_loaded && !probe_preamble.is_empty() {
+            if tool.hand_loaded && (job.zeroing.is_some() || !probe_preamble.is_empty()) {
                 return Err(PostError::BadToolId(format!(
                     "{} is hand-loaded and cannot follow in-file probing. Probe separately before fitting and zeroing the cutter",
                     tool.id
@@ -270,7 +283,7 @@ pub(crate) fn program(
 /// 2. On a 3-axis job (`!is_rotary`), never emit any token starting with `A` or `B` (case-sensitive)
 ///    outside comments or `M118` message payloads, because `Gcode::has_letter` reclassifies the
 ///    entire file as 4-AXIS (`carvera-dialect.md` §9.2).
-fn validate_carvera_output(gcode: &str, is_rotary: bool) -> Result<(), PostError> {
+pub(crate) fn validate_carvera_output(gcode: &str, is_rotary: bool) -> Result<(), PostError> {
     for (idx, raw) in gcode.lines().enumerate() {
         let mut code = String::with_capacity(raw.len());
         let mut depth = 0usize;
