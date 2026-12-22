@@ -1484,6 +1484,43 @@ impl Removal for () {}
 
 impl Segment {
     #[inline]
+    pub(super) fn sloping(&self) -> bool {
+        !self.vertical && (self.to[2] - self.from[2]).abs() > 1e-9
+    }
+
+    // The circle cut by the vertical plane of travel has horizontal
+    // half-width sqrt(radius² - cross_track²). Work in segment parameters.
+    #[inline]
+    pub(super) fn chord(&self, x: f64, y: f64, radius: f64) -> (f64, f64) {
+        let (x, y) = (x - self.from[0], y - self.from[1]);
+        let mid = (x * self.dx + y * self.dy) / self.len2;
+        let cross = x * self.dy - y * self.dx;
+        let half = ((radius * radius - cross * cross / self.len2) / self.len2).sqrt();
+        (mid, half)
+    }
+
+    #[inline]
+    pub(super) fn at(&self, x: f64, y: f64, t: f64) -> Projection<f64> {
+        let px = self.from[0] + self.dx * t;
+        let py = self.from[1] + self.dy * t;
+        let z = self.from[2] + (self.to[2] - self.from[2]) * t;
+        Projection { cx: x, px, py, z, off2: (x - px).powi(2) + (y - py).powi(2) }
+    }
+
+    /// The deepest ball contact is tangent to the sloping path, or
+    /// at an end cap. The nearest XY station is only correct at level Z.
+    #[inline]
+    pub(super) fn ball_station(&self, x: f64, y: f64, radius: f64) -> Option<Projection<f64>> {
+        let (mid, half) = self.chord(x, y, radius);
+        if !(mid + half >= 0. && mid - half <= 1.) {
+            return None;
+        }
+        let dz = self.to[2] - self.from[2];
+        let t = (mid - half * dz / (self.len2 + dz * dz).sqrt()).clamp(0., 1.);
+        Some(self.at(x, y, t))
+    }
+
+    #[inline]
     pub(super) fn project(&self, cx: f64, cy: f64) -> Projection<f64> {
         let Self { from, to, dx, dy, len2, vertical } = *self;
         let t = if vertical { 0.0 } else { (((cx - from[0]) * dx + (cy - from[1]) * dy) / len2).clamp(0.0, 1.0) };
@@ -2491,7 +2528,8 @@ impl Field {
         let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
         let len2 = dx * dx + dy * dy;
         let segment = Segment { from, to, dx, dy, len2, vertical: !(len2 > 0.0) };
-        let lanes = if FAST && !simd.level().is_fallback() { S::f64s::N } else { 1 };
+        let sloping_ball = segment.sloping() && matches!(tip, Tip::Ball(_));
+        let lanes = if FAST && !sloping_ball && !simd.level().is_fallback() { S::f64s::N } else { 1 };
         // A full sweep also needs saturated coverage and the four-corner
         // guarantee. Leave a rounding band for scalar hypot at either boundary.
         let safe_r = if DEPTH_ONLY && tip.is_flat() && from[2].is_finite() && to[2].is_finite() {
@@ -2625,10 +2663,17 @@ impl Field {
                             continue;
                         }
                         let off = (cx - p.px).hypot(cy - p.py);
-                        if off > r || p.z >= -1e-9 {
+                        if off > r || (!sloping_ball && p.z >= -1e-9) {
                             continue;
                         }
-                        (cx, off, tip.depth_at(off, p.z).min(self.stock))
+                        let taken = if sloping_ball && let Tip::Ball(ball) = tip
+                            && let Some(q) = segment.ball_station(cx, cy, ball.radius)
+                        {
+                            tip.depth_at(q.off2.sqrt(), q.z)
+                        } else {
+                            tip.depth_at(off, p.z)
+                        };
+                        (cx, off, taken.min(self.stock))
                     };
                     let mut cell_dirty = false;
                     if DEPTH_ONLY {
@@ -2664,7 +2709,13 @@ impl Field {
                                     all_corners = false;
                                     break;
                                 }
-                                let c_z = if len2 > 0.0 { from[2] + (to[2] - from[2]) * tc } else { from[2].min(to[2]) };
+                                let (eff_off, c_z) = if sloping_ball && let Tip::Ball(ball) = tip
+                                    && let Some(q) = segment.ball_station(qx, qy, ball.radius)
+                                {
+                                    (q.off2.sqrt() + ce, q.z)
+                                } else {
+                                    (eff_off, if len2 > 0.0 { from[2] + (to[2] - from[2]) * tc } else { from[2].min(to[2]) })
+                                };
                                 if c_z >= -1e-9 {
                                     all_corners = false;
                                     break;

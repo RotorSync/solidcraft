@@ -1117,6 +1117,13 @@ fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: 
                 "{} cells were cut into ground this map can place only to a cell ({:.3} mm), by no more than the cell the pass was planned on ({:.3} mm): a shaped flank riding the foot of a steep face is inside the resolution the pass was planned at, so those cells are counted apart from any gouge (only a cutter that rises beside its own point — a ball or a cone — is excused this way, and only on ground that is not dead level)",
                 report.granular_cells, report.cell_mm, plan_cell_mm
             ));
+        } else if target.is_some() && program.ops.iter().any(|o| matches!(o.kind.as_str(), "parallel" | "waterline" | "pencil")) {
+            // With aligned grids there may be no sub-cell contacts. Make
+            // the distinction between zero exemptions and no surface check explicit.
+            limits.push(format!(
+                "{} shaped-flank contacts were excused on ground this map can place only to a cell ({:.3} mm). The effective flank tolerance was {:.3} mm.",
+                report.granular_cells, report.cell_mm, plan_cell_mm
+            ));
         }
         // **The sequence, checked on the operations themselves.** A roughing pass can leave an allowance
         // the simulation cannot see — a wall is vertical and a height map places it to a cell — so the
@@ -1172,7 +1179,7 @@ fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: 
     if every_setup && lift <= 0.0 {
         let wafers = sides_meet(s, job, stock, cell_mm, limit, &mut unknown, &mut limits);
         if !wafers.is_empty() {
-            report.splice(wafers);
+            report.splice_wafers(wafers, limit);
         }
     }
     // **A default the check inherits, said out loud.** A setup that states no flute length is
@@ -1660,6 +1667,13 @@ fn verify_every_setup(
                 "setup {letters}: {} cells were cut into ground this map can place only to a cell ({:.3} mm), by no more than the cell the pass was planned on ({:.3} mm): a shaped flank riding the foot of a steep face is inside the resolution the pass was planned at, so those cells are counted apart from any gouge",
                 report.granular_cells, report.cell_mm, plan_cell_mm
             ));
+        } else if target.is_some() && program.ops.iter().any(|o| matches!(o.kind.as_str(), "parallel" | "waterline" | "pencil")) {
+            // With aligned grids there may be no sub-cell contacts. Make
+            // the distinction between zero exemptions and no surface check explicit.
+            limits.push(format!(
+                "On setup {letters}, {} shaped-flank contacts were excused on ground this map can place only to a cell ({:.3} mm). The effective flank tolerance was {:.3} mm.",
+                report.granular_cells, report.cell_mm, plan_cell_mm
+            ));
         }
         if lift <= 0.0 {
             let unfinished = cam_verify::unfinished_allowances(&program);
@@ -1818,7 +1832,7 @@ fn sides_meet(
         return Vec::new();
     };
     let field_b = crate::cmd::cam_field::build(&moves_b, &carried.field_on(cell_mm), f64::INFINITY).grid;
-    let (wafers, cells) = cam_verify::through_wafers(&field_b, &target_b, WAFER_TOL_MM, limit);
+    let (wafers, cells) = cam_verify::through_wafers(&field_b, &target_b, WAFER_TOL_MM);
     if wafers.is_empty() {
         limits.push(
             "both sides' removals were compared where the design opens the part through: they meet, with no material left standing \
@@ -1827,8 +1841,8 @@ fn sides_meet(
         );
         return Vec::new();
     }
-    if cells > wafers.iter().map(|w| w.cells).sum::<usize>() {
-        limits.push(format!("{cells} cells stand between the two sides in all; the list names the worst {} places", wafers.len()));
+    if wafers.len() > limit {
+        limits.push(format!("{cells} cells stand between the two sides across {} places; up to {limit} are listed, failures first", wafers.len()));
     }
     let (mirror_x, mirror_y) = crate::cmd::cam_flip::stock_axes(&job.frame, thickness, declared_flip);
     // **A place the plan declined by name is the plan's decision, not a fresh refusal.** The

@@ -132,16 +132,162 @@ pub struct HeightMap {
     nx: usize,
     ny: usize,
     /// The map's rectangle, mm in the stock frame: cell `(i, j)`'s centre is
-    /// `min + (i + 0.5) * cell` across and `min + (j + 0.5) * cell` up.
+    /// `min + (i + 0.5, j + 0.5) * pitch`, component by component.
     min: P2,
     cell: f64,
+    pitch: P2,
     top: Vec<f64>,
     /// Cells the map cannot resolve — vertical skirts or sharp convex shoulders — as
     /// `(centre, high, low, radial_guard_fraction)`. See [`HeightMap::tip_z`].
     cliffs: Vec<(P2, f64, f64, f64)>,
+    mesh: Option<std::sync::Arc<ContactMesh>>,
+}
+
+
+/// Bucket the facets by the XY extent a ball of this radius can touch.
+/// Each query walks just one bucket, highest candidates first.
+#[derive(Clone, Debug, PartialEq)]
+struct ContactMesh {
+    radius: f64,
+    width: f64,
+    nx: usize,
+    ny: usize,
+    facets: Vec<Facet>,
+    bins: Vec<Vec<usize>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Facet {
+    xy: [P2; 3],
+    z: [f64; 3],
+    high: f64,
+    low_xy: P2,
+    high_xy: P2,
+    gradient: P2,
+    offset: P2,
+}
+
+impl Facet {
+    /// Maximize z(q) + sqrt(r² - |p-q|²) - r over a triangle. The
+    /// maximum lies at tangency to the plane or on one of three edges.
+    /// Projecting onto each edge leaves a circle in its vertical plane.
+    fn lift(&self, p: P2, r: f64, tip: &mut f64) {
+        let dx = (self.low_xy.x - p.x).max(p.x - self.high_xy.x).max(0.);
+        let dy = (self.low_xy.y - p.y).max(p.y - self.high_xy.y).max(0.);
+        if dx * dx + dy * dy > r * r {
+            return;
+        }
+        let [a, b, c] = self.xy;
+        let q = p + self.offset;
+        if (b - a).cross(c - a) > 1e-14 && (b - a).cross(q - a) >= 0. && (c - b).cross(q - b) >= 0. && (a - c).cross(q - c) >= 0. {
+            let z = self.z[0] + (q - a).dot(self.gradient);
+            *tip = tip.max(z + (r * r - self.offset.dot(self.offset)).max(0.).sqrt() - r);
+            return;
+        }
+        for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+            if self.z[i].max(self.z[j]) <= *tip {
+                continue;
+            }
+            let d = self.xy[j] - self.xy[i];
+            let rel = p - self.xy[i];
+            let len2 = d.dot(d);
+            let dz = self.z[j] - self.z[i];
+            let t = if len2 > 0. {
+                let rad2 = r * r - rel.cross(d).powi(2) / len2;
+                if rad2 < 0. {
+                    continue;
+                }
+                (rel.dot(d) / len2 + dz * (rad2 / (len2 * (len2 + dz * dz))).sqrt()).clamp(0., 1.)
+            } else if dz > 0. {
+                1.
+            } else {
+                0.
+            };
+            let delta = rel - d * t;
+            let height = r * r - delta.dot(delta);
+            if height >= 0. {
+                *tip = tip.max(self.z[i] + dz * t + height.sqrt() - r);
+            }
+        }
+    }
 }
 
 impl HeightMap {
+    /// Attach the source triangulation. Sample-only callers retain
+    /// conservative cliff guards where no sub-cell geometry is known.
+    pub fn with_facets(mut self, triangles: &[[[f64; 3]; 3]], radius: f64) -> Self {
+        if triangles.is_empty() || !(radius.is_finite() && radius > 0.) {
+            return self;
+        }
+        let mut facets = Vec::with_capacity(triangles.len());
+        for t in triangles {
+            let mut xy = t.map(|v| P2::new(v[0], v[1]));
+            let mut z = t.map(|v| v[2]);
+            if (xy[1] - xy[0]).cross(xy[2] - xy[0]) < 0. {
+                xy.swap(1, 2);
+                z.swap(1, 2);
+            }
+            let [a, b, c] = xy;
+            let (u, v) = (b - a, c - a);
+            let det = u.cross(v);
+            let (h, k) = (z[1] - z[0], z[2] - z[0]);
+            let gradient = if det > 1e-14 { P2::new((h * v.y - k * u.y) / det, (k * u.x - h * v.x) / det) } else { P2::new(0., 0.) };
+            let offset = gradient * (radius / (1. + gradient.dot(gradient)).sqrt());
+            let low_xy = P2::new(a.x.min(b.x).min(c.x), a.y.min(b.y).min(c.y));
+            let high_xy = P2::new(a.x.max(b.x).max(c.x), a.y.max(b.y).max(c.y));
+            let high = z[0].max(z[1]).max(z[2]);
+            facets.push(Facet { xy, z, high, low_xy, high_xy, gradient, offset });
+        }
+        // Size the index before allocating buckets. Only the candidate lists
+        // get coarser. Every contact is still solved against the source facets.
+        const BUDGET: usize = 8_000_000;
+        let mut width = radius.max(self.cell * 5.).max(0.5);
+        let (nx, ny, mut bins) = loop {
+            let nx = ((self.bounds().width() / width).ceil() as usize).max(1);
+            let ny = ((self.bounds().height() / width).ceil() as usize).max(1);
+            if nx == 1 && ny == 1 {
+                // A single implicit bin needs no per-facet indices, even
+                // when the triangle count itself exceeds the budget.
+                facets.sort_unstable_by(|a, b| b.high.total_cmp(&a.high));
+                break (nx, ny, Vec::new());
+            }
+            let window = |facet: &Facet| {
+                let range = |lo: f64, hi: f64, origin: f64, n: usize| {
+                    let first = ((lo - origin - radius) / width).floor() as usize;
+                    let last = ((hi - origin + radius) / width).floor() as usize;
+                    first..last.saturating_add(1).min(n)
+                };
+                (range(facet.low_xy.x, facet.high_xy.x, self.min.x, nx), range(facet.low_xy.y, facet.high_xy.y, self.min.y, ny))
+            };
+            let fits = nx.saturating_mul(ny) <= BUDGET
+                && facets
+                    .iter()
+                    .try_fold(BUDGET, |left, facet| {
+                        let (xs, ys) = window(facet);
+                        left.checked_sub(xs.len().saturating_mul(ys.len()))
+                    })
+                    .is_some();
+            if fits {
+                let mut bins = vec![Vec::new(); nx * ny];
+                for (index, facet) in facets.iter().enumerate() {
+                    let (xs, ys) = window(facet);
+                    for j in ys {
+                        for i in xs.clone() {
+                            bins[j * nx + i].push(index);
+                        }
+                    }
+                }
+                break (nx, ny, bins);
+            }
+            width *= 2.;
+        };
+        for bin in &mut bins {
+            bin.sort_unstable_by(|&i, &j| facets[j].high.total_cmp(&facets[i].high));
+        }
+        self.mesh = Some(std::sync::Arc::new(ContactMesh { radius, width, nx, ny, facets, bins }));
+        self
+    }
+
     /// A map over `bounds` at `cell` millimetres, sampled from `f`.
     ///
     /// `f` is asked for the part's top at a point: the highest Z of the part's material there, in
@@ -149,6 +295,17 @@ impl HeightMap {
     /// something a field can hold and a path can follow ([`HeightMap::MIN_CELL_MM`],
     /// [`HeightMap::MAX_CELLS`]), and the map is never smaller than two cells each way.
     pub fn from_fn(bounds: Bounds, cell: f64, f: impl Fn(f64, f64) -> f64) -> HeightMap {
+        Self::sample_grid(bounds, cell, f, false)
+    }
+
+    /// Planar rest outlines use square marching cells. Preserve their
+    /// isotropic offsets, including the fractional border at the far edge.
+    /// Surface targets and their stock use the two exact pitches instead.
+    pub fn from_square_mask(bounds: Bounds, cell: f64, f: impl Fn(f64, f64) -> f64) -> HeightMap {
+        Self::sample_grid(bounds, cell, f, true)
+    }
+
+    fn sample_grid(bounds: Bounds, cell: f64, f: impl Fn(f64, f64) -> f64, square: bool) -> HeightMap {
         let cell = if cell.is_finite() && cell > 0.0 { cell } else { 0.2 };
         let mut cell = cell.clamp(HeightMap::MIN_CELL_MM, 1000.0);
         let (w, h) = (bounds.width().max(cell), bounds.height().max(cell));
@@ -157,18 +314,20 @@ impl HeightMap {
         }
         let nx = (w / cell).round().max(2.0) as usize;
         let ny = (h / cell).round().max(2.0) as usize;
-        let cell = (w / nx as f64).max(h / ny as f64);
+        let mut pitch = P2::new(w / nx as f64, h / ny as f64);
+        if square {
+            let step = pitch.x.max(pitch.y);
+            pitch = P2::new(step, step);
+        }
         let mut top = Vec::with_capacity(nx * ny);
         for j in 0..ny {
             for i in 0..nx {
-                let x = bounds.min.x + (i as f64 + 0.5) * cell;
-                let y = bounds.min.y + (j as f64 + 0.5) * cell;
+                let x = bounds.min.x + (i as f64 + 0.5) * pitch.x;
+                let y = bounds.min.y + (j as f64 + 0.5) * pitch.y;
                 top.push(f(x, y));
             }
         }
-        let mut m = HeightMap { nx, ny, min: bounds.min, cell, top, cliffs: Vec::new() };
-        m.cliffs = cliffs_of(&m);
-        m
+        Self::grid(bounds.min, pitch, nx, ny, top)
     }
 
     /// A map over `bounds` from an array of `nx × ny` heights, row-major from the `-Y` row.
@@ -178,15 +337,21 @@ impl HeightMap {
     /// must equal `top.len()`; a list of the wrong length is a bug in the caller and is refused by
     /// [`HeightMap::try_from_rows`] rather than read past its end here.
     pub fn from_rows(bounds: Bounds, nx: usize, ny: usize, top: Vec<f64>) -> HeightMap {
-        let cell = (bounds.width() / nx.max(1) as f64).max(bounds.height() / ny.max(1) as f64);
-        let mut m = HeightMap { nx: nx.max(1), ny: ny.max(1), min: bounds.min, cell, top, cliffs: Vec::new() };
+        let pitch = P2::new(bounds.width() / nx.max(1) as f64, bounds.height() / ny.max(1) as f64);
+        Self::grid(bounds.min, pitch, nx.max(1), ny.max(1), top)
+    }
+
+    fn grid(min: P2, pitch: P2, nx: usize, ny: usize, top: Vec<f64>) -> HeightMap {
+        let cell = pitch.x.max(pitch.y);
+        let mut m = HeightMap { pitch, nx, ny, min, cell, top, mesh: None, cliffs: Vec::new() };
         m.cliffs = cliffs_of(&m);
+        m.cliffs.sort_unstable_by(|a, b| a.0.y.total_cmp(&b.0.y).then(a.0.x.total_cmp(&b.0.x)));
         m
     }
 
     /// [`HeightMap::from_rows`], refusing a list that is not one height per cell.
     pub fn try_from_rows(bounds: Bounds, nx: usize, ny: usize, top: Vec<f64>) -> Option<HeightMap> {
-        if nx == 0 || ny == 0 || top.len() != nx * ny {
+        if nx == 0 || ny == 0 || nx.checked_mul(ny) != Some(top.len()) {
             return None;
         }
         Some(HeightMap::from_rows(bounds, nx, ny, top))
@@ -208,9 +373,71 @@ impl HeightMap {
         self.cell
     }
 
+    pub fn pitch(&self) -> P2 {
+        self.pitch
+    }
+
+    /// Preserve the original row and column count even when the two
+    /// rounded pitches differ by a fraction of a cell.
+    pub fn sampled_like(&self, f: impl Fn(P2) -> f64) -> Self {
+        let top = (0..self.top.len()).map(|k| f(self.cell_centre(k % self.nx, k / self.nx))).collect();
+        Self::from_rows(self.bounds(), self.nx, self.ny, top)
+    }
+
+    /// A local clearance proof can replace the global flute cap only
+    /// when a measured section covers the entire unfluted shaft.
+    pub(crate) fn check_sections(
+        sections: &[(f64, f64)], flute: f64, cut: f64,
+    ) -> crate::error::Result<()> {
+        if sections.iter().any(|&(radius, lift)| !radius.is_finite() || radius <= 0. || !lift.is_finite() || lift < 0.) {
+            return Err(crate::error::Error::config("invalid shank or holder radius or axial position"));
+        }
+        if cut > flute + 1e-9 && !sections.iter().any(|&(_, lift)| lift <= flute) {
+            return Err(crate::error::Error::config("a cut beyond the flute requires a shank clearance model"));
+        }
+        Ok(())
+    }
+
+    /// Maximum stock under a disc, including cells intersecting the rim.
+    pub fn ceiling(&self, p: P2, radius: f64) -> f64 {
+        let half = self.pitch * 0.5;
+        let lo = p - self.min - P2::new(radius, radius);
+        let hi = p - self.min + P2::new(radius, radius);
+        let mut z = f64::NEG_INFINITY;
+        for j in (lo.y / self.pitch.y).floor() as usize..self.ny.min((hi.y / self.pitch.y).ceil() as usize) {
+            let dy = ((self.cell_centre(0, j).y - p.y).abs() - half.y).max(0.);
+            let span = (radius * radius - dy * dy).max(0.).sqrt();
+            let left = ((p.x - self.min.x - span) / self.pitch.x).floor() as usize;
+            let right = self.nx.min(((p.x - self.min.x + span) / self.pitch.x).ceil() as usize);
+            for i in left..right {
+                z = z.max(self.cell_top(i as isize, j as isize));
+            }
+        }
+        z
+    }
+
+    /// Lower only cells completely covered by a cutting disc. The most
+    /// distant corner sets the shallowest guaranteed cut across the cell.
+    pub(crate) fn clear_disc(&mut self, p: P2, z: f64, profile: &Profile) {
+        let half = self.pitch * 0.5;
+        let r = profile.radius;
+        let lo = p - self.min - P2::new(r, r);
+        let hi = p - self.min + P2::new(r, r);
+        for j in (lo.y / self.pitch.y).floor() as usize..self.ny.min((hi.y / self.pitch.y).ceil() as usize) {
+            for i in (lo.x / self.pitch.x).floor() as usize..self.nx.min((hi.x / self.pitch.x).ceil() as usize) {
+                let d = self.cell_centre(i, j) - p;
+                let off2 = (d.x.abs() + half.x).powi(2) + (d.y.abs() + half.y).powi(2);
+                if off2 <= r * r {
+                    let cell = &mut self.top[j * self.nx + i];
+                    *cell = cell.min(z + profile.rise(off2.sqrt()));
+                }
+            }
+        }
+    }
+
     /// The rectangle the map covers, mm in the stock frame.
     pub fn bounds(&self) -> Bounds {
-        Bounds::new(self.min, P2::new(self.min.x + self.cell * self.nx as f64, self.min.y + self.cell * self.ny as f64))
+        Bounds::new(self.min, P2::new(self.min.x + self.pitch.x * self.nx as f64, self.min.y + self.pitch.y * self.ny as f64))
     }
 
     /// The grid's size in cells.
@@ -221,7 +448,7 @@ impl HeightMap {
     /// The centre of cell `(i, j)`, mm in the stock frame.
     pub fn cell_centre(&self, i: usize, j: usize) -> P2 {
         #[allow(clippy::cast_precision_loss)]
-        P2::new(self.min.x + (i as f64 + 0.5) * self.cell, self.min.y + (j as f64 + 0.5) * self.cell)
+        P2::new(self.min.x + (i as f64 + 0.5) * self.pitch.x, self.min.y + (j as f64 + 0.5) * self.pitch.y)
     }
 
     /// The cell's own height, `NEG_INFINITY` where there is no part. Out of range reads the same
@@ -248,8 +475,8 @@ impl HeightMap {
         if !x.is_finite() || !y.is_finite() {
             return None;
         }
-        let fx = (x - self.min.x) / self.cell - 0.5;
-        let fy = (y - self.min.y) / self.cell - 0.5;
+        let fx = (x - self.min.x) / self.pitch.x - 0.5;
+        let fy = (y - self.min.y) / self.pitch.y - 0.5;
         let i0 = fx.floor();
         let j0 = fy.floor();
         let (tx, ty) = (fx - i0, fy - j0);
@@ -297,8 +524,8 @@ impl HeightMap {
         if !x.is_finite() || !y.is_finite() {
             return None;
         }
-        let fx = (x - self.min.x) / self.cell - 0.5;
-        let fy = (y - self.min.y) / self.cell - 0.5;
+        let fx = (x - self.min.x) / self.pitch.x - 0.5;
+        let fy = (y - self.min.y) / self.pitch.y - 0.5;
         let i0 = fx.floor();
         let j0 = fy.floor();
         let (i0, j0) = (i0 as isize, j0 as isize);
@@ -413,10 +640,7 @@ impl HeightMap {
         if !x.is_finite() || !y.is_finite() {
             return None;
         }
-        let (i, j) = (
-            ((x - self.min.x) / self.cell - 0.5).round() as isize,
-            ((y - self.min.y) / self.cell - 0.5).round() as isize,
-        );
+        let (i, j) = (((x - self.min.x) / self.pitch.x - 0.5).round() as isize, ((y - self.min.y) / self.pitch.y - 0.5).round() as isize);
         let c = self.cell_top(i, j);
         if !c.is_finite() {
             return None;
@@ -426,8 +650,7 @@ impl HeightMap {
         if !l.is_finite() || !r.is_finite() || !d.is_finite() || !u.is_finite() {
             return Some((f64::INFINITY, f64::INFINITY));
         }
-        let h = self.cell.max(1e-9);
-        let (dx, dy) = ((r - l) / (2.0 * h), (u - d) / (2.0 * h));
+        let (dx, dy) = ((r - l) / (2.0 * self.pitch.x), (u - d) / (2.0 * self.pitch.y));
         Some((dx, dy))
     }
 
@@ -514,29 +737,85 @@ impl HeightMap {
             let off = r * u.sqrt();
             sample_ring(off);
         }
+        self.contact_z(x, y, profile, tip)
+    }
+
+    pub(crate) fn has_facets(&self) -> bool {
+        self.mesh.is_some()
+    }
+
+    /// A ball on a plane touches it at r times the horizontal part of
+    /// its unit normal. Refine that candidate on the sampled surface,
+    /// retaining every grid and cliff constraint even across a crease.
+    pub fn ball_contact(&self, p: P2, profile: &Profile) -> Option<f64> {
+        if !profile.is_ball() {
+            return self.tip_z(p.x, p.y, profile);
+        }
+        if let Some(mesh) = self.mesh.as_ref().filter(|m| m.radius == profile.radius) {
+            let i = (((p.x - self.min.x) / mesh.width).floor() as usize).min(mesh.nx - 1);
+            let j = (((p.y - self.min.y) / mesh.width).floor() as usize).min(mesh.ny - 1);
+            let mut tip = f64::NEG_INFINITY;
+            if mesh.bins.is_empty() {
+                for facet in &mesh.facets {
+                    if facet.high <= tip {
+                        break;
+                    }
+                    facet.lift(p, mesh.radius, &mut tip);
+                }
+                return tip.is_finite().then_some(tip);
+            }
+            for &index in &mesh.bins[j * mesh.nx + i] {
+                let facet = &mesh.facets[index];
+                if facet.high <= tip {
+                    break;
+                }
+                facet.lift(p, mesh.radius, &mut tip);
+            }
+            return tip.is_finite().then_some(tip);
+        }
+        let mut tip = self.top_at(p.x, p.y).unwrap_or(f64::NEG_INFINITY);
+        let mut q = p;
+        for _ in 0..3 {
+            let Some((dx, dy)) = self.gradient_at(q.x, q.y) else {
+                break;
+            };
+            let n = (1. + dx * dx + dy * dy).sqrt();
+            if !n.is_finite() {
+                break;
+            }
+            q = p + P2::new(dx, dy) * (profile.radius / n);
+            if let Some(z) = self.top_high_at(q.x, q.y) {
+                tip = tip.max(z - profile.rise(q.dist(p)));
+            }
+        }
+        self.contact_z(p.x, p.y, profile, tip)
+    }
+
+    fn contact_z(&self, x: f64, y: f64, profile: &Profile, mut tip: f64) -> Option<f64> {
+        let r = profile.radius;
         // Exact grid cell centers inside the cutter disc: prevents bilinear interpolation from
         // under-reading convex ridges/kinks or missing sharp step transitions between rings.
         #[allow(clippy::cast_possible_truncation)]
-        let i_min = (((x - r - self.min.x) / self.cell - 0.5).floor() as isize).max(0);
+        let i_min = (((x - r - self.min.x) / self.pitch.x - 0.5).floor() as isize).max(0);
         #[allow(clippy::cast_possible_truncation)]
-        let i_max = (((x + r - self.min.x) / self.cell - 0.5).ceil() as isize).min(self.nx as isize - 1);
+        let i_max = (((x + r - self.min.x) / self.pitch.x - 0.5).ceil() as isize).min(self.nx as isize - 1);
         #[allow(clippy::cast_possible_truncation)]
-        let j_min = (((y - r - self.min.y) / self.cell - 0.5).floor() as isize).max(0);
+        let j_min = (((y - r - self.min.y) / self.pitch.y - 0.5).floor() as isize).max(0);
         #[allow(clippy::cast_possible_truncation)]
-        let j_max = (((y + r - self.min.y) / self.cell - 0.5).ceil() as isize).min(self.ny as isize - 1);
+        let j_max = (((y + r - self.min.y) / self.pitch.y - 0.5).ceil() as isize).min(self.ny as isize - 1);
         for cj in j_min..=j_max {
             #[allow(clippy::cast_precision_loss)]
-            let cy = self.min.y + (cj as f64 + 0.5) * self.cell;
+            let cy = self.min.y + (cj as f64 + 0.5) * self.pitch.y;
             let dy = cy - y;
             for ci in i_min..=i_max {
                 #[allow(clippy::cast_precision_loss)]
-                let cx = self.min.x + (ci as f64 + 0.5) * self.cell;
+                let cx = self.min.x + (ci as f64 + 0.5) * self.pitch.x;
                 let dx = cx - x;
-                let d = dx.hypot(dy);
-                if d <= r {
+                let d2 = dx * dx + dy * dy;
+                if d2 <= r * r {
                     let h = self.cell_top(ci, cj);
-                    if h.is_finite() {
-                        let cleared = h - profile.rise(d);
+                    if h > tip {
+                        let cleared = h - profile.rise(d2.sqrt());
                         if cleared > tip {
                             tip = cleared;
                         }
@@ -548,7 +827,12 @@ impl HeightMap {
         // corner vertex may sit up to half a cell beyond the sampled cell center) get a subtle
         // 0.35-cell radial guard so ball/bull passes never clip a sharp shoulder while smooth
         // steep walls (75° cones, ogive nose cones) are NOT over-inflated.
-        for &(c, high, low, guard_frac) in &self.cliffs {
+        let band = r + self.cell;
+        let first = self.cliffs.partition_point(|c| c.0.y < y - band);
+        for &(c, high, low, guard_frac) in self.cliffs.iter().skip(first).take_while(|c| c.0.y <= y + band) {
+            if (c.x - x).abs() > band {
+                continue;
+            }
             let dx = (c.x - x).abs() - guard_frac * self.cell;
             let dy = (c.y - y).abs() - guard_frac * self.cell;
             let d = dx.max(0.0).hypot(dy.max(0.0));
@@ -619,10 +903,7 @@ impl HeightMap {
                         2 => (i + 1, j + 1),
                         _ => (i, j + 1),
                     };
-                    self.clamped(P2::new(
-                        self.min.x + (ii as f64 + 0.5) * self.cell,
-                        self.min.y + (jj as f64 + 0.5) * self.cell,
-                    ))
+                    self.clamped(P2::new(self.min.x + (ii as f64 + 0.5) * self.pitch.x, self.min.y + (jj as f64 + 0.5) * self.pitch.y))
                 };
                 let edge = |k: usize| -> P2 {
                     let (a, b) = match k {
@@ -782,12 +1063,7 @@ fn cliffs_of(m: &HeightMap) -> Vec<(P2, f64, f64, f64)> {
     }
     best.into_iter()
         .map(|((ci, cj), (high, low, guard_frac))| {
-            (
-                P2::new(m.min.x + (ci as f64 + 0.5) * m.cell, m.min.y + (cj as f64 + 0.5) * m.cell),
-                high,
-                low,
-                guard_frac,
-            )
+            (P2::new(m.min.x + (ci as f64 + 0.5) * m.pitch.x, m.min.y + (cj as f64 + 0.5) * m.pitch.y), high, low, guard_frac)
         })
         .collect()
 }
@@ -960,5 +1236,35 @@ mod tests {
         let rings = m.section(-2.0);
         assert_eq!(rings.len(), 1, "one ring round the whole map: {rings:?}");
         assert!(rings[0].len() >= 4);
+    }
+
+    #[test]
+    fn wave18_ball_contact_uses_face_edge_and_vertex_between_samples() {
+        let bounds = Bounds::new(P2::new(-5., -5.), P2::new(5., 5.));
+        let map = HeightMap::from_fn(bounds, 0.2, |x, _| 3. * x)
+            .with_facets(&[[[-4., -4., -12.], [0., -4., 0.], [0., 4., 0.]]], 1.);
+        let ball = Profile::ball(1.);
+        for (x, y, tip) in [
+            (-2., 0., -6. + 10_f64.sqrt() - 1.),
+            (0.6, 0., -0.2),
+            (0.36, 4.48, -0.2),
+        ] {
+            let z = map.ball_contact(P2::new(x, y), &ball).unwrap();
+            assert!((z - tip).abs() < 1e-8, "({x}, {y}): {z} vs {tip}");
+        }
+    }
+
+    #[test]
+    fn wave18_non_divisible_grid_keeps_both_boundary_pitches() {
+        let b = Bounds::new(P2::new(-95., -55.), P2::new(95., 55.));
+        let grid = HeightMap::from_fn(b, 0.15, |x, y| x + y);
+        assert_eq!(grid.size(), (1267, 733));
+        let mask = HeightMap::from_square_mask(b, 0.15, |_, _| 0.);
+        assert_eq!(mask.pitch().x, mask.pitch().y);
+        assert_eq!(mask.cell_mm(), grid.cell_mm());
+        let p = grid.cell_centre(1266, 732);
+        assert!((p.x - 95. + 95. / 1267.).abs() < 1e-10);
+        assert!((p.y - 55. + 55. / 733.).abs() < 1e-10);
+        assert!((grid.cell_top(1266, 732) - p.x - p.y).abs() < 1e-10);
     }
 }

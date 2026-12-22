@@ -73,7 +73,7 @@
 //! and a settings block borrowed from another row would name a cutter this pass does not use.
 
 use crate::direction::{DirectionPolicy, DirectionReport};
-use crate::emit::Z_EPS;
+use crate::emit::{PathBuilder, Z_EPS};
 use crate::entry::{EntryMode, DEFAULT_RAMP_ANGLE_DEG};
 use crate::error::{Error, Result};
 use crate::geom::{Arc, P2, P3, wrap_positive};
@@ -138,9 +138,10 @@ pub struct Rough3DRequest<'a> {
     /// How the spindle turns and which way each ring is asked to cut.
     pub policy: DirectionPolicy,
     /// Radial room between the cutter's shank and the wall of the terrace each level cuts down
-    /// beside, mm. A roughing pass runs across ground the level above has already opened, so this
-    /// is open air by default (`INFINITY`): the shank cannot bear on a wall that is not there.
+    /// beside, mm. Assume no relief unless the caller establishes it.
     pub clearance: f64,
+    /// For residual raster clearing, non-cutting section radius and bottom above tip.
+    pub assembly: Option<&'a [(f64, f64)]>,
 }
 
 impl<'a> Rough3DRequest<'a> {
@@ -169,7 +170,8 @@ impl<'a> Rough3DRequest<'a> {
             material: "aluminum_6061".to_string(),
             arcs: true,
             policy: DirectionPolicy::default(),
-            clearance: f64::INFINITY,
+            clearance: 0.,
+            assembly: None,
         }
     }
 }
@@ -414,15 +416,39 @@ impl<'a> WorkingStock<'a> {
         removed
     }
 
+    /// Highest uncut cell under a horizontal capsule, including both caps.
+    fn crest(&self, first: usize, last: usize, j: usize, radius: f64) -> f64 {
+        let (nx, ny) = self.grid.size();
+        let pitch = self.grid.pitch();
+        // An air descent must clear overlapping cells, including a
+        // corner whose centre lies outside the nominal cutter disc.
+        let radius = radius + 0.5 * pitch.x.hypot(pitch.y);
+        let dy = (radius / pitch.y).ceil() as usize;
+        let mut high = f64::NEG_INFINITY;
+        for y in j.saturating_sub(dy)..=j.saturating_add(dy).min(ny - 1) {
+            let yoff = y.abs_diff(j) as f64 * pitch.y;
+            if yoff > radius {
+                continue;
+            }
+            let width = ((radius * radius - yoff * yoff).sqrt() / pitch.x).floor() as usize;
+            let lo = y * nx + first.saturating_sub(width);
+            let hi = y * nx + last.saturating_add(width).min(nx - 1);
+            for &h in &self.tops[lo..=hi] {
+                high = high.max(h);
+            }
+        }
+        high
+    }
+
     fn line(&mut self, a: P3, b: P3, error: f64) -> bool {
         let r = self.cutter.radius - error;
         if r <= 0.0 {
             return false;
         }
-        let cell = self.grid.cell_mm();
+        let pitch = self.grid.pitch();
         let min = self.grid.bounds().min;
         let (nx, ny) = self.grid.size();
-        let range = |p: f64, q: f64, origin: f64, count: usize| {
+        let range = |p: f64, q: f64, origin: f64, count: usize, cell: f64| {
             let begin = ((p.min(q) - r - origin) / cell).floor() as usize;
             let end = ((p.max(q) + r - origin) / cell).ceil() as usize;
             begin..end.min(count)
@@ -430,8 +456,8 @@ impl<'a> WorkingStock<'a> {
         let d = b.xy() - a.xy();
         let len2 = d.dot(d);
         let mut removed = false;
-        for j in range(a.y, b.y, min.y, ny) {
-            for i in range(a.x, b.x, min.x, nx) {
+        for j in range(a.y, b.y, min.y, ny, pitch.y) {
+            for i in range(a.x, b.x, min.x, nx, pitch.x) {
                 let p = self.grid.cell_centre(i, j);
                 let t = if len2 > 1e-18 {
                     ((p - a.xy()).dot(d) / len2).clamp(0.0, 1.0)
@@ -577,6 +603,9 @@ pub fn plan(req: &Rough3DRequest<'_>) -> Result<(Operation, Rough3DReport)> {
     let mut working = (req.starting_stock.is_some() || req.step_up_mm.is_some() || req.residual_tolerance_mm.is_some())
         .then(|| WorkingStock::new(req))
         .transpose()?;
+    if let (Some(stack), Some(stock)) = (req.assembly, working.as_mut()) {
+        return raster_rest(req, stock, stack, &levels, &rest, step);
+    }
     let mut step_up_levels = 0;
     // The operation reports the step it really took, so the post's banner and the cycle time read
     // the pass that was planned rather than the job's nominal stepdown.
@@ -673,6 +702,208 @@ pub fn plan(req: &Rough3DRequest<'_>) -> Result<(Operation, Rough3DReport)> {
         unreachable_area: unreachable,
         deepest: if deepest.is_finite() { deepest } else { req.from },
     };
+    Ok((operation, report))
+}
+
+/// Horizontal rest lanes on a single, immutable target. The cutter envelope
+/// is computed once per lane. Stock is only lowered under emitted sweeps.
+fn raster_rest(
+    req: &Rough3DRequest<'_>,
+    stock: &mut WorkingStock<'_>,
+    stack: &[(f64, f64)],
+    levels: &[f64],
+    rest: &[(f64, f64)],
+    step: f64,
+) -> Result<(Operation, Rough3DReport)> {
+    HeightMap::check_sections(stack, req.tool.flute_length, req.from - req.floor)?;
+    let map = req.map;
+    let (nx, ny) = map.size();
+    let pitch = map.pitch();
+    let r = req.tool.radius();
+    let stride = ((req.engagement / pitch.y).floor() as usize).max(1);
+    let settings = Settings { stepdown: step, ..req.settings };
+    let mut path = PathBuilder::new(settings, req.floor).with_arc_fitting(false);
+    let mut report = Rough3DReport {
+        cell: map.cell_mm(),
+        levels: 0,
+        step_up_levels: 0,
+        skipped_levels: 0,
+        cut_len: 0.,
+        unreachable_area: 0.,
+        deepest: req.from,
+    };
+    let slope = req.ramp_angle_deg.min(DEFAULT_RAMP_ANGLE_DEG).to_radians().tan();
+    if !slope.is_finite() || slope <= 0. || req.tool.kind != crate::ToolType::Flat {
+        return Err(Error::config("rough3d residual raster requires a flat end mill and a positive ramp angle"));
+    }
+    // Include the half-sample between adjacent tested positions.
+    let guard = r + req.stock_to_leave + pitch.x * 0.5;
+    let mut lanes = Vec::new();
+    for j in (0..ny).step_by(stride) {
+        let mut lane = Vec::new();
+        for i in 0..nx {
+            let p = map.cell_centre(i, j);
+            let top = map.cell_top(i as isize, j as isize);
+            if !top.is_finite() || top >= req.from - stock.tolerance {
+                continue;
+            }
+            let floor = map.ceiling(p, guard) + req.stock_to_leave;
+            // A smaller rest cutter should never raster an entire basin
+            // just because its rim can graze one leftover terrace.
+            if floor < stock.tops[j * nx + i] - stock.tolerance {
+                lane.push((i, floor));
+            }
+        }
+        if !lane.is_empty() {
+            lanes.push((j, lane));
+        }
+    }
+    // Entry needs a whole-cell air proof. Axial engagement can also
+    // be proved by a previous, identical flat-end sweep: store the
+    // deepest *emitted* cut over each edge between adjacent centres.
+    // This avoids shrinking the same terrace a cell at every level.
+    let mut swept = vec![req.from; nx * ny];
+    for (shelf, z) in levels.iter().map(|&z| (false, z)).chain(rest.iter().map(|&(_, z)| (true, z))) {
+        let before = path.segments().len();
+        // Clip using the stock at the beginning of this level. A neighbouring
+        // lane clears the next centreline, but not its leading edge.
+        let incoming = stock.tops.clone();
+        for (j, lane) in &lanes {
+            let j = *j;
+            let mut start = None;
+            let mut last = 0;
+            let mut flush = |first: usize, last: usize, stock: &mut WorkingStock<'_>| -> Result<()> {
+                // Split at a blocked end instead of losing the entire row
+                // (and every deeper terrace that depends on the row).
+                let mut spans = vec![(first, last)];
+                while let Some((lo, hi)) = spans.pop() {
+                    let a = map.cell_centre(lo, j);
+                    let b = map.cell_centre(hi, j);
+                    let len = b.x - a.x;
+                    if len < 0.6 {
+                        continue;
+                    }
+                    let high = stock.crest(lo, hi, j, r);
+                    if high <= z + stock.tolerance {
+                        continue;
+                    }
+                    let blocked = stack
+                        .iter()
+                        .any(|&(rad, lift)| z + lift < req.from && stock.crest(lo, hi, j, rad + map.cell_mm()) > z + lift - 0.01);
+                    let edges = &mut swept[j * nx + lo..j * nx + hi];
+                    let prior = edges.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    if prior <= z + stock.tolerance {
+                        continue;
+                    }
+                    if blocked || high.min(prior) - z > step + 1e-5 {
+                        if hi - lo >= 2 && len >= 1.2 {
+                            let mid = (lo + hi) / 2;
+                            spans.extend([(mid, hi), (lo, mid)]);
+                        } else if blocked {
+                            report.unreachable_area += len * stride as f64 * pitch.y;
+                        }
+                        continue;
+                    }
+                    // Find an air column *inside* a previous strip. Move
+                    // across the overlap along a checked Y line, then
+                    // follow the already checked lane to its endpoint.
+                    let side = j.checked_sub(stride + 1).and_then(|y| {
+                        [lo, lo + 1, lo + stride, lo + 2 * stride, lo + 4 * stride]
+                            .into_iter()
+                            .filter(|&i| i <= hi)
+                            .find(|&i| {
+                                stock.crest(i, i, y, r) <= z + 1e-6
+                                    && (y..=j).all(|row| {
+                                        let p = map.cell_centre(i, row);
+                                        map.ceiling(p, r + pitch.y * 0.5 + req.stock_to_leave) + req.stock_to_leave <= z + ROUGH_EPS
+                                            && stock.crest(i, i, row, r) <= z + step + 1e-5
+                                            && stack.iter().all(|&(rad, lift)| {
+                                                z + lift >= req.from || stock.crest(i, i, row, rad + map.cell_mm()) < z + lift - 0.01
+                                            })
+                                    })
+                            })
+                            .map(|i| (i, y))
+                    });
+                    if let Some((i, y)) = side {
+                        let p = map.cell_centre(i, y);
+                        let land = map.cell_centre(i, j);
+                        path.hop_to(p)?;
+                        path.air_reenter_to(P3::at(p, z + slope * p.dist(land)))?;
+                        path.feed_to(P3::at(land, z), settings.plunge)?;
+                        path.feed(P3::at(a, z))?;
+                    } else {
+                        // Prefer a ramp starting just inside the lane if
+                        // its boundary still overlaps a standing cell.
+                        let entry = if high - z > step + 1e-5 {
+                            [lo + 1, lo + stride, lo + 2 * stride, (lo + hi) / 2]
+                                .into_iter()
+                                .filter(|&i| i < hi)
+                                .min_by(|&i, &k| stock.crest(i, i, j, r).total_cmp(&stock.crest(k, k, j, r)))
+                                .unwrap_or(lo)
+                        } else {
+                            lo
+                        };
+                        let start = map.cell_centre(entry, j);
+                        let air = stock.crest(entry, entry, j, r);
+                        let top = air.max(high.min(prior)).max(z);
+                        let length = b.x - start.x;
+                        let drop = (step * 0.5).min(slope * length);
+                        let n = ((top - z) / drop).ceil().max(1.);
+                        if !(1.0..=48.).contains(&n) || drop <= 0. {
+                            continue;
+                        }
+                        let end = start.lerp(b, (drop / slope / length).min(1.));
+                        let n = n as usize;
+                        path.hop_to(start)?;
+                        path.air_reenter_to(P3::at(start, (top + 0.05).min(0.)))?;
+                        path.feed_to(P3::at(start, top), settings.plunge)?;
+                        for k in 1..=n {
+                            let p = if k % 2 == 0 { start } else { end };
+                            path.feed_to(P3::at(p, z + (n - k) as f64 * drop), settings.plunge)?;
+                        }
+                        path.feed(P3::at(a, z))?;
+                    }
+                    path.feed(P3::at(b, z))?;
+                    for edge in edges {
+                        *edge = edge.min(z);
+                    }
+                    stock.line(P3::at(a, z), P3::at(b, z), 0.);
+                }
+                Ok(())
+            };
+            for &(i, floor) in lane {
+                let active = floor <= z + ROUGH_EPS && incoming[j * nx + i] > z + stock.tolerance;
+                if (!active || i != last + 1) && start.is_some() {
+                    if let Some(first) = start.take() {
+                        flush(first, last, stock)?;
+                    }
+                }
+                if active {
+                    start.get_or_insert(i);
+                    last = i;
+                }
+            }
+            if let Some(first) = start {
+                flush(first, last, stock)?;
+            }
+        }
+        if before == path.segments().len() {
+            report.skipped_levels += 1;
+            continue;
+        }
+        report.levels += 1;
+        report.deepest = report.deepest.min(z);
+        report.step_up_levels += usize::from(shelf);
+        if path.segments().len() > 1_000_000 {
+            return Err(Error::geometry("rough3d raster exceeds the move budget"));
+        }
+    }
+    if path.segments().is_empty() {
+        return Err(Error::geometry("no residual lane has a safe entry and full tool clearance"));
+    }
+    check_segments(path.segments(), settings.safe_z, req.floor)?;
+    let operation = finish_with(&req.id, OpType::Rough3D, req.tool, settings, path.into_segments(), None);
+    report.cut_len = operation.feed_length();
     Ok((operation, report))
 }
 
@@ -1328,5 +1559,46 @@ mod tests {
         assert_eq!(report.levels, 3);
         assert!(path.segments.iter().all(|seg| seg.to()[0] > 0.0));
         assert!((path.min_z() + 3.0).abs() < ROUGH_EPS);
+    }
+
+    #[test]
+    fn wave18_residual_lanes_ascend_after_the_bulk_pass() {
+        let tool = three_mm_flat();
+        let map = HeightMap::from_fn(bounds(30.), 0.15, |x, y| (-7. + 0.025 * (x * x + y * y)).min(0.));
+        let stock = map.sampled_like(|_| 0.);
+        let mut req = Rough3DRequest::new("rest", &tool, Settings::default(), &map, map.extent().unwrap().1);
+        req.axial_depth = Some(1.);
+        req.step_up_mm = Some(0.5);
+        req.starting_stock = Some(&stock);
+        req.assembly = Some(&[(2., 12.), (8., 23.)]);
+        let (op, report) = plan(&req).unwrap();
+        assert!(report.step_up_levels > 1, "{report:?}");
+        let floors: Vec<_> = op
+            .segments
+            .windows(2)
+            .filter_map(|w| {
+                let a = w[0].to();
+                let b = w[1].to();
+                (w[1].is_cut() && a[2] == b[2] && a[2] < 0.).then_some(b[2])
+            })
+            .collect();
+        let start = floors.iter().position(|z| z.fract() != 0.).unwrap();
+        assert!(start > 0);
+        assert!(floors[start..].windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn wave18_crest_includes_overlapping_edge_cells_in_both_axes() {
+        let map = HeightMap::from_fn(bounds(8.), 0.2, |_, _| -3.);
+        let tool = three_mm_flat();
+        let req = Rough3DRequest::new("edge", &tool, Settings::default(), &map, -3.);
+        let mut stock = WorkingStock::new(&req).unwrap();
+        let nx = map.size().0;
+        for (i, j) in [(12, 20), (30, 20), (21, 28), (21, 12)] {
+            stock.tops.fill(-3.);
+            stock.tops[j * nx + i] = 0.;
+            assert_eq!(stock.crest(20, 22, 20, 1.52), 0.);
+            assert_eq!(stock.crest(20, 22, 20, 1.4), -3.);
+        }
     }
 }

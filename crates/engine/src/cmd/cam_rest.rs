@@ -1118,7 +1118,7 @@ pub(crate) fn outline(mask: &[bool], f: &crate::cmd::cam_field::Field) -> Vec<Ve
     let (nx, ny) = (f.nx, f.ny);
     // A mask sample of ±1 puts the traced boundary halfway between a kept cell's centre and a
     // dropped one's — the honest reading of a cell mask, which knows only centres.
-    let map = HeightMap::from_fn(bounds, cw.max(ch), |x, y| {
+    let map = HeightMap::from_square_mask(bounds, cw.max(ch), |x, y| {
         let i = (((x + w / 2.0) / cw).floor() as isize).clamp(0, nx as isize - 1) as usize;
         let j = (((y + h / 2.0) / ch).floor() as isize).clamp(0, ny as isize - 1) as usize;
         if mask.get(j * nx + i).copied().unwrap_or(false) { 1.0 } else { -1.0 }

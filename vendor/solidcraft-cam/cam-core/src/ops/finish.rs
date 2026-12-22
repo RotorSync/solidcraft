@@ -126,8 +126,14 @@ pub struct FinishRequest<'a> {
     /// reason the map's cell is: an operator deciding whether a corner is worth a pass needs the
     /// number the decision was made at, not the fact that one was made.
     pub pencil_min_mm: Option<f64>,
-    /// Finite cells select residual runs. The complete target still supports
-    /// the cutter and every interpolated chord across the run.
+    /// Full unmasked stock for proving entry and checking the unfluted stack.
+    pub live_stock: Option<&'a HeightMap>,
+    // Use the same unmodified assembly envelope as the engine replay
+    // even as waterline levels clear stock for the next axial cut.
+    initial_stock: Option<&'a HeightMap>,
+    pub assembly: &'a [(f64, f64)],
+    pub residual_tolerance: f64,
+    /// Optional mask. NaN or infinite cells break a parallel run.
     pub parallel_stock: Option<&'a HeightMap>,
     pub parallel_mode: Option<ParallelMode>,
     pub parallel_min_feed: Option<f64>,
@@ -155,6 +161,10 @@ impl<'a> FinishRequest<'a> {
             stock_to_leave: 0.0,
             angle_deg: 0.0,
             pencil_min_mm: None,
+            live_stock: None,
+            initial_stock: None,
+            assembly: &[],
+            residual_tolerance: 0.05,
             parallel_stock: None,
             parallel_mode: None,
             parallel_min_feed: None,
@@ -164,7 +174,48 @@ impl<'a> FinishRequest<'a> {
         }
     }
 
-    /// The cutter's shape, as every one of the three reads it.
+    fn contact(&self, p: P2, profile: &Profile) -> Option<f64> {
+        if self.map.has_facets() || self.live_stock.is_some() {
+            self.map.ball_contact(p, profile)
+        } else {
+            self.map.tip_z(p.x, p.y, profile)
+        }
+    }
+
+    fn accessible(&self, p: P2, z: f64) -> bool {
+        self.live_stock.is_none_or(|live| {
+            // Limit axial immersion of the nose to one diameter, even
+            // for a long-neck tool. At the flank a steep wall may stand
+            // above the tip, but never above the cutting length.
+            let initial = self.initial_stock.unwrap_or(live);
+            let radius = self.tool.radius();
+            live.ceiling(p, radius * 0.5) - z <= self.tool.diameter + 1e-9
+                && live.ceiling(p, radius) - z <= self.tool.flute_length + 1e-9
+                && self.assembly.iter().all(|&(r, lift)| z + lift > 0. || initial.ceiling(p, r + initial.cell_mm()) < z + lift - 0.01)
+        })
+    }
+
+    fn check_surface(&self) -> Result<()> {
+        let mut reach = self.reach;
+        if let Some(stock) = self.live_stock {
+            if stock.size() != self.map.size()
+                || stock.bounds() != self.map.bounds()
+                || !self.residual_tolerance.is_finite()
+                || self.residual_tolerance < 0.
+            {
+                return Err(Error::config("rest finish needs matching stock and target grids and a nonnegative tolerance"));
+            }
+            HeightMap::check_sections(self.assembly, self.tool.flute_length, -self.depth)?;
+            // Local checks use the assembled shank radius plus its full
+            // required clearance. Without a shank keep the global flute cap.
+            if self.assembly.iter().any(|&(r, l)| r > 0. && l <= self.tool.flute_length) {
+                reach.clearance = super::SHANK_CLEARANCE_MM;
+            }
+        }
+        check(&self.id, self.tool, &self.settings, self.depth, reach)
+    }
+
+    /// The cutter's shape for all finishing strategies.
     pub fn profile(&self) -> Profile {
         Profile::of_tool(self.tool)
     }
@@ -315,7 +366,7 @@ impl FinishReport {
 pub fn plan_waterline(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport)> {
     let tool = req.tool;
     let settings = req.settings;
-    check(&req.id, tool, &settings, req.depth, req.reach)?;
+    req.check_surface()?;
     if !req.stock_to_leave.is_finite() || req.stock_to_leave < 0.0 {
         return Err(Error::config(format!(
             "{}: stock_to_leave is material left on the wall in mm, so it cannot be negative (got {})",
@@ -333,7 +384,7 @@ pub fn plan_waterline(req: &FinishRequest<'_>) -> Result<(Operation, FinishRepor
     let levels = z_levels_from(req.from, req.depth, settings.stepdown)?;
     let mut report = FinishReport::new(req.map.cell_mm());
     report.levels = levels.len();
-    let mut b = PathBuilder::new(settings, req.depth).with_arc_fitting(true);
+    let mut b = PathBuilder::new(settings, req.depth).with_arc_fitting(req.parallel_ramp_deg.is_none());
     let mut direction = DirectionReport::new(&req.policy);
     let mut here: Option<P2> = None;
     let mut first_z: Option<f64> = None;
@@ -341,38 +392,34 @@ pub fn plan_waterline(req: &FinishRequest<'_>) -> Result<(Operation, FinishRepor
 
     // Precompute the tool's clearance field ONCE across the height map (independent of Z level)
     // instead of recomputing `tip_z` for every cell on every depth slice.
-    let tip_field: Option<(HeightMap, usize, usize, Vec<f64>)> = if profile.reach_above_tip() > 0.0 {
-        let cell = req.map.cell_mm();
-        let raw = HeightMap::from_fn(req.map.bounds(), cell, |x, y| {
-            req.map.tip_z(x, y, &profile).unwrap_or(f64::NEG_INFINITY)
-        });
-        let (nx, ny) = raw.size();
-        let mut vals = Vec::with_capacity(nx * ny);
-        for j in 0..ny {
-            for i in 0..nx {
-                #[allow(clippy::cast_possible_truncation)]
-                vals.push(raw.cell_top(i as isize, j as isize));
-            }
-        }
-        Some((raw, nx, ny, vals))
-    } else {
-        None
-    };
+    let tip_field =
+        (profile.reach_above_tip() > 0.).then(|| req.map.sampled_like(|p| req.contact(p, &profile).unwrap_or(f64::NEG_INFINITY)));
 
+    // A lower contour can use only stock actually removed at earlier
+    // levels. Never infer clearance from a planned but skipped level.
+    let mut remaining = req.live_stock.cloned();
+    let mut applied = 0;
     for z in levels {
+        if let Some(stock) = remaining.as_mut() {
+            for pair in b.segments()[applied..].windows(2) {
+                let [x, y, h] = pair[0].to();
+                let [u, v, k] = pair[1].to();
+                if h != k || h >= 0. || !matches!(pair[1], crate::model::Segment::Feed { .. }) {
+                    continue;
+                }
+                let (a, end) = (P2::new(x, y), P2::new(u, v));
+                let n = (a.dist(end) / stock.cell_mm()).ceil().max(1.) as usize;
+                for i in 0..=n {
+                    stock.clear_disc(a.lerp(end, i as f64 / n as f64), h, &profile);
+                }
+            }
+            applied = b.segments().len().saturating_sub(1);
+        }
+        let req = &FinishRequest { initial_stock: req.live_stock, live_stock: remaining.as_ref(), ..req.clone() };
         let mut open_runs: Vec<Vec<P2>> = Vec::new();
-        let (section, offset) = if let Some((ref raw_tip, nx, ny, ref tip_vals)) = tip_field {
-            let target = z + req.stock_to_leave;
+        let (section, offset) = if let Some(raw_tip) = &tip_field {
+            let target = z - req.stock_to_leave;
             let cell = req.map.cell_mm();
-            let shifted: Vec<f64> = tip_vals
-                .iter()
-                .map(|&v| if v.is_finite() { v - target } else { f64::NEG_INFINITY })
-                .collect();
-            let clear = HeightMap::from_rows(raw_tip.bounds(), nx, ny, shifted);
-            // A real interior level crossing sits strictly inside the finite domain of `raw_tip`
-            // (all 4 surrounding grid cells finite and inside map bounds); points bordering
-            // `NEG_INFINITY` air cells or the padded map edge are air-closing artifacts, not wall
-            // cuts. Keeping interior points intact preserves closed continuous rings on steep walls.
             let bnds = raw_tip.bounds();
             let margin = cell * 0.55;
             let on_level = |p: P2| -> bool {
@@ -388,8 +435,8 @@ pub fn plan_waterline(req: &FinishRequest<'_>) -> Result<(Operation, FinishRepor
                 if req.map.top_at(p.x, p.y).is_none() {
                     return false;
                 }
-                let fx = (p.x - bnds.min.x) / cell - 0.5;
-                let fy = (p.y - bnds.min.y) / cell - 0.5;
+                let fx = (p.x - bnds.min.x) / raw_tip.pitch().x - 0.5;
+                let fy = (p.y - bnds.min.y) / raw_tip.pitch().y - 0.5;
                 #[allow(clippy::cast_possible_truncation)]
                 let (i0, j0) = (fx.floor() as isize, fy.floor() as isize);
                 // Require the immediate 3x3 cell neighborhood to be finite so the abrupt ball-rim
@@ -409,6 +456,16 @@ pub fn plan_waterline(req: &FinishRequest<'_>) -> Result<(Operation, FinishRepor
                 }
                 // Check whether any immediate neighbor cell of `raw_tip` is `NEG_INFINITY` (one
                 // cell from air): if so, verify exact `tip_z` does not gouge into the part.
+                if let Some(live) = req.live_stock {
+                    // Use the slope of the offset surface: on a steep
+                    // wall the ball contacts well away from the tool axis.
+                    if raw_tip.slope_at(p.x, p.y).unwrap_or(0.) < 1.19
+                        || live.ceiling(p, profile.radius) <= z + req.residual_tolerance
+                        || !req.accessible(p, z)
+                    {
+                        return false;
+                    }
+                }
                 let near_air = !raw_tip.cell_top(i0 - 1, j0).is_finite()
                     || !raw_tip.cell_top(i0 + 2, j0).is_finite()
                     || !raw_tip.cell_top(i0, j0 - 1).is_finite()
@@ -418,7 +475,7 @@ pub fn plan_waterline(req: &FinishRequest<'_>) -> Result<(Operation, FinishRepor
                     || !raw_tip.cell_top(i0 - 1, j0 + 1).is_finite()
                     || !raw_tip.cell_top(i0 + 2, j0 + 1).is_finite();
                 if near_air {
-                    return req.map.tip_z(p.x, p.y, &profile).is_some_and(|t| t - target <= 0.045);
+                    return req.contact(p, &profile).is_some_and(|t| t - target <= 0.045);
                 }
                 true
             };
@@ -427,8 +484,8 @@ pub fn plan_waterline(req: &FinishRequest<'_>) -> Result<(Operation, FinishRepor
             // linearly interpolated vertex can land inside a vertical wall (`tip_z(p) > target`).
             // Push any such vertex outward along `-∇raw_tip` until exact `tip_z(p) <= target`.
             let snap_clear = |p: P2| -> P2 {
-                let Some(t0) = req.map.tip_z(p.x, p.y, &profile) else { return p };
-                if t0 <= target + 0.015 {
+                let Some(t0) = req.contact(p, &profile) else { return p };
+                if t0 <= target + 0.005 && (req.live_stock.is_none() || t0 >= target - 0.005) {
                     return p;
                 }
                 let h = cell * 0.5;
@@ -440,6 +497,37 @@ pub fn plan_waterline(req: &FinishRequest<'_>) -> Result<(Operation, FinishRepor
                 }
                 // Unit outward vector pointing down-gradient (away from the higher wall).
                 let (ux, uy) = (-gx / gn, -gy / gn);
+                // At a truly vertical face the clearance field jumps from
+                // the rim to the floor. Back off by the chord sagitta so
+                // adjacent samples can be joined without clipping the face.
+                // Do not shift continuous (even very steep) contacts.
+                let at_edge = |q: P2| {
+                    if req.live_stock.is_some() && req.contact(q, &profile).is_none_or(|t| t < target - cell) {
+                        let sag = (cell * cell / (4. * profile.radius)).min(0.01);
+                        q + P2::new(ux, uy) * sag
+                    } else {
+                        q
+                    }
+                };
+                if t0 < target {
+                    // The interpolated crossing may be too far into air on
+                    // a convex flank. Approach from the clear side.
+                    let mut lo = 0.;
+                    let mut hi = cell;
+                    let point = |s| P2::new(p.x - ux * s, p.y - uy * s);
+                    if req.contact(point(hi), &profile).is_none_or(|t| t < target) {
+                        return p;
+                    }
+                    for _ in 0..7 {
+                        let mid = (lo + hi) * 0.5;
+                        if req.contact(point(mid), &profile).is_some_and(|v| v <= target) {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    return at_edge(point(lo));
+                }
                 // Bracket the exact `tip_z == target` crossing up to `1.5 * cell` outward.
                 let mut lo = 0.0_f64;
                 let mut hi = 0.0_f64;
@@ -448,7 +536,7 @@ pub fn plan_waterline(req: &FinishRequest<'_>) -> Result<(Operation, FinishRepor
                 for k in 1..=12 {
                     let s = k as f64 * step;
                     let q = P2::new(p.x + ux * s, p.y + uy * s);
-                    match req.map.tip_z(q.x, q.y, &profile) {
+                    match req.contact(q, &profile) {
                         Some(t) if t <= target + 0.005 => {
                             hi = s;
                             found = true;
@@ -468,22 +556,42 @@ pub fn plan_waterline(req: &FinishRequest<'_>) -> Result<(Operation, FinishRepor
                 for _ in 0..8 {
                     let mid = 0.5 * (lo + hi);
                     let q = P2::new(p.x + ux * mid, p.y + uy * mid);
-                    let ok = req.map.tip_z(q.x, q.y, &profile).is_none_or(|t| t <= target + 0.005);
+                    let ok = req.contact(q, &profile).is_none_or(|t| t <= target + 0.005);
                     if ok {
                         hi = mid;
                     } else {
                         lo = mid;
                     }
                 }
-                P2::new(p.x + ux * hi, p.y + uy * hi)
+                at_edge(P2::new(p.x + ux * hi, p.y + uy * hi))
             };
             let mut closed_rings: Vec<Vec<P2>> = Vec::new();
-            for ring in clear.section(0.0) {
+            for ring in raw_tip.section(target) {
                 if ring.len() < 3 {
                     continue;
                 }
                 let flags: Vec<bool> = ring.iter().map(|&p| on_level(p)).collect();
-                if flags.iter().all(|&ok| ok) {
+                if req.live_stock.is_some() {
+                    // Split at obstructed chords. A single sharp corner must not discard
+                    // the whole of an otherwise accessible level.
+                    let mut run = Vec::new();
+                    let seam = flags.iter().position(|&ok| !ok).unwrap_or(0);
+                    for (p, ok) in ring.iter().zip(&flags).cycle().skip(seam).take(ring.len() + 1) {
+                        let next = ok.then(|| snap_clear(*p));
+                        if next.is_none_or(|q| run.last().is_some_and(|&a| !waterline_clear(req, &[a, q], z, false))) {
+                            if run.len() >= 2 {
+                                open_runs.push(std::mem::take(&mut run));
+                            }
+                            run.clear();
+                        }
+                        if let Some(q) = next {
+                            run.push(q);
+                        }
+                    }
+                    if run.len() >= 2 {
+                        open_runs.push(run);
+                    }
+                } else if flags.iter().all(|&ok| ok) {
                     closed_rings.push(ring.into_iter().map(&snap_clear).collect());
                 } else if flags.iter().any(|&ok| ok) {
                     // Partial crossing (open wall terminating at the map's air boundary): extract
@@ -558,29 +666,35 @@ pub fn plan_waterline(req: &FinishRequest<'_>) -> Result<(Operation, FinishRepor
             // transitions between adjacent Z levels stay short instead of touring the part.
             let pts = rotate_ring_nearest(&oriented, here);
             let Some(start) = pts.first().copied() else { continue };
-            let direct_step = b.position().is_some_and(|cur| {
-                let d_xy = cur.xy().dist(start);
-                let max_link = (4.0 * settings.stepdown).max(tool.diameter * 2.0);
-                if cur.z < z - 1e-6 || cur.z > settings.safe_z + 1e-6 || d_xy > max_link {
-                    return false;
-                }
-                // Verify linear ramp from `cur` to `(start, z)` clears the part everywhere.
-                let samples = ((d_xy / (req.map.cell_mm().max(0.1))).ceil() as usize).clamp(3, 24);
-                for k in 0..=samples {
-                    #[allow(clippy::cast_precision_loss)]
-                    let t = k as f64 / samples as f64;
-                    let qx = cur.x + (start.x - cur.x) * t;
-                    let qy = cur.y + (start.y - cur.y) * t;
-                    let qz = cur.z + (z - cur.z) * t;
-                    if let Some(tz) = req.map.tip_z(qx, qy, &profile) {
-                        if tz + req.stock_to_leave > qz + 0.015 {
-                            return false;
+            let direct_step = req.parallel_ramp_deg.is_none()
+                && b.position().is_some_and(|cur| {
+                    let d_xy = cur.xy().dist(start);
+                    let max_link = (4.0 * settings.stepdown).max(tool.diameter * 2.0);
+                    if cur.z < z - 1e-6 || cur.z > settings.safe_z + 1e-6 || d_xy > max_link {
+                        return false;
+                    }
+                    // Verify linear ramp from `cur` to `(start, z)` clears the part everywhere.
+                    let samples = ((d_xy / (req.map.cell_mm().max(0.1))).ceil() as usize).clamp(3, 24);
+                    for k in 0..=samples {
+                        #[allow(clippy::cast_precision_loss)]
+                        let t = k as f64 / samples as f64;
+                        let qx = cur.x + (start.x - cur.x) * t;
+                        let qy = cur.y + (start.y - cur.y) * t;
+                        let qz = cur.z + (z - cur.z) * t;
+                        if let Some(tz) = req.map.tip_z(qx, qy, &profile) {
+                            if tz + req.stock_to_leave > qz + 0.015 {
+                                return false;
+                            }
                         }
                     }
+                    true
+                });
+            if req.parallel_ramp_deg.is_some() {
+                if !waterline_clear(req, &pts, z, true) { continue; }
+                if !enter_finish(&mut b, req, P3::at(start, z), pts.iter().map(|&p| P3::at(p, z)))? {
+                    continue;
                 }
-                true
-            });
-            if direct_step {
+            } else if direct_step {
                 b.feed(P3::at(start, z))?;
             } else {
                 b.hop_to(start)?;
@@ -605,21 +719,66 @@ pub fn plan_waterline(req: &FinishRequest<'_>) -> Result<(Operation, FinishRepor
             here = Some(start);
             report.rings += 1;
         }
-        for run in open_runs {
-            let Some(start) = run.first().copied() else { continue };
+        for mut run in open_runs {
+            if req.live_stock.is_some() {
+                let dense: Vec<_> = run.iter().map(|&p| P3::at(p, z)).collect();
+                let simple: Vec<_> = simplify_3d(&dense, 0.003).iter().map(|p| p.xy()).collect();
+                if simple.len() >= 2 && simple.len() < run.len() && waterline_clear(req, &simple, z, false) {
+                    run = simple;
+                }
+            }
+            let Some(mut start) = run.first().copied() else { continue };
             let mut len = 0.0;
-            b.hop_to(start)?;
-            b.feed_to(P3::at(start, z), settings.plunge)?;
+            let joined = b.position().is_some_and(|prev| {
+                req.live_stock.is_some()
+                    && (prev.z - z).abs() < 1e-9
+                    && prev.xy().dist(start) <= tool.diameter
+                    && waterline_clear(req, &[prev.xy(), start], z, false)
+            });
+            if joined {
+                b.feed(P3::at(start, z))?;
+                report.links += 1;
+            } else if !enter_finish(&mut b, req, P3::at(start, z), run.iter().map(|&p| P3::at(p, z)))? {
+                run.reverse();
+                start = run[0];
+                if !enter_finish(&mut b, req, P3::at(start, z), run.iter().map(|&p| P3::at(p, z)))? {
+                    continue;
+                }
+            }
             let mut prev = start;
             for &p in run.iter().skip(1) {
                 b.feed(P3::at(p, z))?;
                 len += prev.dist(p);
                 prev = p;
             }
-            direction.pass(CutSense::Climb, len);
+            // An open run has no polygon winding. Read the actual
+            // material side after choosing the accessible entry end.
+            let mut climb = 0.;
+            let mut conventional = 0.;
+            for w in run.windows(2) {
+                let d = w[1] - w[0];
+                let length = w[0].dist(w[1]);
+                if length > 1e-9 {
+                    let left = P2::new(-d.y / length, d.x / length);
+                    match climb_at(req, P3::at(w[0], z), left) {
+                        Some(true) => climb += length,
+                        Some(false) => conventional += length,
+                        None => {}
+                    }
+                }
+            }
+            let sense = if climb > 0. && conventional == 0. {
+                CutSense::Climb
+            } else if conventional > 0. && climb == 0. {
+                CutSense::Conventional
+            } else {
+                CutSense::Mixed
+            };
+            direction.pass(sense, len);
             here = Some(prev);
             report.rings += 1;
         }
+
     }
 
     if report.rings == 0 {
@@ -666,7 +825,7 @@ pub fn plan_waterline(req: &FinishRequest<'_>) -> Result<(Operation, FinishRepor
 pub fn plan_parallel(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport)> {
     let tool = req.tool;
     let settings = req.settings;
-    check(&req.id, tool, &settings, req.depth, req.reach)?;
+    req.check_surface()?;
     if req.map.is_empty() {
         return Err(Error::geometry(format!(
             "{}: the part's surface is empty, so there is nothing to raster",
@@ -724,7 +883,13 @@ pub fn plan_parallel(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport
     let one_way = req.parallel_mode == Some(ParallelMode::OneWayClimb);
     // A rest mask breaks the surface into separate runs even on an alternating
     // raster. Every run needs the same entry and withdrawal as a one-way cut.
-    let separate_runs = one_way || req.parallel_stock.is_some();
+    let link_rest = !one_way && req.live_stock.is_some();
+    let separate_runs = one_way || (req.parallel_stock.is_some() && !link_rest);
+    // The ball may be touching a gentle lip while its axis is over a
+    // steep wall. Split at the same offset-surface slope as waterline.
+    let offset = link_rest.then(|| req.map.sampled_like(|p| req.contact(p, &profile).unwrap_or(f64::NEG_INFINITY)));
+    let slope_map = offset.as_ref().unwrap_or(req.map);
+    let mut lanes = Vec::new();
     let mut flip = false;
     for row in 0..=rows {
         #[allow(clippy::cast_precision_loss)]
@@ -740,9 +905,7 @@ pub fn plan_parallel(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport
             #[allow(clippy::cast_precision_loss)]
             let t = if flip { u1 - (u1 - u0) * k as f64 / steps as f64 } else { u0 + (u1 - u0) * k as f64 / steps as f64 };
             let p = P2::new(u.x * t + v.x * vv, u.y * t + v.y * vv);
-            if req.map.top_at(p.x, p.y).is_none()
-                || req.parallel_stock.is_some_and(|stock| stock.top_at(p.x, p.y).is_none())
-            {
+            if req.map.top_at(p.x, p.y).is_none() || req.parallel_stock.is_some_and(|stock| stock.top_at(p.x, p.y).is_none()) {
                 if !run.is_empty() {
                     runs.push(std::mem::take(&mut run));
                 }
@@ -750,7 +913,16 @@ pub fn plan_parallel(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport
             };
             // Steep ground is the waterline's: a raster row across a wall measures a stepover in a
             // direction the surface does not have.
-            let slope = req.map.slope_at(p.x, p.y).unwrap_or(0.0);
+            if req
+                .live_stock
+                .is_some_and(|stock| stock.ceiling(p, profile.radius) <= req.map.top_at(p.x, p.y).unwrap_or(0.) + req.residual_tolerance)
+            {
+                if !run.is_empty() {
+                    runs.push(std::mem::take(&mut run));
+                }
+                continue;
+            }
+            let slope = slope_map.slope_at(p.x, p.y).unwrap_or(0.0);
             if slope > PARALLEL_MAX_SLOPE {
                 report.steep_left_mm2 += stepover * sample;
                 if !run.is_empty() {
@@ -758,7 +930,7 @@ pub fn plan_parallel(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport
                 }
                 continue;
             }
-            let Some(mut z) = req.map.tip_z(p.x, p.y, &profile) else {
+            let Some(mut z) = req.contact(p, &profile) else {
                 if !run.is_empty() {
                     runs.push(std::mem::take(&mut run));
                 }
@@ -766,7 +938,11 @@ pub fn plan_parallel(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport
             };
             // A point the finish's floor is below belongs to a deeper operation, not this one, and
             // a point above the highest the blank reaches is air.
-            if z < req.depth - 1e-9 || z > req.from + 1e-9 {
+            if z < req.depth - 1e-9
+                || z > req.from + 1e-9
+                || !req.accessible(p, z)
+                || req.live_stock.is_some_and(|stock| stock.ceiling(p, profile.radius) <= z + req.residual_tolerance)
+            {
                 if !run.is_empty() {
                     runs.push(std::mem::take(&mut run));
                 }
@@ -780,10 +956,41 @@ pub fn plan_parallel(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport
         if !run.is_empty() {
             runs.push(run);
         }
-        for mut r in runs {
+        lanes.push((flip, runs));
+        flip = !one_way && !flip;
+    }
+    // Walk one island at a time. Follow neighbouring lanes before
+    // starting another island, preserving each lane's feed direction.
+    for first in 0..lanes.len() {
+        let mut row = first;
+        while !lanes[first].1.is_empty() || row != first {
+            let (flip, runs) = &mut lanes[row];
+            let mut flip = *flip;
+            let mut pick = 0;
+            if row != first {
+                let Some(prev) = cursor else {
+                    row = first;
+                    continue;
+                };
+                let nearest =
+                    runs.iter().enumerate().filter_map(|(i, r)| r.first().map(|p| (i, span(prev, *p)))).min_by(|a, b| a.1.total_cmp(&b.1));
+                match nearest {
+                    Some((i, d)) if d <= tool.diameter => pick = i,
+                    _ => {
+                        row = first;
+                        continue;
+                    }
+                }
+            }
+            let mut r = runs.remove(pick);
+            if link_rest && r.len() < 2 {
+                continue;
+            }
             if one_way {
                 // A lone boundary sample has no cutting stroke or tangent.
-                if r.len() < 2 { continue; }
+                if r.len() < 2 {
+                    continue;
+                }
                 // An isolated run can be on the opposite flank from the
                 // previous one. A neutral vote keeps the default +u travel.
                 let mut vote = 0.;
@@ -797,7 +1004,7 @@ pub fn plan_parallel(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport
                     r.reverse();
                 }
             }
-            let Some(start) = r.first().copied() else { continue };
+            let Some(mut start) = r.first().copied() else { continue };
             let mut dense = Vec::with_capacity(r.len());
             dense.push(start);
             let mut prev = start;
@@ -829,23 +1036,24 @@ pub fn plan_parallel(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport
                 }
             }
             if !joined {
-                let ramp = req.parallel_ramp_deg.filter(|_| separate_runs && start.z < 0.);
-                // A short rest island without room to ramp stays for verification.
-                if req.parallel_stock.is_some()
-                    && ramp.is_some_and(|angle| ramp_leg(start, &dense, angle, settings.stepdown).is_none())
-                {
-                    continue;
+                if !enter_finish(&mut b, req, start, dense.iter().copied())? {
+                    // A run can end at a wall on one side only. Try the
+                    // other end before leaving a gap across the basin.
+                    if !link_rest {
+                        continue;
+                    }
+                    dense.reverse();
+                    let other = dense[0];
+                    if !enter_finish(&mut b, req, other, dense.iter().copied())? {
+                        row = first;
+                        continue;
+                    }
+                    start = other;
+                    r.reverse();
+                    flip = !flip;
                 }
-                // A retract is only a *join* when there was a cut to leave; the first approach is
-                // not one, and counting it would tell the operator about a lift that has to exist.
                 if cursor.is_some() {
                     report.retracts += 1;
-                }
-                if let Some(angle) = ramp {
-                    ramp_to_run(&mut b, start, &dense, angle)?;
-                } else {
-                    b.hop_to(start.xy())?;
-                    b.feed_to(start, settings.plunge)?;
                 }
             }
             first_z.get_or_insert(start.z);
@@ -856,12 +1064,23 @@ pub fn plan_parallel(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport
             let mut rate = settings.feed;
             if req.parallel_mode == Some(ParallelMode::CompensatedBidirectional) && !settings.pin_feed {
                 let left = if flip { v * -1. } else { v };
-                if let Some(floor) = req.parallel_min_feed.filter(|_| r.iter().all(|&p| climb_at(req, p, left) == Some(false)))
-                {
+                if let Some(floor) = req.parallel_min_feed.filter(|_| r.iter().all(|&p| climb_at(req, p, left) == Some(false))) {
                     rate = rate.min((0.9 * rate).max(floor));
                 }
             }
-            for &q in simplified.iter().skip(1) {
+            for (index, &q) in simplified.iter().enumerate().skip(1) {
+                // Refinement can also produce a vertical corner within
+                // a row. Split at that corner just as for a refused link.
+                if req.parallel_ramp_deg.is_some() && emit_prev.z > q.z + 1e-9
+                    && emit_prev.xy().dist(q.xy()) <= 1e-8
+                {
+                    if !req.accessible(q.xy(), q.z) || !enter_finish(&mut b, req, q, simplified[index..].iter().copied())? {
+                        break;
+                    }
+                    report.retracts += 1;
+                    emit_prev = q;
+                    continue;
+                }
                 b.feed_to(q, rate)?;
                 len += span(emit_prev, q);
                 emit_prev = q;
@@ -869,14 +1088,18 @@ pub fn plan_parallel(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport
             if separate_runs {
                 // Lift through the remaining cusp under feed. The next hop
                 // traverses only at safe Z, including between disjoint runs.
-                b.feed_to(P3::at(emit_prev.xy(), settings.safe_z), settings.plunge)?;
+                b.feed_to(P3::at(emit_prev.xy(), settings.safe_z), if req.live_stock.is_some() { settings.feed } else { settings.plunge })?;
             }
             report.length_mm += len;
             report.passes += 1;
             cursor = Some(emit_prev);
             cursor_row = Some(row);
+            if link_rest && row + 1 < lanes.len() {
+                row += 1;
+            } else {
+                row = first;
+            }
         }
-        flip = !one_way && !flip;
     }
     if report.passes == 0 {
         return Err(Error::geometry(format!(
@@ -894,12 +1117,26 @@ pub fn plan_parallel(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport
     Ok((op, report))
 }
 
+fn waterline_clear(req: &FinishRequest<'_>, run: &[P2], z: f64, closed: bool) -> bool {
+    if req.live_stock.is_none() {
+        return true;
+    }
+    let profile = req.profile();
+    run.iter().zip(run.iter().cycle().skip(1)).take(run.len() - usize::from(!closed)).all(|(&p, &q)| {
+        let n = (p.dist(q) / (0.5 * req.map.cell_mm())).ceil().max(1.) as usize;
+        (0..=n).all(|k| {
+            let a = p.lerp(q, k as f64 / n as f64);
+            req.accessible(a, z) && req.contact(a, &profile).is_none_or(|v| v + req.stock_to_leave <= z + 0.02)
+        })
+    })
+}
+
 /// Enter along the run itself. The final leg is the lowest, so every
 /// previous leg clears the same refined cutter envelope. Never extend a
 /// short run into a gap, or substitute a plunge if the surface rises too fast.
-fn ramp_leg(start: P3, dense: &[P3], angle: f64, stepdown: f64) -> Option<(P2, f64, u32)> {
+fn ramp_leg(start: P3, dense: &[P3], angle: f64, stepdown: f64, high: f64) -> Option<(P2, f64, u32)> {
     let slope = angle.min(crate::entry::DEFAULT_RAMP_ANGLE_DEG).to_radians().tan();
-    let max_leg = (0.5 * stepdown).min(-start.z) / slope;
+    let max_leg = (0.5 * stepdown).min(high - start.z) / slope;
     let mut end = start.xy();
     for p in dense.iter().skip(1) {
         let d = start.xy().dist(p.xy());
@@ -913,27 +1150,121 @@ fn ramp_leg(start: P3, dense: &[P3], angle: f64, stepdown: f64) -> Option<(P2, f
         end = p.xy();
     }
     let drop = slope * end.dist(start.xy());
-    let legs = (-start.z / drop).ceil();
+    let legs = ((high - start.z) / drop).ceil();
     if !legs.is_finite() || !(1.0..=512.).contains(&legs) || start.xy().dist(end) < 0.01 {
         return None;
     }
     Some((end, drop, legs as u32))
 }
 
-fn ramp_to_run(b: &mut PathBuilder, start: P3, dense: &[P3], angle: f64) -> Result<()> {
+/// Cross a short gap at feed only if the entire chord, including
+/// the disc between samples, is in air. Unlike a rapid this link never
+/// leaves the local pocket. Both columns remain subject to stack replay.
+fn approach_air(b: &mut PathBuilder, req: &FinishRequest<'_>, entry: P3) -> Result<()> {
+    if let (Some(stock), Some(prev)) = (req.live_stock, b.position()) {
+        let d = prev.xy().dist(entry.xy());
+        if prev.z < 0. && d <= 4. * req.tool.diameter {
+            let n = (d / stock.cell_mm()).ceil().max(1.) as usize;
+            let pad = 0.5 * d / n as f64;
+            let mut z = entry.z.max(prev.z);
+            for i in 0..=n {
+                let p = prev.xy().lerp(entry.xy(), i as f64 / n as f64);
+                z = z.max(stock.ceiling(p, req.tool.radius() + pad) + 0.1);
+                for &(r, lift) in req.assembly {
+                    if z + lift <= 0. {
+                        z = z.max(req.initial_stock.unwrap_or(stock).ceiling(p, r + pad) + 0.1 - lift);
+                    }
+                }
+                if z >= 0. {
+                    break;
+                }
+            }
+            if z < 0. {
+                b.feed(P3::at(prev.xy(), z))?;
+                b.feed(P3::at(entry.xy(), z))?;
+                return b.air_reenter_to(entry);
+            }
+        }
+    }
+    b.hop_to(entry.xy())?;
+    b.air_reenter_to(entry)
+}
+
+/// Enter along the low side when it has already been cleared. The
+/// descent stops above the highest stock under the *whole* cutter.
+/// With no live model the only proven plane is the top of the blank.
+fn enter_finish(b: &mut PathBuilder, req: &FinishRequest<'_>, start: P3, points: impl Iterator<Item = P3>) -> Result<bool> {
     let settings = *b.settings();
-    let (end, drop, legs) = ramp_leg(start, dense, angle, settings.stepdown).ok_or_else(|| {
-        Error::geometry(format!("parallel: insufficient clear run for a gentle entry ramp at {start:?} ({} samples)", dense.len()))
-    })?;
+    let Some(angle) = req.parallel_ramp_deg.filter(|_| start.z < 0.) else {
+        b.hop_to(start.xy())?;
+        b.feed_to(start, settings.plunge)?;
+        return Ok(true);
+    };
+    let slope = angle.min(crate::entry::DEFAULT_RAMP_ANGLE_DEG).to_radians().tan();
+    let mut high = 0.;
+    if let Some(stock) = req.live_stock {
+        let profile = req.profile();
+        let ceiling = |p| (stock.ceiling(p, profile.radius) + 0.05).min(0.);
+        high = ceiling(start.xy()).max(start.z + 0.01).min(0.);
+        // Prefer an entry from air on the low side. Try both sides of a
+        // ridge and across the lane when the local surface is flat.
+        let (dx, dy) = req.map.gradient_at(start.x, start.y).unwrap_or_default();
+        let angle = if dx.is_finite() && dy.is_finite() { (-dy).atan2(-dx) } else { 0. };
+        for turn in [0., 1., -1., 2., -2., 3., -3., 4.] {
+            let (sin, cos) = (angle + turn * std::f64::consts::FRAC_PI_4).sin_cos();
+            let dir = P2::new(cos, sin);
+            for k in 1..=64 {
+                let d = f64::from(k) * stock.cell_mm() * 0.5;
+                let p = start.xy() + dir * d;
+                let z = start.z + d * slope;
+                if !req.accessible(p, z) || req.contact(p, &profile).is_none_or(|v| v + req.stock_to_leave > z + 0.01) {
+                    break;
+                }
+                if ceiling(p) <= z {
+                    approach_air(b, req, P3::at(p, z))?;
+                    b.feed_to(start, settings.plunge)?;
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    let dense: Vec<_> = points.collect();
+    let Some((end, drop, mut legs)) = ramp_leg(start, &dense, angle, settings.stepdown, high) else {
+        if req.live_stock.is_some() || req.parallel_stock.is_some() {
+            return Ok(false);
+        }
+        return Err(Error::geometry(format!("{}: insufficient room for a gentle entry at {start:?}", req.id)));
+    };
     let xy = |n| if n % 2 == 0 { start.xy() } else { end };
-    b.hop_to(xy(legs))?;
-    // Z0 is the top of the uncut stock. All downward travel below it
-    // has an XY component, even after posting to machine resolution.
-    b.feed_to(P3::at(xy(legs), 0.), settings.plunge)?;
+    if let Some(stock) = req.live_stock {
+        high = high.max((stock.ceiling(end, req.tool.radius()) + 0.05).min(0.));
+        legs = ((high - start.z) / drop).ceil() as u32;
+        if legs > 24 {
+            return Ok(false);
+        }
+    }
+    // A chord across a bent waterline need not clear the intervening wall.
+    // Check the lowest leg, including the non-cutting assembly.
+    let profile = req.profile();
+    let n = (start.xy().dist(end) / (req.map.cell_mm() * 0.5)).ceil() as usize;
+    for k in 1..=n {
+        let t = k as f64 / n as f64;
+        let p = start.xy().lerp(end, t);
+        let z = start.z + drop * t;
+        if !req.accessible(p, z) || req.contact(p, &profile).is_some_and(|v| v + req.stock_to_leave > z + 0.01) {
+            return Ok(false);
+        }
+    }
+    if high < 0. {
+        approach_air(b, req, P3::at(xy(legs), high))?;
+    } else {
+        b.hop_to(xy(legs))?;
+        b.feed_to(P3::at(xy(legs), high), settings.plunge)?;
+    }
     for n in (0..legs).rev() {
         b.feed_to(P3::at(xy(n), start.z + f64::from(n) * drop), settings.plunge)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// **The points of a join from `from` to `to` along the part's surface, or `None` where the join
@@ -954,14 +1285,11 @@ fn ramp_to_run(b: &mut PathBuilder, start: P3, dense: &[P3], angle: f64) -> Resu
 /// samples stand at `tip_z`, the height that clears the part with the cutter's whole body. On the
 /// dome's foot that is exactly the cusp this exists to cut: refusing the join there would put the
 /// vertical lift back at every row end beside the steepest ground on the part.
-fn join_along_surface(
-    req: &FinishRequest<'_>,
-    profile: &Profile,
-    from: P3,
-    to: P3,
-    sample: f64,
-) -> Option<Vec<P3>> {
+fn join_along_surface(req: &FinishRequest<'_>, profile: &Profile, from: P3, to: P3, sample: f64) -> Option<Vec<P3>> {
     let d = from.xy().dist(to.xy());
+    if req.live_stock.is_some() && d > req.tool.diameter {
+        return None;
+    }
     if !(d > 1e-9) || !sample.is_finite() || sample <= 0.0 {
         return None;
     }
@@ -977,16 +1305,41 @@ fn join_along_surface(
         if req.map.top_at(p.x, p.y).is_none() {
             return None;
         }
-        let mut z = req.map.tip_z(p.x, p.y, profile)?;
+        let mut z = req.contact(p, profile)?;
+        if !req.accessible(p, z) {
+            return None;
+        }
         if z < req.depth - 1e-9 || z > req.from + 1e-9 {
             return None;
         }
         z += req.stock_to_leave;
-        points.push(P3::new(p.x, p.y, z));
+        let previous = points.last().copied().unwrap_or(from);
+        collect_surface_segment(&mut points, req, profile, previous, P3::at(p, z), 0);
     }
     // The arrival point is the row's own planned start: the join must land on it exactly, so the
     // row's first feed continues from where the join stopped instead of a rounding apart.
-    points.push(to);
+    let previous = points.last().copied().unwrap_or(from);
+    collect_surface_segment(&mut points, req, profile, previous, to, 0);
+    // Refinement may put an L-step at a cliff. For a link steeper
+    // than the entry angle, prove the descending capsule is air or
+    // decline it before emitting anything and use the normal ramp.
+    if let Some(angle) = req.parallel_ramp_deg {
+        let slope = angle.min(crate::entry::DEFAULT_RAMP_ANGLE_DEG).to_radians().tan();
+        let mut prev = from;
+        for &next in &points {
+            let d = prev.xy().dist(next.xy());
+            if prev.z - next.z > slope * d + 1e-9 {
+                let mid = prev.xy().lerp(next.xy(), 0.5);
+                if req.live_stock?.ceiling(mid, profile.radius + d * 0.5) > next.z + 1e-9
+                    || !req.accessible(next.xy(), next.z)
+                    || req.contact(next.xy(), profile)? + req.stock_to_leave > next.z + 1e-9
+                {
+                    return None;
+                }
+            }
+            prev = next;
+        }
+    }
     Some(points)
 }
 
@@ -1100,7 +1453,7 @@ fn collect_surface_segment(
     if d_xy > 0.02 && (dz > 0.04 || depth == 0) {
         let mid_xy = P2::new(0.5 * (a.x + target.x), 0.5 * (a.y + target.y));
         let z_lin = 0.5 * (a.z + target.z);
-        if let Some(tip_mid) = req.map.tip_z(mid_xy.x, mid_xy.y, profile) {
+        if let Some(tip_mid) = req.contact(mid_xy, profile) {
             let z_req = (tip_mid + req.stock_to_leave).min(req.from);
             if z_req > z_lin + 0.01 {
                 if depth < 4 && d_xy > 0.04 {
@@ -1147,7 +1500,7 @@ fn span(a: P3, b: P3) -> f64 {
 pub fn plan_pencil(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport)> {
     let tool = req.tool;
     let settings = req.settings;
-    check(&req.id, tool, &settings, req.depth, req.reach)?;
+    req.check_surface()?;
     if req.map.is_empty() {
         return Err(Error::geometry(format!(
             "{}: the part's surface is empty, so there is no corner to follow",
@@ -1197,7 +1550,9 @@ pub fn plan_pencil(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport)>
                 + req.map.cell_top(i, j - 1)
                 + req.map.cell_top(i, j + 1)
                 - 4.0 * top;
-            if !(lap > 1e-6) {
+            if !(lap > 1e-6)
+                || req.live_stock.is_some_and(|stock| lap < req.residual_tolerance || stock.cell_top(i, j) <= top + req.residual_tolerance)
+            {
                 continue;
             }
             let p = req.map.cell_centre(i.max(0) as usize, j.max(0) as usize);
@@ -1209,7 +1564,7 @@ pub fn plan_pencil(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport)>
             if slope > PARALLEL_MAX_SLOPE {
                 continue;
             }
-            let Some(tip) = req.map.tip_z(p.x, p.y, &profile) else { continue };
+            let Some(tip) = req.contact(p, &profile) else { continue };
             // The finish's own Z range: a corner above where this operation starts or below its
             // floor belongs to another level of the job.
             if tip < req.depth - 1e-9 || tip > req.from + 1e-9 {
@@ -1377,7 +1732,7 @@ pub fn plan_pencil(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport)>
         // orthogonally down-gradient of `tip_z` until `tip_z` reaches its bitangent floor contact
         // (stops dropping while still kissing the fillet/wall). Symmetric V-grooves and channels sit
         // at a local minimum of `tip_z` already, so neither direction lowers `tip_z` and `p` stays.
-        if let (Some(t0), Some(h0)) = (req.map.tip_z(p.x, p.y, &profile), req.map.top_at(p.x, p.y)) {
+        if let (Some(t0), Some(h0)) = (req.contact(p, &profile), req.map.top_at(p.x, p.y)) {
             if t0 - h0 > 0.05 {
                 let step_d = (cell * 0.25).clamp(0.02, 0.05);
                 let dir_vec = if across_y { P2::new(0.0, 1.0) } else { P2::new(1.0, 0.0) };
@@ -1478,7 +1833,7 @@ pub fn plan_pencil(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport)>
     // by the material the operation was asked to leave.
     let point = |c: (isize, isize)| -> Option<P3> {
         let p = across(c);
-        let tip = req.map.tip_z(p.x, p.y, &profile)?;
+        let tip = req.contact(p, &profile)?;
         let z = (tip + req.stock_to_leave).min(req.from);
         (z >= req.depth - 1e-9).then_some(P3::new(p.x, p.y, z))
     };
@@ -1573,8 +1928,14 @@ pub fn plan_pencil(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport)>
     let mut last_z = req.from;
     for line in lines {
         let Some(start) = line.first().copied() else { continue };
-        b.hop_to(start.xy())?;
-        b.feed_to(start, settings.plunge)?;
+        if req
+            .live_stock
+            .is_some_and(|stock| !line.iter().any(|p| stock.top_at(p.x, p.y).is_some_and(|h| h > p.z + req.residual_tolerance)))
+            || !line.iter().all(|p| req.accessible(p.xy(), p.z))
+            || !enter_finish(&mut b, req, start, line.iter().copied())?
+        {
+            continue;
+        }
         first_z.get_or_insert(start.z);
         last_z = start.z;
         let mut prev = start;
@@ -1584,6 +1945,9 @@ pub fn plan_pencil(req: &FinishRequest<'_>) -> Result<(Operation, FinishReport)>
             prev = *q;
         }
         report.passes += 1;
+    }
+    if report.passes == 0 {
+        return Err(Error::geometry("pencil: no accessible corner with a safe entry"));
     }
     report.from_z = first_z.unwrap_or(0.0);
     report.to_z = last_z;
@@ -1612,7 +1976,7 @@ fn worst_leftover(req: &FinishRequest<'_>) -> f64 {
             }
             let p = req.map.cell_centre(i, j);
             let Some(top) = req.map.top_at(p.x, p.y) else { continue };
-            let Some(tip) = req.map.tip_z(p.x, p.y, &profile) else { continue };
+            let Some(tip) = req.contact(p, &profile) else { continue };
             worst = worst.max(tip - top);
         }
     }
@@ -2097,5 +2461,113 @@ mod tests {
         let req = FinishRequest::new("c", &tool, Settings::default(), &map, -10.0);
         let err = plan_pencil(&req).expect_err("nothing to pencil");
         assert!(format!("{err}").contains("no crease for a pencil pass"), "{err}");
+    }
+
+    #[test]
+    fn wave18_local_entry_reduces_metal_ramp_travel() {
+        let bounds = Bounds::new(P2::new(-10., -3.), P2::new(10., 3.));
+        let map = HeightMap::from_fn(bounds, 0.15, |_, _| -8.);
+        let stock = map.sampled_like(|_| -7.88);
+        let tool = ball(2.);
+        let mut req = FinishRequest::new("metal", &tool, Settings { stepover: 0.4, stepdown: 0.4, ..Settings::default() }, &map, -8.);
+        req.parallel_mode = Some(ParallelMode::OneWayClimb);
+        req.parallel_ramp_deg = Some(2.);
+        req.parallel_stock = Some(&stock);
+        let (blank, _) = plan_parallel(&req).unwrap();
+        req.live_stock = Some(&stock);
+        let (rest, report) = plan_parallel(&req).unwrap();
+        assert!(report.passes > 5);
+        assert!(rest.segments.len() * 5 < blank.segments.len());
+        assert!(rest.feed_length() * 3. < blank.feed_length());
+        for w in rest.segments.windows(2) {
+            let (a, b) = (w[0].to(), w[1].to());
+            if b[2] < a[2] && b[2] < -7.88 {
+                assert!(a[2] - b[2] <= (a[0] - b[0]).abs() * 2_f64.to_radians().tan() + 1e-8);
+            }
+        }
+    }
+
+    #[test]
+    fn wave18_steep_open_waterlines_ramp_in_aluminum() {
+        for degrees in [65_f64, 72., 80.] {
+            let grade = degrees.to_radians().tan();
+            let bounds = Bounds::new(P2::new(-6., -8.), P2::new(6., 8.));
+            let map = HeightMap::from_fn(bounds, 0.1, |x, _| (-3. + x * grade).clamp(-6., 0.));
+            let live = map.sampled_like(|_| 0.);
+            let tool = ball(2.);
+            let mut req = FinishRequest::new("steep", &tool, Settings { stepdown: 0.35, ..Settings::default() }, &map, -6.);
+            req.live_stock = Some(&live);
+            req.parallel_ramp_deg = Some(2.);
+            let (op, report) = plan_waterline(&req).unwrap();
+            assert!(report.rings >= 8);
+            for w in op.segments.windows(2) {
+                let (a, b) = (w[0].to(), w[1].to());
+                if b[2] < a[2] && b[2] < 0. {
+                    assert!(a[2] - b[2] <= (a[0] - b[0]).hypot(a[1] - b[1]) * 2_f64.to_radians().tan() + 1e-8);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wave18_shank_and_holder_check_unmasked_live_stock() {
+        let map = HeightMap::from_fn(square(), 0.2, |_, _| -15.);
+        let live = map.sampled_like(|p| if p.x > 4. { -2. } else { -14.8 });
+        let mut tool = ball(2.);
+        tool.flute_length = 6.;
+        let mut req = FinishRequest::new("stack", &tool, Settings::default(), &map, -15.);
+        req.live_stock = Some(&live);
+        assert!(req.check_surface().is_err());
+        req.assembly = &[(f64::NAN, 6.)];
+        assert!(req.check_surface().is_err());
+        req.assembly = &[(2.1, 6.), (5., 11.), (9., 18.)];
+        assert!(req.check_surface().is_ok());
+        assert!(req.accessible(P2::new(-3., 0.), -15.));
+        assert!(!req.accessible(P2::new(0., 0.), -15.));
+        assert!(!req.accessible(P2::new(3., 0.), -9.));
+    }
+
+    #[test]
+    fn wave18_cliff_link_requires_a_cleared_descent_column() {
+        let map = HeightMap::from_fn(square(), 0.1, |x, _| if x < 0. { 0. } else { -3. })
+            .with_facets(&[[[0., -5., 0.], [0., 5., 0.], [-5., 0., 0.]], [[-5., -5., -3.], [5., -5., -3.], [0., 5., -3.]]], 1.);
+        let live = map.sampled_like(|p| if p.x < 0. { 0. } else { -2.8 });
+        let tool = ball(2.);
+        let mut req = FinishRequest::new("cliff", &tool, Settings::default(), &map, -3.);
+        req.live_stock = Some(&live);
+        req.parallel_mode = Some(ParallelMode::CompensatedBidirectional);
+        let profile = req.profile();
+        let from = P3::new(-0.199, 0., 0.);
+        let to = P3::new(1.501, 0., -3.);
+        let link = join_along_surface(&req, &profile, from, to, 0.1).unwrap();
+        assert!(link.windows(2).any(|w| w[0].xy() == w[1].xy() && w[0].z - w[1].z > 2.), "{link:?}");
+        req.parallel_ramp_deg = Some(2.);
+        assert!(join_along_surface(&req, &profile, from, to, 0.1).is_none());
+        let floor = HeightMap::from_fn(square(), 0.1, |_, _| -3.);
+        req.map = &floor;
+        let blank = map.sampled_like(|_| 0.);
+        req.live_stock = Some(&blank);
+        assert!(plan_parallel(&req).is_err(), "long flutes alone cannot authorize bulk engagement");
+        let standing = map.sampled_like(|_| -2.8);
+        req.live_stock = Some(&standing);
+        assert!(join_along_surface(&req, &profile, from, to, 0.1).is_none());
+        req.live_stock = Some(&floor);
+        assert!(join_along_surface(&req, &profile, from, to, 0.1).is_some());
+    }
+
+    #[test]
+    fn wave18_one_way_climb_retains_exact_facets_above_bin_budget() {
+        let bounds = Bounds::new(P2::new(0., 0.), P2::new(80., 80.));
+        // 1,300 * 80 * 80 = 8,320,000 entries at the initial 1 mm pitch.
+        let facets = vec![[[0., 0., -1.], [80., 0., -1.], [0., 80., -1.]]; 1300];
+        let map = HeightMap::from_fn(bounds, 0.2, |_, _| -4.).with_facets(&facets, 1.);
+        let live = map.sampled_like(|_| 0.);
+        let tool = ball(2.);
+        let mut req = FinishRequest::new("one-way", &tool, Settings::default(), &map, -5.);
+        req.parallel_mode = Some(ParallelMode::OneWayClimb);
+        req.live_stock = Some(&live);
+        assert_eq!(req.contact(P2::new(20., 20.), &req.profile()), Some(-1.));
+        req.live_stock = None;
+        assert_eq!(req.contact(P2::new(20., 20.), &req.profile()), Some(-1.));
     }
 }

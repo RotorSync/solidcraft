@@ -6098,7 +6098,10 @@ pub(crate) fn plan_or_empty_rest(
     // from the blank's bottom-left corner — so its numbers are already the ones to compare against.
     // Reading the bench at **every** index is the point: the blank turning does not move a clamp,
     // and a pass at A90 was checked against no bench at all before this.
-    let keepouts = job.keepouts.clone();
+    let mut keepouts = job.keepouts.clone();
+    if matches!(op.as_str(), "rough3d" | "parallel" | "waterline" | "pencil") {
+        keepouts.extend(job.fixtures.iter().cloned());
+    }
     // A drill of the machine's plate is the same operation with its positions taken from the bed
     // instead of a face: everything that names a part feature is refused rather than ignored, so a
     // selection cannot be silently combined with a region that means something else.
@@ -6262,9 +6265,12 @@ pub(crate) fn plan_or_empty_rest(
     }
     use cam_core::ops::finish::ParallelMode;
     if (spec.step_up_mm.is_some() || spec.rest_3d || spec.residual_tolerance_mm.is_some()) && op != "rough3d"
-        && !(op == "parallel" && spec.rest_3d && spec.step_up_mm.is_none())
+        && !(matches!(op.as_str(), "parallel" | "waterline" | "pencil") && spec.rest_3d && spec.step_up_mm.is_none())
     {
-        return Err(bad(cmd, "3D rest controls require rough3d or a parallel rest finish, step_up_mm requires rough3d"));
+        return Err(bad(
+            cmd,
+            "3D rest controls require rough3d or a parallel, waterline or pencil rest finish, step_up_mm requires rough3d",
+        ));
     }
     if spec.step_up_mm.is_some_and(|v| !v.is_finite() || v < 0.001)
         || spec.residual_tolerance_mm.is_some_and(|v| !v.is_finite() || v < 0.0)
@@ -7853,11 +7859,23 @@ pub(crate) fn plan_or_empty_rest(
                         ),
                     ));
                 }
-                let bounds = cam_core::geom::Bounds::new(
-                    cam_core::geom::P2::new(-job.stock.size[0] / 2.0, -job.stock.size[1] / 2.0),
-                    cam_core::geom::P2::new(job.stock.size[0] / 2.0, job.stock.size[1] / 2.0),
-                );
-                let map = cam_core::surface::HeightMap::from_fn(bounds, cell, |x, y| surface.at(x, y));
+                let exact_finish = spec.rest_3d || parallel == Some(ParallelMode::OneWayClimb);
+                let map = if exact_finish && profile.is_ball() && op != "rough3d" {
+                    surface.finishing_map(profile.radius)
+                } else {
+                    surface.height_map()
+                };
+                let stack: Vec<_> = envelope_of(job_tool, &job.machine)
+                    .iter()
+                    .filter(|s| s.part != cam_keepout::Part::Flute)
+                    .map(|s| (s.reach() + cam_core::ops::SHANK_CLEARANCE_MM, s.z0))
+                    .collect();
+                let live = if spec.rest_3d {
+                    let model = stock.ok_or_else(|| bad(cmd, "rest_3d requires in-process stock"))?;
+                    Some(model.surface_map(&map))
+                } else {
+                    None
+                };
                 if std::env::var_os("SC_PROBE_FINISH").is_some() {
                     eprintln!("PROBE cell {cell} target cell {:?}", surface.cell_mm);
                     let (nx, ny) = map.size();
@@ -7896,29 +7914,21 @@ pub(crate) fn plan_or_empty_rest(
                 // air above the part is a level that would plan nothing.
                 req.from = top.min(0.0);
                 req.stock_to_leave = stock_to_leave;
-                // The raster runs along X. A rotated raster is a refinement this build does not
-                // plan yet; it is stated here rather than silently defaulted at the cutter.
-                req.angle_deg = 0.0;
                 req.parallel_mode = parallel;
-                let residual;
-                if op == "parallel" && spec.rest_3d {
-                    let model = stock.ok_or_else(|| bad(cmd, "a parallel rest finish needs in-process stock"))?;
-                    let tolerance = spec.residual_tolerance_mm.unwrap_or(crate::cmd::cam_coverage::RESIDUAL_TOL_MM);
-                    residual = cam_core::surface::HeightMap::from_fn(bounds, cell, |x, y| {
-                        if crate::cmd::cam_plan::sloped_residual(surface, model, x, y, floor, tolerance) {
-                            model.surface_at(x, y)
-                        } else {
-                            f64::NEG_INFINITY
-                        }
-                    });
+                req.live_stock = live.as_ref();
+                req.assembly = &stack;
+                let edge_mask;
+                if let Some(residual) = live.as_ref().filter(|_| op != "rough3d") {
+                    req.residual_tolerance = spec.residual_tolerance_mm.unwrap_or(crate::cmd::cam_coverage::RESIDUAL_TOL_MM);
                     // Run along the gentler axis to give a ramp room on
                     // narrow, steep bands. Never change a manual raster.
-                    if !cam_core::ops::allows_plunge(&job.material) {
+                    if op == "parallel" && !cam_core::ops::allows_plunge(&job.material) {
                         let (nx, ny) = residual.size();
                         let (mut dx, mut dy) = (0., 0.);
                         for j in 0..ny {
                             for i in 0..nx {
-                                if residual.cell_top(i as isize, j as isize).is_finite() {
+                                if residual.cell_top(i as isize, j as isize) > map.cell_top(i as isize, j as isize) + req.residual_tolerance
+                                {
                                     let p = residual.cell_centre(i, j);
                                     if let Some((gx, gy)) = map.gradient_at(p.x, p.y)
                                         && gx.is_finite() && gy.is_finite()
@@ -7933,7 +7943,22 @@ pub(crate) fn plan_or_empty_rest(
                             req.angle_deg = 90.;
                         }
                     }
-                    req.parallel_stock = Some(&residual);
+                    // Independent climb strokes only cut the sloped strips.
+                    // Keep the full target and incoming stock for collision,
+                    // shank and entry tests even where the mask is empty.
+                    if spec.parallel_mode.as_deref() == Some("one_way_climb") {
+                        let model = stock.ok_or_else(|| bad(cmd, "a rest finish needs live stock"))?;
+                        edge_mask = map.sampled_like(|p| {
+                            if crate::cmd::cam_plan::sloped_residual(surface, model, p.x, p.y, floor, req.residual_tolerance) {
+                                model.surface_at(p.x, p.y)
+                            } else {
+                                f64::NEG_INFINITY
+                            }
+                        });
+                        req.parallel_stock = Some(&edge_mask);
+                    } else {
+                        req.parallel_stock = Some(residual);
+                    }
                 }
                 if !cam_core::ops::allows_plunge(&job.material) {
                     req.parallel_ramp_deg = Some(ramp_angle);
@@ -7955,7 +7980,9 @@ pub(crate) fn plan_or_empty_rest(
                     req.pencil_min_mm = Some(threshold);
                 }
                 req.policy = policy;
-                req.reach = Reach { surface: top, clearance: f64::INFINITY, ..Reach::default() };
+                // A rest path is checked locally at every run against the complete
+                // stack below. A manual cut without stock gets only its tool relief.
+                req.reach = Reach { surface: 0., clearance: wall_relief(job_tool), ..Reach::default() };
                 // **Level-set roughing is the same map, cut in levels instead of walked.** It is a
                 // separate planner, but not a separate reading of the part: the `map` above is the
                 // one this pass steps down through, so a rough and the finish after it follow the
@@ -7979,21 +8006,16 @@ pub(crate) fn plan_or_empty_rest(
                     req.axial_depth = spec.cut.stepdown;
                     req.step_up_mm = spec.step_up_mm;
                     req.residual_tolerance_mm = spec.residual_tolerance_mm;
-                    let starting = if spec.rest_3d {
-                        let model = stock.ok_or_else(|| bad(cmd, "rest_3d requires in-process stock"))?;
-                        Some(cam_core::surface::HeightMap::from_fn(bounds, cell, |x, y| model.surface_at(x, y)))
-                    } else {
-                        None
-                    };
-                    req.starting_stock = starting.as_ref();
+                    req.starting_stock = live.as_ref();
+                    if spec.raster && spec.rest_3d {
+                        req.assembly = Some(&stack);
+                    }
                     req.material = job.material.clone();
                     req.arcs = true;
                     req.policy = policy;
                     req.entry = entry;
                     req.ramp_angle_deg = ramp_angle;
-                    // A roughing pass runs across ground the level above has already opened: open
-                    // air for the shank, not a wall for it to bear on.
-                    req.clearance = f64::INFINITY;
+                    req.clearance = wall_relief(job_tool);
                     let planned = cam_core::ops::rough3d::plan(&req).map(|(operation, said)| {
                         let clock = cam_core::estimate::estimate_ops(
                             std::iter::once(&operation),
@@ -8064,14 +8086,8 @@ pub(crate) fn plan_or_empty_rest(
                     ));
                     notes.push(said.words(&profile));
                     if op == "parallel" {
-                        // **The raster's direction, said plainly.** The control is not offered
-                        // because the planner does not read one: every row runs along X. An
-                        // operator who needs the raster the other way would read a `Direction`
-                        // chip that did nothing, which is worse than a sentence that says so.
-                        notes.push(
-                            "the raster runs along X — every row is a straight pass in X, spaced across Y; a rotated raster is not planned in this build"
-                                .to_string(),
-                        );
+                        notes.push(format!("the raster runs along {}, at {:.0}° from X",
+                            if req.angle_deg == 90. { "Y" } else { "X" }, req.angle_deg));
                     }
                     if op == "waterline" && said.levels > said.levels_cut {
                         notes.push(format!(
@@ -8716,6 +8732,12 @@ pub(crate) fn plan_or_empty_rest(
     match planned {
         Ok(operation) => {
             let mut operation = operation;
+            // Rough rest lanes test the assembly against the evolving
+            // stock inside the rougher. The other surface strategies must
+            // clear the incoming stock along the entire final path.
+            if matches!(op.as_str(), "waterline" | "pencil" | "parallel") || (op == "rough3d" && !(spec.rest_3d && spec.raster)) {
+                check_surface_stack(job, job_tool, &operation, stock, cmd)?;
+            }
             if spec.clip_shelves {
                 let target = part.ok_or_else(|| bad(cmd, "protected pocket requires a surface map"))?;
                 if let Some(hit) = contour_crosses_a_step(&operation, job_tool, target, job_tool.tool.radius()) {
@@ -9452,6 +9474,57 @@ pub(super) fn checked_finish_leads(
         }
     }
     None
+}
+
+/// Prove a swept clearance, including chord interiors. The enclosing disc
+/// of a rectangular machine body is conservative at every spindle angle.
+fn check_surface_stack(job: &CamJob, tool: &JobTool, operation: &Operation, stock: Option<&StockModel>, cmd: &'static str) -> Result<()> {
+    let low = operation.min_z();
+    let env = envelope_of(tool, &job.machine);
+    let exposed: Vec<_> = env.iter().filter(|s| s.part != cam_keepout::Part::Flute && s.z0 + low <= 0.).collect();
+    if exposed.is_empty() {
+        return Ok(());
+    }
+    let live = stock.ok_or_else(|| bad(cmd, "a deep surface cut requires in-process stock to check shank and holder clearance"))?;
+    let grid = live.field();
+    let heights = (0..grid.nx * grid.ny).map(|k| -live.conservative_depth_at_cell(k)).collect();
+    let map = cam_core::surface::HeightMap::from_rows(job.stock.xy_bounds(), grid.nx, grid.ny, heights);
+    let mut chord = Vec::new();
+    push_moves(operation, tool.number, tool.tool.radius(), &mut None, PATH_CHORD, &mut chord, &mut Vec::new());
+    for m in chord {
+        let a = m.start.unwrap_or(m.end);
+        let b = m.end;
+        let start = P2::new(a[0], a[1]);
+        let end = P2::new(b[0], b[1]);
+        let length = start.dist(end);
+        let steps = (length / map.cell_mm().min(0.05)).ceil().max(1.) as usize;
+        let pad = length / (2. * steps as f64) + if m.kind == "arc" { PATH_CHORD } else { 0. };
+        for section in &exposed {
+            if a[2].min(b[2]) + section.z0 > 0. {
+                continue;
+            }
+            let radius = section.reach() + cam_core::ops::SHANK_CLEARANCE_MM + pad;
+            for k in 0..=steps {
+                let t = k as f64 / steps as f64;
+                let point = start.lerp(end, t);
+                let z = (a[2] + (b[2] - a[2]) * t - (b[2] - a[2]).abs() / (2. * steps as f64)).max(a[2].min(b[2]));
+                if map.ceiling(point, radius) > z + section.z0 {
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "{}: {} lacks clearance from stock at ({:.3}, {:.3}, {:.3})",
+                            operation.id,
+                            section.part.name(),
+                            point.x,
+                            point.y,
+                            z
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The whole tool, as the stack of sections a keep-out is tested against: the cutter from the tip

@@ -1190,6 +1190,8 @@ pub struct Target {
     cw: f64,
     ch: f64,
     top: Vec<f64>,
+    // Original facets for sub-cell ball contact on the planner's own target.
+    facets: std::sync::Arc<[[[f64; 3]; 3]]>,
     edges: Vec<u64>,
     bottom: Vec<f64>,
     /// The triangles that face up, which are the surface this map is made of.
@@ -1227,6 +1229,15 @@ pub struct Target {
 }
 
 impl Target {
+    pub(crate) fn height_map(&self) -> cam_core::surface::HeightMap {
+        let bounds = cam_core::geom::Bounds::new(P2::new(-self.width / 2., -self.height / 2.), P2::new(self.width / 2., self.height / 2.));
+        cam_core::surface::HeightMap::from_rows(bounds, self.nx, self.ny, self.top.clone())
+    }
+
+    pub(crate) fn finishing_map(&self, radius: f64) -> cam_core::surface::HeightMap {
+        self.height_map().with_facets(&self.facets, radius)
+    }
+
     /// Rasterise `tris` — the part's triangles in the stock frame, `[[x, y, z]; 3]` each — onto a
     /// grid over a stock `size` millimetres, centred like the CAM frame.
     ///
@@ -1311,7 +1322,7 @@ impl Target {
                 edges[at / 64] |= 1 << (at % 64);
             }
         }
-        Ok((Target { nx, ny, width: w, height: h, cw, ch, top, edges, bottom, up_faces: up.len(), down_faces: down.len(), cell_mm: cell, plan_cell_mm: None, present, intent: Vec::new(), cad_bevels: Vec::new() }, note))
+        Ok((Target { facets: tris.into(), nx, ny, width: w, height: h, cw, ch, top, edges, bottom, up_faces: up.len(), down_faces: down.len(), cell_mm: cell, plan_cell_mm: None, present, intent: Vec::new(), cad_bevels: Vec::new() }, note))
     }
 
     /// State the cell the program being judged was **planned** against, mm: see
@@ -2795,6 +2806,17 @@ impl Report {
         self.findings.splice(0..0, incoming);
     }
 
+    /// Severity depends on both setups and the mounted tools. Keep the
+    /// thickness order within each class and count every omitted place.
+    pub(super) fn splice_wafers(&mut self, mut wafers: Vec<Finding>, limit: usize) {
+        wafers.sort_by_key(|f| f.severity != "failure");
+        for hidden in wafers.iter().skip(limit) {
+            self.conceal(hidden.severity, 1);
+        }
+        wafers.truncate(limit);
+        self.splice(wafers);
+    }
+
     /// Findings that were found and are **not in the list at all** — a scan that lists the largest
     /// few of what it found: they ride in `more`, and their severity counts in the totals, because
     /// a warning counted only in `more` reads as a failure nobody listed.
@@ -3287,6 +3309,21 @@ fn footprint(program: &Program, op: usize, x0: f64, y0: f64, nx: usize, ny: usiz
     on
 }
 
+/// Closest approach to the swept lower hemisphere. Above its equator
+/// the flute continues as a cylinder. Split where the equator crosses q.
+fn ball_reaches(a: [f64; 3], b: [f64; 3], radius: f64, q: [f64; 3]) -> bool {
+    let (x, y, z) = (a[0] - q[0], a[1] - q[1], a[2] + radius - q[2]);
+    let (dx, dy, dz) = (b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+    let l2 = dx * dx + dy * dy;
+    let dot = x * dx + y * dy;
+    let hit = |t: f64| {
+        let t = t.clamp(0., 1.);
+        (x + dx * t).powi(2) + (y + dy * t).powi(2) + (z + dz * t).max(0.).powi(2) <= radius * radius
+    };
+    // Squared distance is convex and differentiable at the split.
+    hit(-dot / l2.max(1e-30)) || hit(-(dot + z * dz) / (l2 + dz * dz).max(1e-30))
+}
+
 /// **The complement of a gouge: material the design says must come off and the simulation says is
 /// still there.**
 ///
@@ -3323,9 +3360,8 @@ fn missed_reading(
     stock: f64,
     program: &Program,
     declined: &[DeclinedLevel],
-    limit: usize,
 ) -> (Vec<Finding>, usize, usize, Option<String>) {
-    let (places, cells, found, swept) = uncut_scan(level, target, field, stock, program, limit, declined);
+    let (places, cells, found, swept) = uncut_scan(level, target, field, stock, program, usize::MAX, declined);
     (places.into_iter().map(UncutPlace::finding).collect(), cells, found, swept)
 }
 
@@ -3937,6 +3973,12 @@ fn uncut_scan(
                     } else {
                         0.0
                     };
+                    // The rim allowance accounts for a rasterised planar boundary.
+                    // A spherical flank must actually reach the requested cell height.
+                    if program.tools.get(m.slot).is_some_and(|tool| tool.tip == Tip::Ball) {
+                        excused[at] = ball_reaches(m.from, m.to, m.radius, [x, y, -need[at] + MISSED_TOL_MM]);
+                        continue;
+                    }
                     let gap = (x - (m.from[0] + dx * t)).hypot(y - (m.from[1] + dy * t)) - m.radius;
                     if gap <= half_diagonal + sag {
                         excused[at] = true;
@@ -4005,6 +4047,7 @@ fn uncut_scan(
         return (Vec::new(), 0, 0, swept_note);
     }
     // The worst cell of each place, and how many cells of its region are untouched.
+    let mut floor_depths = vec![f64::NEG_INFINITY; places + 1];
     let mut found: Vec<Option<Missed>> = (0..=places).map(|_| None).collect();
     let mut region_short = vec![0usize; region_cells.len()];
     // How far the stock still stands above the design at one cell, mm — the quantity a place is
@@ -4016,6 +4059,9 @@ fn uncut_scan(
             continue;
         }
         let p = place_of[at] as usize;
+        if let Some(z) = target.top.get(at).filter(|z| z.is_finite()) {
+            floor_depths[p] = floor_depths[p].max(-z);
+        }
         let region = region_of[at] as usize;
         if region < region_short.len() {
             region_short[region] += 1;
@@ -4183,12 +4229,7 @@ fn uncut_scan(
         // material's top can miss the refusal that describes it. Trying the floor when the material
         // join names nothing is the same measurement the plan made, read at the depth the plan wrote
         // down (t_44c24d0d).
-        let mut floor_depth = f64::NEG_INFINITY;
-        for at in 0..cells {
-            if place_of[at] == place_of[m.at] && target.top[at].is_finite() {
-                floor_depth = floor_depth.max(-target.top[at]);
-            }
-        }
+        let floor_depth = floor_depths[place_of[m.at] as usize];
         let by_material = declined_at(declined, need[m.at], x, y, cell_mm);
         let declined_pick = match by_material {
             Some(DeclinedPick::Row(_)) => by_material,
@@ -4796,10 +4837,10 @@ pub struct Wafer {
 ///
 /// Only cells one step in from the mouth's own wall are judged, and only by more than `tolerance_mm`
 /// — the map places a wall to a cell, and a wafer thinner than the resolution the two passes were
-/// planned at is not a claim this check can make. Returns the places worst-first and the number of
-/// cells they cover (which can exceed the places listed under `limit`).
+/// planned at is not a claim this check can make. Return every place in thickness order.
+/// Only the caller knows which openings the tooling or the planner declined.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
-pub fn through_wafers(field: &Field, target: &Target, tolerance_mm: f64, limit: usize) -> (Vec<Wafer>, usize) {
+pub fn through_wafers(field: &Field, target: &Target, tolerance_mm: f64) -> (Vec<Wafer>, usize) {
     let Some(ends) = field.end.as_ref() else { return (Vec::new(), 0) };
     let (nx, ny) = (field.nx, field.ny);
     if nx < 3 || ny < 3 {
@@ -4897,7 +4938,6 @@ pub fn through_wafers(field: &Field, target: &Target, tolerance_mm: f64, limit: 
         });
     }
     places.sort_by(|a, b| b.thickness_mm.total_cmp(&a.thickness_mm));
-    places.truncate(limit);
     (places, cells_total)
 }
 
@@ -4983,7 +5023,7 @@ enum VerificationSweep {
 // Decide once for the whole program. A fresh blank has no splits, and a cut
 // can expose a deeper band only if the starting field already had splits.
 fn verification_sweep(program: &Program, start: Option<&Field>) -> VerificationSweep {
-    if start.is_some_and(Field::has_split_bands)
+    if start.is_some_and(|f| f.has_split_bands() || !f.non_disc_intervals.is_empty())
         || program.ops.iter().any(|op| op.tab_height.is_some() || !op.tab_bridges.is_empty())
     {
         VerificationSweep::Full
@@ -5062,13 +5102,111 @@ impl ScanChecks<'_> {
         needed
     }
 
+    /// Clip each non-cutting section independently. The deepest station
+    /// under a shoulder generally differs from both the cutter contact
+    /// and the nearest XY station. A wider leading shoulder meets virgin
+    /// stock until the flute actually reaches this column.
+    fn swept_assembly(
+        &mut self,
+        segment: &Segment,
+        depth: f64,
+        cut_radius: Option<f64>,
+        cy: f64,
+        p: &Projection<f64>,
+        reach_z: f64,
+    ) -> Option<(Enter, Projection<f64>)> {
+        use cam_keepout::SectionShape;
+        let (asm, least) = self.assembly.as_mut()?;
+        let seen = least.get_or_insert(Clearance { shank: None, holder: None, bodies: Vec::new() });
+        let min_z = segment.from[2].min(segment.to[2]);
+        let dz = segment.to[2] - segment.from[2];
+        let mut worst = None;
+        for s in asm.sections() {
+            if s.part == Part::Flute || min_z + s.z0 >= -depth {
+                continue;
+            }
+            let clearance = asm.clearance_of(s.part);
+            let (mut lo, mut hi) = (0_f64, 1_f64);
+            match s.shape {
+                // Nearest XY already covers coaxial discs at constant Z.
+                SectionShape::Disc { .. } if !segment.sloping() => continue,
+                SectionShape::Disc { radius } => {
+                    let radius = radius - clearance;
+                    if radius <= 0. || p.off2 >= radius * radius {
+                        continue;
+                    }
+                    let (mid, half) = segment.chord(p.cx, cy, radius);
+                    lo = lo.max(mid - half);
+                    hi = hi.min(mid + half);
+                }
+                SectionShape::Rect { half, centre } => {
+                    for (i, delta) in [segment.dx, segment.dy].into_iter().enumerate() {
+                        let a = [p.cx, cy][i] - centre[i] - segment.from[i];
+                        let h = half[i] - clearance;
+                        if h <= 0. || (delta == 0. && a.abs() >= h) {
+                            hi = -1.;
+                            break;
+                        }
+                        if delta != 0. {
+                            let (u, v) = ((a - h) / delta, (a + h) / delta);
+                            lo = lo.max(u.min(v));
+                            hi = hi.min(u.max(v));
+                        }
+                    }
+                }
+            }
+            // Before the flute arrives the shoulder sees uncut stock.
+            // On departure it sees the bottom the cutter actually left.
+            // An aggressive descent can catch even that lower column.
+            let (arrival, departure) = if let Some(r) = cut_radius.filter(|r| p.off2 <= r * r) {
+                let (mid, half) = segment.chord(p.cx, cy, r);
+                (mid - half, mid + half)
+            } else {
+                (1., 1.)
+            };
+            for (a, b, surface) in [(lo, hi.min(arrival), -depth), (lo.max(departure), hi, reach_z.min(-depth))] {
+                if a >= b {
+                    continue;
+                }
+                // A level move has no unique deepest station. Use an interior
+                // witness instead of a slab boundary (mere tangency).
+                let t = if dz == 0. { (a + b) * 0.5 } else if dz < 0. { b } else { a };
+                let q = segment.at(p.cx, cy, t);
+                let bottom = q.z + s.z0;
+                // At the boundary the section only touches laterally.
+                // Measure a witness inside the overlap and report the
+                // limiting axial depth, independent of travel direction.
+                if surface <= bottom + GOUGE_TOL_MM {
+                    continue;
+                }
+                let width = if dz == 0. { 0. } else { (b - a).min((surface - bottom - GOUGE_TOL_MM) / dz.abs()) };
+                let inside = segment.at(p.cx, cy, t + dz.signum() * width * 0.5);
+                let offset = [p.cx - inside.px, cy - inside.py];
+                asm.enter_and_update(offset, surface, inside.z, [inside.px, inside.py, inside.z], GOUGE_TOL_MM, seen);
+                let hit = Enter {
+                    into: surface - bottom,
+                    part: s.part,
+                    body: s.body,
+                    above: s.z0,
+                    bottom,
+                    surface,
+                    lateral: -s.gap_at(offset) - clearance,
+                };
+                if worst.as_ref().is_none_or(|(old, _): &(Enter, _)| hit.into > old.into) {
+                    worst = Some((hit, q));
+                }
+            }
+        }
+        worst
+    }
+
     // The shank follows the cutter into its own hole. Outside that disc
     // it can meet the full pre-move column. Keep positive zero in reports.
     #[inline(always)]
-    fn assembly_at(&mut self, depth: f64, r: f64, cy: f64, p: &Projection<f64>) -> Option<Enter> {
+    fn assembly_at(&mut self, depth: f64, cut_radius: Option<f64>, cy: f64, p: &Projection<f64>) -> Option<Enter> {
         let (asm, least) = self.assembly.as_mut()?;
         let surface = if depth == 0.0 { 0.0 } else { -depth };
-        let surface = if p.off2 <= r * r { surface.min(p.z) } else { surface };
+        let surface = if cut_radius.is_some_and(|r| p.off2 <= r * r) { surface.min(p.z) } else { surface };
         let seen = least.get_or_insert(Clearance { shank: None, holder: None, bodies: Vec::new() });
         asm.enter_and_update([p.cx - p.px, cy - p.py], surface, p.z, [p.px, p.py, p.z], GOUGE_TOL_MM, seen)
     }
@@ -5082,7 +5220,7 @@ fn pre_cut_scan<S: Simd>(
     simd: S, field: &Field, segment: &Segment, xs: std::ops::Range<usize>, ys: std::ops::Range<usize>,
     reach: f64, r: f64, half: f64, tip: FieldTip, rapid: bool, check_spindle: bool,
     mut checks: Option<ScanChecks<'_>>,
-    mut visit: impl FnMut(usize, f64, Projection<f64>, f64, Option<Enter>),
+    mut visit: impl FnMut(usize, f64, Projection<f64>, f64, Option<Meeting>),
 ) -> Engagement {
     let [cw, ch] = field.cell_size();
     let left = -field.width / 2.0;
@@ -5091,25 +5229,21 @@ fn pre_cut_scan<S: Simd>(
     let mut flags = Engagement::default();
     let rim2 = (r + half).powi(2);
     let reach2 = reach * reach;
-    // A flank reaches the centre and the engagement rim at different heights.
-    // Keep the original scalar path for fallback and incomplete chunks.
-    let scalar_contact = |at: usize, p: &Projection<f64>, flags: &mut Engagement| {
-        let off = p.off2.sqrt();
-        if !rapid && p.off2 <= rim2 && field.depth[at] < field.end_at(at) {
-            let rim_z = tip.z_at((off - half).max(0.0), p.z);
-            if -field.depth[at] > rim_z + 1e-6 {
-                flags.engaged |= !vertical;
-                flags.entering |= descending && (!vertical || p.off2 <= r * r);
-            }
-            flags.cuts |= check_spindle && -field.depth[at] > rim_z + GOUGE_TOL_MM;
-        }
-        tip.z_at(off, p.z)
-    };
+    // A rapid clears no part of a column, even inside the cutter radius.
+    let cut_radius = (!rapid).then_some(r);
+    let assembly = checks.as_ref().and_then(|c| c.assembly.as_ref());
+    let rapid_assembly = rapid && assembly.is_some();
+    // A diagonal can cross a box away from its closest point to the axis.
+    let sweep_sections = segment.sloping() || (!vertical && assembly.is_some_and(|(asm, _)| {
+        asm.sections().iter().any(|s| matches!(s.shape, cam_keepout::SectionShape::Rect { .. })
+            && segment.from[2].min(segment.to[2]) + s.z0 < 0.)
+    }));
+    let meeting = |hit: Enter, p: &Projection<f64>| Meeting { hit, at: [p.px, p.py, hit.bottom] };
     let n = S::f64s::N;
     for j in ys {
         let cy = -field.height / 2.0 + (j as f64 + 0.5) * ch;
         let mut i = xs.start;
-        if !simd.level().is_fallback() {
+        if !sweep_sections && !rapid_assembly && !simd.level().is_fallback() {
             while i + n <= xs.end {
                 let start = j * field.nx + i;
                 let p = segment.project_chunk(simd, i, left, cw, cy);
@@ -5153,11 +5287,12 @@ fn pre_cut_scan<S: Simd>(
                     }
                     let sample = p.lane(k);
                     let hit = if measure[k] != 0 {
-                        checks.as_mut().and_then(|c| c.assembly_at(depth[k], r, cy, &sample))
+                        checks.as_mut().and_then(|c| c.assembly_at(depth[k], cut_radius, cy, &sample))
                     } else {
                         None
                     };
                     if report[k] != 0 || hit.is_some() {
+                        let hit = hit.map(|e| meeting(e, &sample));
                         visit(start + k, cy, sample, reach_z[k], hit);
                     }
                 }
@@ -5169,8 +5304,57 @@ fn pre_cut_scan<S: Simd>(
             if p.off2 > reach2 {
                 continue;
             }
-            let reach_z = scalar_contact(at, &p, &mut flags);
-            let hit = if rapid { None } else { checks.as_mut().and_then(|c| c.assembly_at(field.depth[at], r, cy, &p)) };
+            let station = if segment.sloping() && let FieldTip::Ball(ball) = tip {
+                segment.ball_station(p.cx, cy, ball.radius)
+            } else {
+                None
+            };
+            let contact = station.as_ref().unwrap_or(&p);
+            let reach_z = tip.z_at(contact.off2.sqrt(), contact.z);
+            let standing = field.depth[at] < field.end_at(at);
+            if !rapid && p.off2 <= rim2 && standing {
+                // Keep the cell rim allowance, but never discard a deeper
+                // swept contact just because it occurs away from nearest XY.
+                let rim_z = tip.z_at((p.off2.sqrt() - half).max(0.0), p.z).min(reach_z);
+                if -field.depth[at] > rim_z + 1e-6 {
+                    flags.engaged |= !vertical;
+                    flags.entering |= descending && (!vertical || p.off2 <= r * r);
+                }
+                flags.cuts |= check_spindle && -field.depth[at] > rim_z + GOUGE_TOL_MM;
+            }
+            let hit = checks.as_mut().and_then(|check| {
+                // Carried stock can have an empty raster centre and surviving
+                // material at its edge. A rapid must clear the highest band.
+                let depth = if rapid {
+                    field.non_disc_intervals.get(&at).into_iter().chain(field.split_bands.get(&at))
+                        .flatten().filter_map(|&(lo, hi)| (lo < hi).then_some(lo))
+                        .chain(standing.then_some(field.depth[at])).reduce(f64::min)?
+                } else {
+                    field.depth[at]
+                };
+                let base = check.assembly_at(depth, cut_radius, cy, &p).map(|e| meeting(e, &p));
+                if sweep_sections && let Some((e, q)) = check.swept_assembly(segment, depth, cut_radius, cy, &p, reach_z)
+                    && base.is_none_or(|m| e.into > m.hit.into)
+                {
+                    return Some(meeting(e, &q));
+                }
+                base
+            });
+            if segment.sloping() {
+                let mut sample = Projection { ..p };
+                if let Some(q) = station {
+                    sample = q;
+                } else if let Some(l) = checks.as_ref().and_then(|c| c.wall_flute)
+                    && p.off2 > r * r && p.off2 <= (r + 2. * half).powi(2) && -field.depth[at] > segment.from[2].min(segment.to[2]) + l
+                {
+                    let (mid, width) = segment.chord(p.cx, cy, r + 2. * half);
+                    sample = segment.at(p.cx, cy, (mid - width.copysign(segment.to[2] - segment.from[2])).clamp(0., 1.));
+                }
+                // Keep nearest-XY membership for the established cell rim.
+                sample.off2 = p.off2;
+                visit(at, cy, sample, reach_z, hit);
+                continue;
+            }
             visit(at, cy, p, reach_z, hit);
         }
     }
@@ -5596,10 +5780,17 @@ fn verify_inner(
         let mut held: Option<Meeting> = None;
         // A lateral cut beside a surviving column carries the unfluted
         // section past its crest even when every individual step is shallow.
+        let wall_cut = program.ops.get(m.op).is_some_and(|op| match op.kind.as_str() {
+            "parallel" | "pencil" | "rough3d" | "waterline" => true,
+            "pocket" | "adaptive" | "contour" | "rest" | "bore" => dz <= 1e-6,
+            _ => false,
+        });
         let wall_flute = flute.filter(|&l| {
-            !m.rapid && !vertical && dz <= 1e-6 && from[2].min(to[2]) < -l
+            wall_cut
+                && !m.rapid
+                && !vertical
+                && from[2].min(to[2]) < -l
                 && tool.is_some_and(|t| r - t.shank_radius + 1e-9 < cam_core::ops::SHANK_CLEARANCE_MM)
-                && program.ops.get(m.op).is_some_and(|o| matches!(o.kind.as_str(), "pocket" | "adaptive" | "contour" | "rest" | "bore"))
         });
         let reach = if wall_flute.is_some() { reach.max(r + cell_mm) } else { reach };
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
@@ -5625,13 +5816,23 @@ fn verify_inner(
             retracting,
             cover2,
             wall_flute,
-            assembly: assemblies.get(m.slot).zip(least.get_mut(m.slot)),
+            // Most rapids carry every non-cutting section above the blank.
+            // Only a lower move needs the full stock-column scan.
+            assembly: assemblies.get(m.slot).filter(|asm| {
+                !m.rapid || asm.sections().iter().any(|s| s.part != Part::Flute && from[2].min(to[2]) + s.z0 < 0.)
+            }).zip(least.get_mut(m.slot)),
         };
         let Engagement { cuts, engaged, entering } = dispatch!(level, simd => pre_cut_scan(
             simd, &field, &segment, i0..i1, j0..j1, reach, r, half, tip, m.rapid, spindle_words.is_some(), Some(checks),
             #[inline(always)]
             |at, cy, p, reach_z, hit| {
                 let Projection { cx, px, py, z, off2 } = p;
+                if let Some(contact) = hit {
+                    let worst = if contact.hit.part == Part::Holder { &mut held } else { &mut crash };
+                    if worst.as_ref().is_none_or(|w: &Meeting| contact.hit.into > w.hit.into) {
+                        *worst = Some(contact);
+                    }
+                }
                 if m.rapid {
                     // **A lift straight up is not a rapid into material.** The post writes exactly
                     // this move at every operation boundary (`program.rs:457`); a move that only
@@ -5728,12 +5929,6 @@ fn verify_inner(
                         && !climbs
                     {
                         keep(&mut tab, top - reach_z, [px, py, z], top);
-                    }
-                }
-                if let Some(e) = hit {
-                    let worst = if e.part == Part::Holder { &mut held } else { &mut crash };
-                    if worst.as_ref().is_none_or(|w: &Meeting| e.into > w.hit.into) {
-                        *worst = Some(Meeting { hit: e, at: [px, py, e.bottom] });
                     }
                 }
             },
@@ -6055,7 +6250,7 @@ fn verify_inner(
     // stock still stands anywhere the design says it must not, once the whole program has run. It
     // is the last question because it is a question about the finished stock, not about a move.
     let (missed, missed_cells, missed_places, swept) = match target {
-        Some(target) if uncut => missed_reading(level, target, &field, stock[2], program, declined, limit),
+        Some(target) if uncut => missed_reading(level, target, &field, stock[2], program, declined),
         _ => (Vec::new(), 0, 0, None),
     };
     for hits in clamps.into_values() {

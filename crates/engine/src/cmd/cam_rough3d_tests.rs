@@ -284,3 +284,50 @@ fn wave17_rough3d_controls_round_trip_and_verify_on_live_stock() {
         assert_eq!(check["checked"][key], 0, "{key}");
     }
 }
+
+#[test]
+fn wave18_automatic_relief_roughing_and_steep_finish() {
+    let mut s = relief();
+    job(&mut s);
+    run(
+        &mut s,
+        "cam.tools.set",
+        json!({"tools": [
+            {"number": 1, "kind": "flat", "diameter": 3.175, "shank": 3.175, "flute_length": 12.,
+             "overall_length": 40., "rpm": 12000., "feed": 620., "plunge": 160., "stepdown": 1., "stepover": 0.5},
+            {"number": 5, "kind": "ball", "diameter": 2., "shank": 3.175, "flute_length": 12.,
+             "overall_length": 40., "rpm": 12000., "feed": 500., "plunge": 160., "stepdown": 0.3, "stepover": 0.25}
+        ]}),
+    );
+    let plan = run(&mut s, "cam.plan", json!({"setup":0}));
+    let ops = plan["ops"].as_array().unwrap();
+    let kinds: Vec<_> = ops.iter().map(|op| op["kind"].as_str().unwrap()).collect();
+    for kind in ["rough3d", "waterline", "parallel"] {
+        assert!(kinds.contains(&kind), "{kinds:?} {}", plan["warnings"]);
+    }
+    run(&mut s, "cam.plan.accept", json!({}));
+    let job = run(&mut s, "cam.job", json!({}));
+    let row = job["job"]["operations"].as_array().unwrap().iter().find(|r| r["kind"] == "rough3d" || r["op"] == "rough3d").unwrap();
+    assert_eq!(row["step_up_mm"], 0.5);
+    assert_eq!(row["rest_3d"], true);
+}
+
+#[test]
+fn wave18_short_flute_cannot_enter_uncleared_relief() {
+    let mut s = relief();
+    job(&mut s);
+    run(
+        &mut s,
+        "cam.tools.set",
+        json!({"tools": [
+            {"number": 5, "kind": "ball", "diameter": 2., "shank": 3.175, "flute_length": 2.,
+             "overall_length": 40., "rpm": 12000., "feed": 500., "plunge": 160., "stepdown": 0.3, "stepover": 0.25}
+        ]}),
+    );
+    // The target is deep enough, but there is still a blank around the
+    // dome. An unlimited reach would drive the unfluted shaft into it.
+    run(&mut s, "cam.toolpath.add", json!({"op":"parallel", "tool":5, "depth":8., "rest_3d":true}));
+    let view = run(&mut s, "cam.job", json!({}));
+    let bottom = view["job"]["operations"][0]["min_z"].as_f64().unwrap();
+    assert!((-2.0..-0.5).contains(&bottom), "lowest tip {bottom}");
+}

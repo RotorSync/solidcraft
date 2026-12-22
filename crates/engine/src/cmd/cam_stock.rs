@@ -29,6 +29,7 @@
 
 use cam_core::geom::P2;
 use cam_core::region::Region;
+use cam_core::surface::HeightMap;
 
 use crate::cmd::cam_field::{Field, NonDiscIntervals};
 use rustc_hash::FxHashMap;
@@ -2801,6 +2802,49 @@ impl StockModel {
         -self.depth_at(x, y)
     }
 
+    /// Carry the highest standing column touching each target cell's interior.
+    /// A centre sample alone can turn a narrow overlap into a false air entry.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
+    pub(super) fn surface_map(&self, target: &HeightMap) -> HeightMap {
+        let field = &self.field;
+        if field.nx == 0 || field.ny == 0 {
+            return target.sampled_like(|_| 0.0); // Unknown stock starts at the blank top.
+        }
+        let (nx, ny) = target.size();
+        let bounds = target.bounds();
+        let pitch = target.pitch();
+        // Half-open index ranges. Use integer ratios on coincident grids so
+        // rounding at a shared boundary cannot grow a wall by a whole cell.
+        let overlaps = |min: f64, step: f64, n: usize, width: f64, count: usize| {
+            let aligned = min == -width / 2. && step == width / n as f64;
+            let edge = |i: usize| (min + i as f64 * step + width / 2.) * count as f64 / width;
+            (0..n).map(|i| {
+                if aligned {
+                    i * count / n..((i + 1) * count).div_ceil(n)
+                } else {
+                    (edge(i).floor() as usize).min(count)..(edge(i + 1).ceil() as usize).min(count)
+                }
+            }).collect::<Vec<_>>()
+        };
+        let xs = overlaps(bounds.min.x, pitch.x, nx, field.width, field.nx);
+        let ys = overlaps(bounds.min.y, pitch.y, ny, field.height, field.ny);
+        let mut top = Vec::with_capacity(nx * ny);
+        for rows in ys {
+            for cols in &xs {
+                let mut z = f64::NEG_INFINITY;
+                for j in rows.clone() {
+                    for i in cols.clone() {
+                        // Partial columns can still stand above a raster
+                        // cell marked empty, including on carried stock.
+                        self.for_each_non_disc_cell_interval(j * field.nx + i, |lo, _| z = z.max(-lo));
+                    }
+                }
+                top.push(z);
+            }
+        }
+        HeightMap::from_rows(bounds, nx, ny, top)
+    }
+
     /// The **highest** surface over a region, mm in the stock frame: the material a cut into that
     /// region starts from, and therefore the worst case for its flute reach. A region with no
     /// cells inside it reads the blank's top, which is the conservative answer.
@@ -4026,6 +4070,29 @@ impl StockModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave18_stock_resampling_keeps_overlapping_edge_cells() {
+        let mut field = Field::at_cell([2., 2., 5.], 0.5);
+        field.depth.fill(4.);
+        field.depth[0] = 0.; // [-1, -0.5] on both axes.
+        field.depth[15] = 5.; // Through cut.
+        field.material[12] = 0;
+        field.non_disc_intervals.insert(12, vec![(1., 2.)]);
+        let stock = StockModel::from_field(field);
+        let bounds = cam_core::geom::Bounds::new(P2::new(-1., -1.), P2::new(1., 1.));
+        let grid = HeightMap::from_rows(bounds, 13, 13, vec![0.; 169]);
+        let p = grid.cell_centre(3, 3);
+        assert_eq!(stock.surface_at(p.x, p.y), -4.);
+        let live = stock.surface_map(&grid);
+        assert_eq!(live.cell_top(3, 3), 0.); // Only a corner overlaps.
+        assert_eq!(live.cell_top(4, 3), -4.);
+        assert_eq!(live.cell_top(12, 12), f64::NEG_INFINITY);
+        assert_eq!(live.cell_top(0, 12), -1.); // Surviving partial column.
+        let aligned = stock.surface_map(&HeightMap::from_rows(bounds, 4, 4, vec![0.; 16]));
+        assert_eq!(aligned.cell_top(0, 1), -4.);
+        assert_eq!(aligned.cell_top(0, 0), 0.);
+    }
 
     #[test]
     fn wave14_arc_and_tab_ramp_geometry_and_slower_corner_feed_survive() {

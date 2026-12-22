@@ -4198,3 +4198,274 @@ mod wave10_tests {
         assert_eq!(counts(&before), counts(&after));
     }
 }
+
+#[test]
+fn wave18_swept_ball_needs_depth_at_the_flank() {
+    use super::ball_reaches;
+    let a = [0., 0., -2.];
+    let b = [10., 0., -2.];
+    assert!(!ball_reaches(a, b, 1., [5., 0.4, -1.95]));
+    assert!(ball_reaches(a, b, 1., [5., 0.3, -1.95]));
+    assert!(!ball_reaches(a, [10., 0., -5.], 1., [1., 0., -4.]));
+    assert!(ball_reaches(a, [0., 0., -5.], 1., [0., 0.9, -4.]));
+}
+
+#[test]
+fn wave18_limit_does_not_hide_warnings_or_failures() {
+    let (target, _) = Target::build(&plate_with_grooves(&[(-9., -7.8, 2.8), (2., 10., 1.)]), STOCK, 0.2).unwrap();
+    let program = Program { moves: Vec::new(), ops: one_op(1., 2.), tools: vec![tool(Some(25.))], spindle: None };
+    let full = verify(&program, STOCK, 0.2, Some(&target), 100);
+    assert!(full.warnings > 0 && full.failures > 0);
+    for limit in [0, 1] {
+        let short = verify(&program, STOCK, 0.2, Some(&target), limit);
+        assert_eq!((short.failures, short.warnings, short.missed_places), (full.failures, full.warnings, 2));
+        assert_eq!(short.more + short.findings.len(), full.findings.len());
+    }
+}
+
+#[test]
+fn wave18_ball_does_not_clear_a_flat_bottomed_slot() {
+    let (target, _) = Target::build(&plate_with_grooves(&[(-3.175, 3.175, 2.)]), STOCK, 0.2).unwrap();
+    let sweep = |tip| {
+        let program = Program {
+            moves: vec![move_of(0, [0., -10., -2.], [0., 10., -2.], false, 3.175)],
+            ops: one_op(2., 1.),
+            tools: vec![ToolDims { tip, ..tool(Some(25.)) }],
+            spindle: None,
+        };
+        verify(&program, STOCK, 0.2, Some(&target), 1).missed_cells
+    };
+    assert_eq!(sweep(Tip::Flat), 0);
+    // At this pitch only six columns under the ball get within 0.05
+    // mm of the floor. The rest must survive the swept-rim check.
+    assert!(sweep(Tip::Ball) > 1_000);
+}
+
+#[test]
+fn wave18_sloping_ball_and_stepped_shank_sweep_the_full_chord() {
+    let from = [0., 0., -1.];
+    let to = [2., 0., -3.];
+    for (a, b) in [(from, to), (to, from)] {
+        let segment = Segment { from: a, to: b, dx: b[0] - a[0], dy: 0., len2: 4., vertical: false };
+        let ball = Ball::new(1.).unwrap();
+        let q = segment.ball_station(1., 0., 1.).unwrap();
+        let z = q.z + ball.rise(q.off2.sqrt());
+        assert!((z + 1. + 2_f64.sqrt()).abs() < 1e-10, "{z}");
+        let mut stock = Field::at_cell([5., 1., 5.], 0.2);
+        stock.sweep(a, b, 1., FieldTip::Ball(ball));
+        let cell = stock.ny / 2 * stock.nx + stock.nx / 2 + 5;
+        assert!((stock.depth[cell] + z).abs() < 1e-9, "{}", stock.depth[cell]);
+        let p = segment.project(1., 0.6);
+        let asm = ToolAssembly::plain(0.5, 1., Some(2.4), Some(4.), 1.5);
+        let mut seen = None;
+        let tabs = HashMap::new();
+        let mut checks = ScanChecks {
+            target: None,
+            intended: None,
+            aligned: true,
+            tabs: &tabs,
+            climbs: false,
+            retracting: false,
+            cover2: 0.16,
+            wall_flute: None,
+            assembly: Some((&asm, &mut seen)),
+        };
+        assert!(checks.assembly_at(0., Some(0.5), 0.6, &p).is_none());
+        let (hit, q) = checks.swept_assembly(&segment, 0., Some(0.5), 0.6, &p, p.z).unwrap();
+        assert_eq!(hit.part, Part::Shank);
+        assert!((hit.into - 0.4).abs() < 1e-10 && (q.px - 1.8).abs() < 1e-10);
+
+        let holder = ToolAssembly::plain(0.5, 0.5, Some(1.8), Some(2.4), 1.);
+        let mut holder_seen = None;
+        checks.assembly = Some((&holder, &mut holder_seen));
+        let (hit, _) = checks.swept_assembly(&segment, 0., Some(0.5), 0.6, &p, p.z).unwrap();
+        assert_eq!(hit.part, Part::Holder);
+        assert!((hit.into - 0.4).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn wave18_sloping_ball_detects_stopped_spindle_at_swept_depth() {
+    let size = [5., 1., 5.];
+    let mut field = Field::at_cell(size, 0.2);
+    field.depth.fill(5.);
+    // At (1, 0) nearest XY gives -2, but the swept ball reaches -1 - sqrt(2).
+    field.depth[2 * field.nx + 17] = 2.2;
+    let from = [0., 0., -1.];
+    let to = [2., 0., -3.];
+    let segment = Segment { from, to, dx: 2., dy: 0., len2: 4., vertical: false };
+    let program = Program {
+        moves: vec![move_of(0, from, to, false, 1.)],
+        ops: one_op(3., 1.),
+        tools: vec![ToolDims { tip: Tip::Ball, radius: 1., shank_radius: 1., ..tool(Some(12.)) }],
+        spindle: Some(vec![]),
+    };
+    let tip = sweep_tip(program.tools.first());
+    let level = Level::new();
+    let flags = dispatch!(level, simd => pre_cut_scan(
+        simd, &field, &segment, 0..field.nx, 0..field.ny, 1.1, 1., 0.1, tip, false, true, None,
+        |_, _, _, _, _| {}
+    ));
+    assert!(flags.engaged && flags.entering && flags.cuts);
+    let report = verify_on_from(&program, size, 0.2, None, 50, &Bench::default(), false, Some(&field));
+    assert_eq!(findings_of(&report, "spindle").len(), 1, "{:?}", report.findings);
+}
+
+#[test]
+fn wave18_rapid_checks_shank_and_holder_against_standing_stock() {
+    let size = [5., 3., 5.];
+    let mut field = Field::at_cell(size, 0.2);
+    field.depth.fill(5.);
+    // (1, 0.6) misses the cutter. On the slope the shoulder clears at
+    // nearest XY but penetrates the column by 0.4 mm before departure.
+    field.depth[10 * field.nx + 17] = 0.;
+    for (part, shank_radius, flute, length, holder_radius) in [
+        (Part::Shank, 1., 2.4, 4., 1.5),
+        (Part::Holder, 0.5, 1.8, 2.4, 1.),
+    ] {
+        for (start, end) in [(-1., -3.), (-2.8, -2.8)] {
+            let program = Program {
+                moves: vec![move_of(0, [0., 0., start], [2., 0., end], true, 0.5)],
+                ops: one_op(3., 0.5),
+                tools: vec![ToolDims {
+                    radius: 0.5, shank_radius, overall_length: Some(length), holder_radius, ..tool(Some(flute))
+                }],
+                spindle: None,
+            };
+            let report = verify_on_from(&program, size, 0.2, None, 50, &Bench::default(), false, Some(&field));
+            let hits = findings_of(&report, "collision");
+            assert_eq!(hits.len(), 1, "{:?}", report.findings);
+            assert_eq!(hits[0].part, Some(part));
+            assert_eq!(hits[0].severity, "failure");
+            assert!((hits[0].into - 0.4).abs() < 1e-9, "{:?}", hits[0]);
+        }
+    }
+}
+
+#[test]
+fn wave18_level_diagonal_sweeps_rectangular_boss_beyond_nearest_xy() {
+    let size = [65., 65., 40.];
+    let mut field = Field::at_cell(size, 1.);
+    field.depth.fill(40.);
+    field.depth[32 * field.nx + 32] = 0.; // Only the origin stands.
+    let mut cutter = tool(Some(8.));
+    cutter.overall_length = Some(10.);
+    cutter.holder = crate::machine::profile("carvera_c1").unwrap().spindle.holder;
+    // Boss bottom = -33.64 + 10 + 22.64 = -1. Closest XY is (-22, -11),
+    // outside the boss. The last part enters its 20.78 x 20.89 half-extents.
+    let from = [-24., -7., -33.64];
+    for rapid in [false, true] {
+        for (to, count) in [([-21., -13., -33.64], 0), ([-20., -15., -33.64], 1)] {
+            let program = Program {
+                moves: vec![move_of(0, from, to, rapid, cutter.radius)],
+                ops: one_op(1., 1.),
+                tools: vec![cutter.clone()],
+                spindle: None,
+            };
+            let report = verify_on_from(&program, size, 1., None, 50, &Bench::default(), false, Some(&field));
+            let hits = findings_of(&report, "collision");
+            assert_eq!(hits.len(), count, "{:?}", report.findings);
+            if let Some(hit) = hits.first() {
+                assert!(hit.why.contains("cartridge boss"));
+                assert_eq!(hit.severity, "failure");
+                assert!((hit.into - 1.).abs() < 1e-9);
+                assert!(hit.at[0].abs() < 20.78 && hit.at[1].abs() < 20.89);
+            }
+        }
+    }
+}
+
+#[test]
+fn wave18_rapid_checks_partial_column_on_carried_stock() {
+    let size = [5., 3., 5.];
+    let mut field = Field::at_cell(size, 0.2);
+    field.depth.fill(5.);
+    let ends = vec![5.; field.depth.len()];
+    field = field.with_ends(ends);
+    let at = 10 * field.nx + 17; // (1, 0.6) is outside the cutter but inside the shank.
+    assert_eq!(field.depth[at], field.end_at(at));
+    for (start, end) in [(-1., -3.), (-2.8, -2.8)] {
+        let program = Program {
+            moves: vec![move_of(0, [0., 0., start], [2., 0., end], true, 0.5)],
+            ops: one_op(3., 0.5),
+            tools: vec![ToolDims { radius: 0.5, shank_radius: 1., ..tool(Some(2.4)) }],
+            spindle: None,
+        };
+        for (spans, count) in [(vec![], 0), (vec![(0.15, 0.8), (2., 3.)], 1)] {
+            field.non_disc_intervals.insert(at, spans);
+            let report = verify_on_from(&program, size, 0.2, None, 50, &Bench::default(), false, Some(&field));
+            let hits = findings_of(&report, "collision");
+            assert_eq!(hits.len(), count, "{:?}", report.findings);
+            if let Some(hit) = hits.first() {
+                assert_eq!(hit.part, Some(Part::Shank));
+                assert_eq!(hit.severity, "failure");
+                assert!((hit.into - 0.25).abs() < 1e-9, "{hit:?}");
+            }
+        }
+    }
+    // A preceding cut over the carried partial band must advance non_disc_intervals so a
+    // subsequent rapid over the cleared top band does not falsely collide.
+    field.non_disc_intervals.insert(at, vec![(0.15, 0.8), (2., 3.)]);
+    let cleared = Program {
+        moves: vec![
+            move_of(0, [0.5, 0.6, -1.0], [1.5, 0.6, -1.0], false, 0.5),
+            move_of(0, [0., 0., -2.8], [2., 0., -2.8], true, 0.5),
+        ],
+        ops: one_op(3., 0.5),
+        tools: vec![ToolDims { radius: 0.5, shank_radius: 1., ..tool(Some(2.4)) }],
+        spindle: None,
+    };
+    let report = verify_on_from(&cleared, size, 0.2, None, 50, &Bench::default(), false, Some(&field));
+    assert!(findings_of(&report, "collision").is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn wave18_wafer_limit_preserves_thinner_failure_and_all_counts() {
+    let program = Program { moves: vec![], ops: vec![], tools: vec![], spindle: None };
+    let size = [8., 6., 4.];
+    let (mut target, _) = Target::build(&plate(-4., -3., 4., 3., 0., -4.), size, 0.25).unwrap();
+    target.top.fill(f64::NEG_INFINITY);
+    target.bottom.fill(f64::INFINITY);
+    let stock = Field::at_cell(size, 0.25);
+    let mut ends = vec![0.; stock.depth.len()];
+    // A thick narrow sliver precedes two thinner, millable openings.
+    ends[3 * stock.nx + 3] = 2.;
+    for j in 6..14 {
+        ends[j * stock.nx + 7..j * stock.nx + 15].fill(0.6);
+        ends[j * stock.nx + 19..j * stock.nx + 27].fill(0.2);
+    }
+    let (places, cells) = through_wafers(&stock.with_ends(ends), &target, 0.1);
+    assert_eq!((places.len(), cells), (3, 129));
+    assert_eq!(places[0].thickness_mm, 2.);
+    let wafer = |into, severity| Finding {
+        kind: "wafer",
+        severity,
+        op: usize::MAX,
+        op_name: None,
+        mover: 0,
+        at: [0.; 3],
+        into,
+        obstacle: None,
+        fixture: None,
+        part: None,
+        line: 0,
+        why: String::new(),
+        fix: String::new(),
+    };
+    for limit in [1, 2, 10] {
+        let mut report = verify(&program, [8., 6., 4.], 0.25, None, limit);
+        let findings = places
+            .iter()
+            .map(|w| {
+                let width = w.bounds[2] - w.bounds[0];
+                wafer(w.thickness_mm, if width < 1. { "warning" } else { "failure" })
+            })
+            .collect();
+        report.splice_wafers(findings, limit);
+        assert_eq!((report.failures, report.warnings), (2, 1));
+        assert_eq!(report.findings.len(), limit.min(3));
+        assert_eq!(report.findings[0].severity, "failure");
+        assert_eq!(report.findings[0].into, 0.6);
+        assert!(report.accounted());
+    }
+}

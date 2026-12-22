@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """Rotating real-world CAM regression harness for SolidCraft.
 
-Rotates across 11 distinct production geometries stored in `--models-dir`:
+Rotates across 12 distinct production geometries stored in `--models-dir`:
   1. pw10-plug         — 4th-axis rotary CPVC plug (verify OK, 0 failures, clean export no-force)
   2. cover-lid         — flat plate with 6 orbited countersinks, pockets, tabs, auto-deburr
   3. main-lid          — 987-face multi-level lid with auto-deburr across multiple levels
   4. adapter-ring      — large Ø195 mm circular ring with pre-outline interior auto-deburr (verify OK)
-  5. facemill_dolfa_10 — 87,658-tri STL (mesh.reduce -> convert -> CAM, zero redundant air-cut pockets)
+  5. facemill_dolfa_10 — sculpted aluminum STL (45k triangles, roughing, steep and shallow finishing)
   6. board-bracket     — 2 mm aluminum bracket (exact CAD residual attachment proof, verify OK, deburr)
   7. bearing-cap       — aluminum bearing cap (partial CAD collapse proof, verify OK, deburr)
   8. strip-nest        — multi-pocket CPVC fixture (fast attachment, verify OK, deburr)
   9. head-nest         — 20-op stepped fixture (boss-chord deburr fix across 3 levels, verify OK)
  10. floating-housing  — CPVC housing (refuses unsafe 29.3 mm straight-shank cut on 12 mm flutes, verify OK)
  11. spindle           — aluminum spindle (aggregated plate-hole clamp advisories, verify OK, deburr)
+ 12. hh-hts-05          — two-sided bracket with setup and readback checks
 
 Usage:
   python3 scripts/cam_real_model_regression.py                  # rotate: run next 1 model
@@ -187,6 +188,7 @@ def assert_no_safety_failures(name: str, verify: dict) -> dict:
         "clr": checked["clearance_cells"],
         "fixtures": checked["fixture_moves"],
         "obs": checked["obstacle_moves"],
+        "below_table": checked["below_table_moves"],
     }
 
 
@@ -265,6 +267,20 @@ def run_flat_case(
     info = assert_no_safety_failures(name, ver)
     if require_ok and (ver.get("verdict") != "OK" or ver.get("failures", 1) != 0):
         raise AssertionError(f"{name}: expected verdict=OK with 0 failures, got {info}")
+    if name == "facemill_dolfa_10":
+        kinds = [(op["kind"], op["tool"]) for op in ops]
+        required = [("rough3d", 1), ("rough3d", 2), ("waterline", 5), ("parallel", 5)]
+        if not all(pair in kinds for pair in required):
+            raise AssertionError(f"{name}: missing required 3D passes in {kinds}")
+        if [pair for pair in kinds if pair in required] != required:
+            raise AssertionError(f"{name}: finishing before bulk removal in {kinds}")
+        if any(op.get("estimated") or not op.get("passes") for op in ops if op["kind"] in {"rough3d", "waterline", "parallel"}):
+            raise AssertionError(f"{name}: missing measured 3D paths")
+        info.update(kinds=kinds, t5_seconds=sum(op["est_seconds"] for op in ops if op["tool"] == 5),
+                    moves=ver["checked"]["moves"])
+        if (info["missed_cells"] > 50_000 or dt > 90 or info["verify_ms"] > 20_000
+                or info["t5_seconds"] > 12_000):
+            raise AssertionError(f"{name}: excessive residual or runtime ({dt:.2f}s): {info}")
     if max_clamp_warnings is not None:
         clamps = sum(1 for f in ver.get("findings", []) if f.get("kind") == "clamp")
         if clamps > max_clamp_warnings:
@@ -383,6 +399,7 @@ def run_model(name: str, cli: str, models_dir: pathlib.Path, timeout: int) -> di
             },
             timeout=timeout,
             expect_deburr_min=1,
+            require_ok=True,
             check_countersink_depth_gt=5.0,
         )
     if name == "main-lid":
@@ -397,6 +414,7 @@ def run_model(name: str, cli: str, models_dir: pathlib.Path, timeout: int) -> di
             {"machine": "carvera_c1", "material": "cpvc", "stock": [165.0, 165.0, 26.0], "tools": TOOLS},
             timeout=timeout,
             expect_deburr_min=1,
+            require_ok=True,
         )
     if name == "adapter-ring":
         return run_flat_case(
@@ -425,7 +443,8 @@ def run_model(name: str, cli: str, models_dir: pathlib.Path, timeout: int) -> di
             ],
             {"machine": "carvera_c1", "material": "aluminum_6061", "stock": [190.0, 110.0, 38.0], "tools": TOOLS},
             timeout=timeout,
-            max_ops=5,
+            max_ops=7,
+            require_ok=True,
         )
     extra_specs = {
         "board-bracket": ("board-bracket.step", "aluminum_6061", dict(expect_deburr_min=1, require_ok=True)),

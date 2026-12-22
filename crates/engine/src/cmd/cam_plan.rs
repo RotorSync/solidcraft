@@ -950,64 +950,181 @@ pub(crate) fn sloped_residual(
     [(h, 0.), (0., h)].into_iter().any(|(dx, dy)| {
         let a = (z - part.at(x - dx, y - dy)) / h;
         let b = (part.at(x + dx, y + dy) - z) / h;
-        a * b > 0. && a.abs().min(b.abs()) > 0.005 && a.abs().max(b.abs()) < 2.
+        a * b > 0. && a.abs().min(b.abs()) > 0.005 && a.abs().max(b.abs()) < 12.
     })
 }
 
 fn surface_rest(
-    s: &Session, job: &CamJob, part: &cam_verify::Target, stock: &StockModel, count: usize, cmd: &'static str,
-) -> Option<PlanOp> {
-    let ball = job.tools.iter().filter(|t| t.tool.kind == cam_core::ToolType::Ball)
-        .min_by(|a, b| a.tool.diameter.total_cmp(&b.tool.diameter))?;
-    let limit = ball.tool.flute_length.min(job.stock.size[2]);
+    s: &Session,
+    job: &CamJob,
+    part: &cam_verify::Target,
+    stock: &mut StockModel,
+    ops: &mut Vec<PlanOp>,
+    warnings: &mut Vec<String>,
+    body: Option<&solidcraft_doc::ModelBody>,
+    cmd: &'static str,
+) {
+    use cam_core::ToolType;
+    let Some(ball) = job.tools.iter().filter(|t| t.tool.kind == ToolType::Ball).min_by(|a, b| a.tool.diameter.total_cmp(&b.tool.diameter))
+    else {
+        return;
+    };
     let tolerance = crate::cmd::cam_coverage::RESIDUAL_TOL_MM;
-    let bounds = job.stock.xy_bounds();
     let h = part.cell_mm;
-    if !h.is_finite() || h <= 0. || bounds.width() * bounds.height() / (h * h) > 4_000_000. {
-        return None;
+    if !h.is_finite() || h <= 0. || job.stock.size[0] * job.stock.size[1] / (h * h) > cam_core::surface::HeightMap::MAX_CELLS as f64 {
+        return;
     }
-    let mut samples = 0usize;
+    let map = part.height_map();
+    let (nx, ny) = map.size();
+    let mut count = 0;
+    let mut deep = 0;
+    let mut steep = 0;
     let mut depth = 0.0_f64;
-    for j in 0..(bounds.height() / h).round() as usize {
-        let y = bounds.min.y + (j as f64 + 0.5) * h;
-        for i in 0..(bounds.width() / h).round() as usize {
-            let x = bounds.min.x + (i as f64 + 0.5) * h;
-            if sloped_residual(part, stock, x, y, limit, tolerance) {
-                samples += 1;
-                depth = depth.max(-part.at(x, y));
+    for j in 0..ny {
+        for i in 0..nx {
+            let p = map.cell_centre(i, j);
+            let z = part.at(p.x, p.y);
+            if sloped_residual(part, stock, p.x, p.y, job.stock.size[2], tolerance) {
+                count += 1;
+                depth = depth.max(-z);
+                deep += usize::from(stock.surface_at(p.x, p.y) - z > ball.tool.diameter);
+                steep +=
+                    usize::from(stock.surface_at(p.x, p.y) - z > ball.tool.radius() && map.slope_at(p.x, p.y).is_some_and(|g| g > 1.19));
             }
         }
     }
-    let area = samples as f64 * h * h;
-    // Isolated edge pixels do not justify loading a ball mill.
+    let area = f64::from(count) * h * h;
     if area < 8. * ball.tool.diameter.powi(2) || depth < MIN_CUT_MM {
-        return None;
+        return;
     }
-    let spec = CamOperation {
-        id: format!("plan-{}-parallel", count + 1),
-        tool: Some(ball.number),
-        depth: Some((depth + h).min(limit)),
-        rest_3d: true,
-        residual_tolerance_mm: Some(tolerance),
-        parallel_mode: Some("one_way_climb".into()),
-        ..planned_op("parallel")
-    };
-    let measured = measure_on(s, job, &spec, Some(stock), 0, cmd);
-    if std::env::var_os("CAM_DEBUG_STOCK").is_some() {
-        eprintln!("surface rest: {area:.2} mm2 depth {depth:.3} result {:?}", measured.as_ref().map(|m| m.motion.len()));
+    let broad = deep as f64 * h * h > 16. * ball.tool.diameter.powi(2);
+    let mut passes = Vec::new();
+    if broad {
+        let mut flats: Vec<_> = job.tools.iter().filter(|t| t.tool.kind == ToolType::Flat).collect();
+        flats.sort_by(|a, b| b.tool.diameter.total_cmp(&a.tool.diameter));
+        flats.dedup_by(|a, b| a.tool.diameter == b.tool.diameter && a.tool.flute_length == b.tool.flute_length);
+        passes.extend(flats.into_iter().map(|t| ("rough3d", t)));
     }
-    let m = measured.ok()?;
-    if m.motion.is_empty() || state_of(job, &spec) != "proposed" {
-        return None;
+    // A narrow rim on a shallow bevel belongs to edge finishing. A
+    // waterline needs a wall, not the handful of steep pixels where
+    // a planar countersink meets its bore.
+    let wall_area = steep as f64 * h * h;
+    if wall_area > ball.tool.diameter.powi(2) && (broad || wall_area > 8. * ball.tool.diameter.powi(2) && wall_area > 0.25 * area) {
+        passes.push(("waterline", ball));
     }
-    Some(PlanOp {
-        spec, target: Target::Surface, alternatives: Vec::new(), state: "proposed",
-        surface: 0., tool_source: "plan", tool_name: ball.name.clone(), tool_diameter: ball.tool.diameter,
-        rpm: m.settings.rpm.unwrap_or_default(), feed: m.settings.feed, plunge: m.settings.plunge,
-        stepdown: m.settings.stepdown, stepover: m.settings.stepover, est_seconds: m.seconds,
-        passes: m.levels, holes: Vec::new(), area, advisory: Some(format!("{area:.1} mm² of remaining sloped surface")),
-        estimated: false, stage: "single", leave: 0., finishes: None, coverage: None, winner: None, motion: m.motion,
-    })
+    passes.push(("parallel", ball));
+    if broad {
+        passes.push(("pencil", ball));
+    }
+    // A rejected cutter must not use up either roughing slot.
+    let mut roughers = 0;
+    for (kind, tool) in passes {
+        if broad && kind != "rough3d" && roughers == 0 {
+            warnings.push(format!(
+                "3D finishing withheld for T{}: deep residual stock requires rough3d, but no rougher produced a usable cut",
+                ball.number
+            ));
+            break;
+        }
+        if kind == "rough3d" && roughers >= 2 {
+            continue;
+        }
+        let mut spec = CamOperation {
+            id: format!("plan-{}-{kind}", ops.len() + 1),
+            tool: Some(tool.number),
+            after: ops.last().map(|prev| prev.spec.id.clone()),
+            depth: Some(depth),
+            rest_3d: true,
+            residual_tolerance_mm: Some(tolerance),
+            parallel_mode: (kind == "parallel").then(|| if broad { "compensated_bidirectional" } else { "one_way_climb" }.into()),
+            ..planned_op(kind)
+        };
+        if kind == "waterline" {
+            // Bound the vertical cusp on an 80 degree wall. The normal
+            // scallop is multiplied by 1/cos(theta) when measured in Z.
+            let angle = 80_f64.to_radians();
+            let cusp = (0.04 * angle.cos()).min(tool.tool.radius());
+            let pitch = 2. * angle.sin() * (cusp * (tool.tool.diameter - cusp)).sqrt();
+            spec.cut.stepdown = Some(tool.settings.stepdown.min(tool.settings.stepover).min(pitch));
+        }
+        if kind == "rough3d" {
+            spec.raster = true;
+            spec.cut.stepdown = Some(tool.settings.stepdown);
+            spec.cut.stepover = Some(tool.settings.stepover);
+            spec.cut.stock_to_leave = Some(0.1);
+            spec.step_up_mm = Some(tool.settings.stepdown * 0.5);
+        }
+        if kind == "pencil" {
+            let mut residual = 0;
+            for j in 1..ny - 1 {
+                for i in 1..nx - 1 {
+                    let p = map.cell_centre(i, j);
+                    let (i, j) = (i as isize, j as isize);
+                    let z = map.cell_top(i, j);
+                    if z.is_finite()
+                        && stock.surface_at(p.x, p.y) > z + tolerance
+                        && map.cell_top(i - 1, j) + map.cell_top(i + 1, j) + map.cell_top(i, j - 1) + map.cell_top(i, j + 1) - 4. * z
+                            > tolerance
+                        && map.slope_at(p.x, p.y).is_some_and(|g| g < 1.19)
+                    {
+                        residual += 1;
+                    }
+                }
+            }
+            if f64::from(residual) * h * h < tool.tool.diameter.powi(2) {
+                continue;
+            }
+            spec.ignore_below = Some(tolerance);
+        }
+        let measured = measure_on(s, job, &spec, Some(stock), 0, cmd);
+        if std::env::var_os("CAM_DEBUG_STOCK").is_some() {
+            eprintln!(
+                "surface rest {kind}: {area:.2} mm2 depth {depth:.3} result {:?}",
+                measured.as_ref().map(|m| (m.motion.len(), m.seconds))
+            );
+        }
+        let m = match measured {
+            Ok(m) => m,
+            Err(err) => {
+                warnings.push(format!("{} refused for T{}: {err}", spec.id, tool.number));
+                continue;
+            }
+        };
+        if m.motion.is_empty() || state_of(job, &spec) != "proposed" {
+            continue;
+        }
+        if kind == "rough3d" {
+            roughers += 1;
+        }
+        let row = PlanOp {
+            spec,
+            target: Target::Surface,
+            alternatives: Vec::new(),
+            state: "proposed",
+            surface: 0.,
+            tool_source: "plan",
+            tool_name: tool.name.clone(),
+            tool_diameter: tool.tool.diameter,
+            rpm: m.settings.rpm.unwrap_or_default(),
+            feed: m.settings.feed,
+            plunge: m.settings.plunge,
+            stepdown: m.settings.stepdown,
+            stepover: m.settings.stepover,
+            est_seconds: m.seconds,
+            passes: m.levels,
+            holes: Vec::new(),
+            area,
+            advisory: Some(format!("{area:.1} mm² of remaining sloped surface")),
+            estimated: false,
+            stage: "single",
+            leave: 0.,
+            finishes: None,
+            coverage: None,
+            winner: None,
+            motion: m.motion,
+        };
+        push_op(ops, stock, job, body, row);
+    }
 }
 
 /// Add one row to the plan and take its material off the stock model, in that order: the row was
@@ -7634,11 +7751,11 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
     // surplus where the design is void, or names the place it cannot take (t_8c6a7260).
     reconcile_open_columns(job, site, &mut stock, &mut ops, &mut skipped, &mut warnings, part_body, before);
 
-    if site == 0 && !job.is_rotary() && !ops.is_empty()
+    if site == 0
+        && !job.is_rotary()
         && let Some(target) = part_map.as_ref()
-        && let Some(row) = surface_rest(s, job, target, &stock, ops.len(), cmd)
     {
-        push_op(&mut ops, &mut stock, job, part_body, row);
+        surface_rest(s, job, target, &mut stock, &mut ops, &mut warnings, part_body, cmd);
     }
 
     plan_stage(s, cmd, "the part's outline", ops.len())?;
@@ -13026,7 +13143,7 @@ impl PlanOp {
                     "cleared to the wall in one pass".to_string()
                 }
             ),
-            Target::Surface => format!("{tool} follows sloped material left above the part with a localized ball-nose raster"),
+            Target::Surface => format!("{tool} cuts remaining stock with a {} pass", self.spec.op),
             Target::Engrave { loops, .. } if loops.is_empty() => self.advisory.clone().unwrap_or_default(),
             Target::Engrave { loops, area, width, depth } => format!(
                 "loop {} is a modelled groove — {:.3} mm across at the surface, {:.1} mm² of it — so no mill in the rack \
@@ -16903,6 +17020,39 @@ mod cam_wave3 {
         s.execute("solid.box", &json!({"length":40, "width":20, "height":8, "body_name":"Block"})).unwrap();
         s.selection = vec![crate::Sel::Body { name: "Block".into() }];
         s
+    }
+
+    #[test]
+    fn wave18_no_bulk_rougher_withholds_automatic_ball_finishing() {
+        // Present a broad sloping residual to the selector. Measuring the
+        // proposed rougher on the solid block must decline (no legal lane).
+        let mut s = block();
+        let size = [40., 20., 8.];
+        let triangles = [[[-20., -10., -3.], [20., -10., -7.], [20., 10., -7.]], [[-20., -10., -3.], [20., 10., -7.], [-20., 10., -3.]]];
+        let (target, _) = cam_verify::Target::build(&triangles, size, 0.2).unwrap();
+        let ball = json!({"number":5,"kind":"ball","diameter":2.,"shank":3.175,"flute_length":12.,
+            "overall_length":40.,"rpm":12000.,"feed":500.,"plunge":160.,"stepdown":0.3,"stepover":0.25});
+        let flat = json!({"number":1,"kind":"flat","diameter":3.175,"flute_length":12.,
+            "overall_length":40.,"rpm":12000.,"feed":620.,"plunge":160.,"stepdown":1.,"stepover":0.5});
+        s.execute(
+            "cam.job.create",
+            &json!({"material":"aluminum_6061","stock":size,"face_allowance":0.,
+            "part_offset":[0.,0.,0.],"tools":[flat,ball]}),
+        )
+        .unwrap();
+        for with_flat in [true, false] {
+            if !with_flat {
+                s.execute("cam.tools.set", &json!({"tools":[ball]})).unwrap();
+            }
+            let mut ops = Vec::new();
+            let mut warnings = Vec::new();
+            surface_rest(&s, s.cam.as_ref().unwrap(), &target, &mut StockModel::blank(size), &mut ops, &mut warnings, None, "cam.plan");
+            assert!(ops.is_empty());
+            assert!(warnings.iter().any(|w| w.contains("3D finishing withheld")), "{warnings:?}");
+            if with_flat {
+                assert!(warnings.iter().any(|w| w.contains("rough3d refused")), "{warnings:?}");
+            }
+        }
     }
 
     // The two 0.18 mm inward detours are invisible on the 0.5 mm grid.
