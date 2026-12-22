@@ -84,6 +84,8 @@ pub(super) fn gcode_export(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Some(raw) => setup_choice(Some(raw), job.setup.setup_count(), CMD)?,
     };
+    // Naming the sole rotary placement still exports the entire job.
+    let setup = if rotary_job && job.setup.setup_count() == 1 { None } else { setup };
     let setups: Vec<u8> = match setup {
         Some(s) => vec![s],
         None => (0..job.setup.setup_count()).map(|i| u8::try_from(i).unwrap_or(u8::MAX)).collect(),
@@ -168,6 +170,7 @@ pub(super) fn gcode_export(s: &mut Session, p: &Value) -> Result<Value> {
     let check_limit = if accepted_records.iter().any(|a| a.setup == judged_setup) { MAX_LIMIT } else { DEFAULT_LIMIT };
     let mut check = run_verify(s, check_cell, None, check_limit, setup, air.unwrap_or(0.0))?;
     let forced = q.force.unwrap_or(false);
+
     // **Acknowledged versus unacknowledged.** A failure the job's own record names, at that place
     // and that depth, is a decision already made: it does not stop the post, and it does not make
     // the post forced. Everything else still stops it — and an acceptance never covers its
@@ -267,6 +270,10 @@ pub(super) fn gcode_export(s: &mut Session, p: &Value) -> Result<Value> {
              and onto the setup sheet.",
         );
         return Err(bad(CMD, said));
+    }
+    if rotary_job && setup.is_none() && air.is_none() && !forced && !check.access.part_complete {
+        return Err(bad(CMD, format!("Rotary part coverage is incomplete: {} outstanding places. {}",
+            check.checked.missed_material_places, check.unknown.join(", "))));
     }
     // The one record of what the check said, for the reply, the header comment and the sheet. A
     // program that passed carries it too: an advisory the operator may want to read is not

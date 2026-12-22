@@ -2119,8 +2119,20 @@ fn plan_key(q: &CamPlanParams) -> String {
 }
 
 /// The job's own fingerprint: what makes a cached plan stale.
-fn job_fingerprint(s: &Session) -> String {
-    s.cam.as_ref().map(|j| serde_json::to_string(&(&j.setup, j.machine.spindle.holder_compliance_um_per_n)).unwrap_or_default()).unwrap_or_default()
+pub(crate) fn job_fingerprint(s: &Session) -> String {
+    s.cam.as_ref().map(|j| {
+        let base = serde_json::to_string(&(&j.setup, j.machine.spindle.holder_compliance_um_per_n)).unwrap_or_default();
+        if !j.is_rotary() { return base; }
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        for op in &j.operations {
+            op.id.hash(&mut hash);
+            for segment in &op.segments {
+                format!("{segment:?}").hash(&mut hash);
+            }
+        }
+        format!("{base}:{}:{}:{}", s.revision, s.doc_writes, hash.finish())
+    }).unwrap_or_default()
 }
 
 /// **Why this row cannot carry an allowance**, in the operator's own terms.
@@ -3086,7 +3098,7 @@ fn plan_accept(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if let Some(staged) = plan.coordinated {
         if q.ids.as_ref().is_some_and(|ids| !ids.is_empty()) {
-            return Err(bad(CMD, "accept both sides together or plan with scope setup"));
+            return Err(bad(CMD, if staged.is_rotary() { "accept all indices together or plan with scope setup" } else { "accept both sides together or plan with scope setup" }));
         }
         let accepted = plan.ops.iter().filter(|o| o.state == "proposed").map(|o| o.spec.id.clone()).collect();
         let machine = crate::cmd::machine::active(s)?;
@@ -3987,7 +3999,7 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
     if access.flip_required && site == 0 {
         warnings.push("Side B is required. Keep the frame attached and registered until the reverse features are cut.".into());
     }
-    if pass.ops.is_empty() && !(access.flip_required && site == 0 && pass.skipped.is_empty()) {
+    if pass.ops.is_empty() && !(job.is_rotary() && q.scope.as_deref() == Some("part")) && !(access.flip_required && site == 0 && pass.skipped.is_empty()) {
         let why = if pass.skipped.is_empty() {
             "there is nothing on this face to cut".to_string()
         } else {
@@ -4011,11 +4023,7 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
     // by after each row, and whether that is enough to survive the rows after it. Run in the final
     // order, against the same model every row was measured on, with the release cut's tabs credited
     // where the program will leave them.
-    let defaults = crate::cmd::cam_hold::Limits::default();
-    let limits = crate::cmd::cam_hold::Limits {
-        min_bridge_mm: q.hold.as_ref().and_then(|h| h.min_bridge_mm).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(defaults.min_bridge_mm),
-        min_area_mm2: q.hold.as_ref().and_then(|h| h.min_area_mm2).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(defaults.min_area_mm2),
-    };
+    let limits = hold_limits(q);
     let hold_target = part_under(s, job, site, None, cmd);
     let hold = hold_pass(s, planned_job, setup_body.as_ref(), hold_target.as_ref(), site, &pass.ops, limits, &mut warnings, cmd).unwrap_or_else(|| {
         crate::schema::cam_plan::CamPlanHoldView {
@@ -4251,7 +4259,7 @@ fn mitigate_finishes(
 fn can_spring(job: &CamJob, op: &PlanOp) -> bool {
     let spec = &op.spec;
     matches!(op.target, Target::Outline { tabs: Some(_), .. })
-        && release_policy(job, spec.setup) == ReleasePolicy::Final
+        && matches!(release_policy(job, spec.setup), ReleasePolicy::Final | ReleasePolicy::RotaryTabbedRelease)
         && spec.side.as_deref() == Some("outside")
         && spec.corner_relief && spec.smart_seam && spec.corner_feed
         && spec.cut.stock_to_leave.is_none() && spec.after.is_none()
@@ -4416,7 +4424,13 @@ fn hold_pass(
             }
             *before = after;
         }
-        let reading = crate::cmd::cam_hold::read(&stock, &footprint, HOLD_CELL_MM, limits);
+        // Keep the native 0.5 mm columns across a rotary tab. Sampling
+        // every other column can turn a two-sided bridge into a single
+        // 1 mm pixel or miss a severing kerf between those samples.
+        let pitch = if job.is_rotary() && release_policy(job, site) == ReleasePolicy::RotaryTabbedRelease {
+            stock.cell_mm()
+        } else { HOLD_CELL_MM };
+        let reading = crate::cmd::cam_hold::read_for_job(job, &stock, &footprint, pitch, limits);
         if std::env::var_os("SC_HOLD_DEBUG").is_some() {
             let (nx, ny) = stock.grid();
             let cut = (0..nx * ny).filter(|k| stock.band(*k).1 - stock.band(*k).0 <= 0.02).count();
@@ -4454,7 +4468,7 @@ fn hold_pass(
     // R10-P1-05: When every cached row is already `present` or `declined`, evaluate the actual
     // terminal stock instead of synthesizing an affirmative `"held"` verdict from an empty loop!
     if rows.is_empty() {
-        let reading = crate::cmd::cam_hold::read(&stock, &footprint, HOLD_CELL_MM, limits);
+        let reading = crate::cmd::cam_hold::read_for_job(job, &stock, &footprint, HOLD_CELL_MM, limits);
         let held = reading.held(limits);
         let terminal_is_intentional_release = ops
             .iter()
@@ -5739,6 +5753,12 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
         && let Some(rows) = plate::rows(s, job, site, part, &mut stock, q, cmd)?
     {
         return Ok(Attempt { ops: rows, skipped, levels, wants, warnings, stock_size, stock_from, base_stock, held_stock });
+    }
+    if q.scope.as_deref() == Some("part") && release_policy(job, site) == ReleasePolicy::RotaryTabbedRelease {
+        // Re-entry on the original face is for release only. Its pockets
+        // and bores belong to the earlier slots.
+        return finish_attempt(s, q, job, site, cmd, part_body, surface, part_map, stock,
+        Attempt { ops, skipped, levels, wants, warnings, stock_size, stock_from, base_stock, held_stock });
     }
     plan_stage(s, cmd, "the facing pass", ops.len())?;
     // --- 1. the facing pass -------------------------------------------------
@@ -7758,8 +7778,73 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
         surface_rest(s, job, target, &mut stock, &mut ops, &mut warnings, part_body, cmd);
     }
 
+    finish_attempt(s, q, job, site, cmd, part_body, surface, part_map, stock,
+        Attempt { ops, skipped, levels, wants, warnings, stock_size, stock_from, base_stock, held_stock })
+}
+
+fn hold_limits(q: &CamPlanParams) -> crate::cmd::cam_hold::Limits {
+    let defaults = crate::cmd::cam_hold::Limits::default();
+    crate::cmd::cam_hold::Limits {
+        min_bridge_mm: q.hold.as_ref().and_then(|h| h.min_bridge_mm).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(defaults.min_bridge_mm),
+        min_area_mm2: q.hold.as_ref().and_then(|h| h.min_area_mm2).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(defaults.min_area_mm2),
+    }
+}
+
+/// Project the complete presented CAD body. A staircase from a height
+/// field breaks the boundary-to-path correspondence at tab transitions.
+fn rotary_profile(body: &solidcraft_doc::ModelBody, job: &CamJob, cmd: &'static str) -> Result<ReleaseLoop> {
+    let mesh = body.body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.001))?;
+    let mut patches = Vec::new();
+    for tri in &mesh.triangles {
+        let [a,b,c] = mesh.tri(tri).ok_or_else(|| bad(cmd, "broken triangle in rotary profile"))?;
+        if (b.x-a.x)*(c.y-a.y) - (b.y-a.y)*(c.x-a.x) <= 1e-12 { continue; }
+        let ring = [a,b,c].map(|p| P2::new(p.x-job.frame.centre.x, p.y-job.frame.centre.y));
+        patches.push(Region::new(vec![ring.to_vec()]));
+    }
+    // Balanced union keeps the work local, including overhanging faces.
+    while patches.len() > 1 {
+        patches = patches.chunks(2).map(|pair| match pair {
+            [a,b] => a.union_unsimplified(b).map_err(|e| bad(cmd, e.to_string())),
+            [a] => Ok(a.clone()),
+            _ => Err(bad(cmd, "empty rotary silhouette")),
+        }).collect::<Result<Vec<_>>>()?;
+    }
+    let outline = patches.pop().ok_or_else(|| bad(cmd, "missing rotary silhouette"))?;
+    let ring = outermost_ring(&outline).ok_or_else(|| bad(cmd, "cannot resolve rotary silhouette"))?;
+    let area = Region::new(vec![ring.clone()]).area().abs();
+    Ok(ReleaseLoop { ordinal: 0, ring, area, truth: None })
+}
+
+/// Position the default bridge by arc length at the chuck end, independent of the ring seam.
+fn chuck_tab_start(ring: &[P2]) -> f64 {
+    let mut best = f64::INFINITY;
+    let (mut centre, mut arc) = (0., 0.);
+    for (a,b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+        let length = (b.x-a.x).hypot(b.y-a.y);
+        let t = if (b.y-a.y).abs() > 1e-9 { (-a.y/(b.y-a.y)).clamp(0.,1.) } else { 0.5 };
+        let score = a.x + t*(b.x-a.x) + 0.1*(a.y+t*(b.y-a.y)).abs();
+        if score < best {
+            best = score;
+            centre = arc + t*length;
+        }
+        arc += length;
+    }
+    360. * centre / arc.max(1e-9)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_attempt(
+    s: &Session, q: &CamPlanParams, job: &CamJob, site: u8, cmd: &'static str,
+    part_body: Option<&solidcraft_doc::ModelBody>, surface: Option<PartSurface>,
+    part_map: Option<cam_verify::Target>, mut stock: StockModel, attempt: Attempt,
+) -> Result<Attempt> {
+    let Attempt { mut ops, mut skipped, levels, wants, mut warnings, stock_size, stock_from, base_stock, held_stock } = attempt;
+    let loops = &job.loops;
+    let carried = stock.carried();
+    let before = char::from(b'a' + site.saturating_sub(1).min(25));
+    let with_alternatives = q.alternatives.unwrap_or(true);
+    let rotary_release = q.scope.as_deref() == Some("part") && release_policy(job, site) == ReleasePolicy::RotaryTabbedRelease;
     plan_stage(s, cmd, "the part's outline", ops.len())?;
-    // --- the part's outline: released, not withheld --------------------------
     //
     // Releasing the part is the one operation every job needs, and a planner that only *names* it
     // never finishes a part. It is proposed with defaults the operator can edit — a 0.2 mm skin
@@ -7774,16 +7859,26 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
         // 200 gouges ([`release_loop`], t_c0d77203). The choices are the face's loop when it holds
         // the whole part and the part's silhouette when it does not; either way the row walks
         // `ring`, and `ordinal: 0` says the ring is not one of the model's loops.
-        let silhouette = part_map.as_ref().and_then(|part| part_silhouette(job, part));
-        let slack = part_map.as_ref().map_or(0.5, |p| 2.0 * p.cell_mm.max(1e-3) + 0.05);
-        let cell = part_map.as_ref().map_or(0.0, |p| p.cell_mm.max(1e-3));
-        let release = release_loop(loops, outline, silhouette.as_ref(), slack, cell);
+        let release = if rotary_release {
+            Some(rotary_profile(part_body.ok_or_else(|| bad(cmd, "missing rotary part"))?, job, cmd)?)
+        } else {
+            let silhouette = part_map.as_ref().and_then(|part| part_silhouette(job, part));
+            let slack = part_map.as_ref().map_or(0.5, |p| 2.0 * p.cell_mm.max(1e-3) + 0.05);
+            let cell = part_map.as_ref().map_or(0.0, |p| p.cell_mm.max(1e-3));
+            release_loop(loops, outline, silhouette.as_ref(), slack, cell)
+        };
         if let Some(release) = release {
             let ordinal = release.ordinal;
             let area = release.area;
             let ring = release.ring;
             let truth = release.truth;
-            let stock_bottom = (job.stock.size[2] - job.setup.stock.part_offset[2]).max(0.0);
+            let stock_bottom = if rotary_release {
+                let bounds = part_body.and_then(|body| body.body.exact_bounds().ok())
+                    .ok_or_else(|| bad(cmd, "cannot establish the rotary profile depth"))?;
+                (job.frame.top - bounds.min.z + 0.1).min(job.stock_envelope()[2])
+            } else {
+                (job.stock.size[2] - job.setup.stock.part_offset[2]).max(0.0)
+            };
             // The floor this cut has to reach is the **shallowest part surface anywhere in the cutter's
             // swath**, not the blank's floor. On the E13g lid the part steps down just outside
             // loop 1: a cut to the blank's floor at 25.8 mm runs 16 mm below the part and
@@ -7821,9 +7916,14 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
             // tabs 1.5 mm high — and the row says those are the plan's numbers rather than the
             // operator's. Tabs are carried on the operation (`CamOperation::tabs`), so the job
             // keeps them when the row is accepted and the program posts them without hand-editing.
-            let skin_mm = q.outline.as_ref().and_then(|o| o.skin_mm).unwrap_or(OUTLINE_SKIN_MM);
+            let skin_mm = q.outline.as_ref().and_then(|o| o.skin_mm).unwrap_or(if rotary_release { 0. } else { OUTLINE_SKIN_MM });
             let (count, width, height) = match q.outline.as_ref().and_then(|o| o.tabs.as_ref()) {
                 Some(t) => (t.count, t.width, t.height),
+                None if rotary_release => {
+                    let thickness = part_body.and_then(|b| b.body.exact_bounds().ok())
+                        .map_or(0., |b| b.max.z - b.min.z);
+                    (1, OUTLINE_TABS.1, (0.75 * thickness).min(floor_depth - skin_mm))
+                }
                 None => OUTLINE_TABS,
             };
             // A tab measured from the blank bottom can land entirely in
@@ -7841,7 +7941,8 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                 count,
                 width,
                 height,
-                start_deg: q.outline.as_ref().and_then(|o| o.tabs.as_ref()).and_then(|t| t.start_deg).unwrap_or(0.0),
+                start_deg: q.outline.as_ref().and_then(|o| o.tabs.as_ref()).and_then(|t| t.start_deg)
+                    .unwrap_or_else(|| if rotary_release { chuck_tab_start(&ring) } else { 0. }),
             });
             let mut sampled = (floor_depth - skin_mm).max(0.0);
             // **On a non-final setup (a flip follows), never part the piece out or undercut the
@@ -7883,23 +7984,19 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
             // would sever the part from the chuck stub; furthermore, if earlier facing already
             // cleared down to `sampled`, cutting an outline contour at `sampled` is 100% pure air.
             let outline_top = stock.highest_surface_in(&Region::new(vec![ring.clone()]));
-            let skip_outline = job.is_rotary() || (has_later_setup && (ordinal != 0 || stock_bottom <= 2.0 + 1e-6)) || sampled <= (-outline_top) + MIN_CUT_MM;
+            let skip_outline = (job.is_rotary() && !rotary_release) || (has_later_setup && (ordinal != 0 || stock_bottom <= 2.0 + 1e-6)) || sampled <= (-outline_top) + MIN_CUT_MM;
             if !skip_outline {
             let probe = CamOperation {
                 id: format!("plan-{}-contour", ops.len() + 1),
                 side: Some("outside".to_string()),
                 region: Some(CamRegion {
                     loops: if ordinal == 0 { Vec::new() } else { vec![ordinal] },
-                    // **The release ring is named, not copied.** `ordinal == 0` means the row walks
-                    // the part's silhouette, a ring traced from the very cells `cam.verify` judges:
-                    // persisting several hundred traced corners would freeze the ring against later
-                    // edits to the design, and hand a caller a polygon it could never add back (the
-                    // ring stands *off* the machined face, so a polygon spelled out is refused for
-                    // reaching past that face's material). The word `silhouette` re-traces it.
-                    polygon: Vec::new(),
-                    sketch: None,
-                    column: false,
-                    silhouette: ordinal == 0,
+                        // A flat silhouette is retraced. The rotary polygon
+                        // keeps the exact boundary used to position the tabs.
+                        polygon: if rotary_release { ring.iter().map(|p| [p.x,p.y]).collect() } else { Vec::new() },
+                        sketch: None,
+                        column: false,
+                        silhouette: ordinal == 0 && !rotary_release,
                 }),
                 depth: Some(sampled),
                 tabs: tabs.clone(),
@@ -7977,6 +8074,17 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                 // than offered and refused at acceptance time.
                 match measure_on(s, job, &spec, Some(&stock), site, cmd) {
                     Ok(m) => {
+                        if rotary_release {
+                            let part = part_map.as_ref().ok_or_else(|| bad(cmd, "no rotary contact map"))?;
+                            let mut after = stock.clone();
+                            after.cut_operation(&m.motion, tool.tool.radius(), super::cam_field::Tip::of(&tool.tool));
+                            let limits = hold_limits(q);
+                            let hold = super::cam_hold::read_for_job(job, &after, &|x,y| part.at(x,y).is_finite(), after.cell_mm(), limits);
+                            if !hold.held(limits) {
+                                refusals.push(format!("T{}: {}", tool.number, hold.words));
+                                continue;
+                            }
+                        }
                         let depth = spec.depth.unwrap_or(sampled);
                         let step = cap.map(|c| OutlineStep {
                             at: c.at,
@@ -8005,7 +8113,7 @@ fn attempt(s: &Session, q: &CamPlanParams, job: &CamJob, setup_body: Option<&sol
                     // check. The *material* under this loop is this setup's own block (A's cuts are
                     // on the far side of it); the rows above already state what A left where it
                     // reaches this face.
-                    let carried_note = if carried {
+                    let carried_note = if rotary_release { "; depth from the rotary swing datum".into() } else if carried {
                         format!(
                             "; every depth here is measured from the face the flip leaves on top (z = 0.00 mm, the face that lay on the plate), not from the block setup {before} cut on the other side"
                         )
@@ -10269,6 +10377,7 @@ fn level_finish_row(
                     nothing_left_in_stock = true;
                     break;
                 }
+
                 chosen = Some((tool, m, after_region));
                 break;
             }
@@ -10929,12 +11038,23 @@ fn blank_levels(
     // plane height, so descending Z gives increasing absolute depth.
     floors.sort_by(|a, b| b.z.total_cmp(&a.z).then(a.index.cmp(&b.index)));
     let links = crate::cmd::cam::plan::StepLinks::new(body, &job.frame);
-    let groups = floor_groups(&floors, body, &job.frame, surface, &links);
+    let mut groups = floor_groups(&floors, body, &job.frame, surface, &links);
     let faced = ops.iter().rev().find(|o| o.spec.op == "face" && o.spec.setup == site)
         .and_then(|o| o.spec.skim.map(|skim| o.surface - skim));
-    for group in &groups {
+    for group in &mut groups {
         let face = &floors[group.anchor];
         let (index, z) = (face.index, face.z);
+        // A stepped union subtracts every inner loop, even a bore which
+        // opens below the anchor. On a perforated floor that excludes the
+        // disc from the webs between holes. Use the native face resolver
+        // (which checks each mouth for standing islands) and leave deeper
+        // floors to their own rows. Never separate coplanar peers.
+        let perforated = job.is_rotary() && group.members.len() > 1 && group.peers.is_empty()
+            && face.region.loops().len() > 1
+            && level_region(face, surface, Some((body, job))).area().abs() > face.region.area().abs() + 1e-3;
+        if perforated {
+            group.members.clear();
+        }
         if group.members.is_empty() && mouth_floors.contains(&index) {
             ledger.push(PlanLevel {
                 face: index,
@@ -11099,7 +11219,13 @@ fn blank_levels(
             }
             got
         };
-        for tool in flat_mills_widest_first(job) {
+        let mut mills = flat_mills_widest_first(job);
+        if perforated {
+            // Prefer a disc that fits on the floor itself before borrowing
+            // room from a neighbouring step. Still measure every candidate.
+            mills.sort_by_key(|tool| tool.tool.radius() > inner + super::cam_field::DEFAULT_CELL_MM);
+        }
+        for tool in mills {
             let radius = tool.tool.diameter / 2.0;
             let (inner, area_here) = if tool.tool.diameter > 2.0 * inner + 1e-9 {
                 match if stepped { None } else { room_of(radius, &mut rooms) } {
@@ -11891,7 +12017,15 @@ fn level_holes(
             face: Some(face.index as u64),
             tool: Some(key.0),
             depth: Some(first.depth),
-            hole_diameter: Some((first.hole.diameter * 1000.0).round() / 1000.0),
+            // The opposite index can leave different depths within a single
+            // diameter group. Name only the bores assigned to this row.
+            hole_diameter: (!job.is_rotary()).then(|| (first.hole.diameter * 1000.0).round() / 1000.0),
+            holes: if job.is_rotary() {
+                group.iter().map(|w| solidcraft_doc::cam::CamHolePoint {
+                    at: [w.hole.centre.x, w.hole.centre.y],
+                    diameter: w.hole.diameter,
+                }).collect()
+            } else { Vec::new() },
             // The row joins *this* setup's program: a level of a carried setup is a face of the
             // turned-over body, and a row written as side A's would be posted on the wrong side.
             setup: site,
@@ -18334,11 +18468,27 @@ struct PlanningContext {
 
 impl PlanningContext {
     fn stage(&mut self, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> {
-        let plan = build(&mut self.session, q, cmd)?;
+        let mut plan = build(&mut self.session, q, cmd)?;
         if plan.ops.iter().any(|o| o.state == "proposed") {
             self.session.cam_plan = Some(plan.clone());
             plan_accept(&mut self.session, &json!({}))?;
             let staged = self.session.cam.as_ref().ok_or_else(|| bad(cmd, "missing staged job"))?;
+            // Settlement can discard a derived floor whose sweep gouges a
+            // neighbouring wall. Carry only executable rows into the next
+            // index. The final coverage pass must prove the floor is done.
+            if staged.is_rotary() && let Some(settled) = &self.session.cam_plan {
+                for row in settled.ops.iter().filter(|o| o.state == "declined") {
+                    let id = &row.spec.id;
+                    plan.warnings.push(format!("{id} declined by gouge settlement"));
+                    plan.ops.retain(|o| &o.spec.id != id);
+                    plan.order.before.retain(|v| v != id);
+                    plan.order.after.retain(|v| v != id);
+                    plan.hold.rows.retain(|r| &r.operation != id);
+                    for level in &mut plan.levels {
+                        if level.operation.as_ref() == Some(id) { level.state = "declined"; }
+                    }
+                }
+            }
             for op in plan.ops.iter().filter(|o| o.state == "proposed") {
                 if !staged.operations.iter().any(|o| o.id == op.spec.id) {
                     return Err(bad(cmd, format!("{} was declined during staging; correct the cut before planning the next side", op.spec.id)));
@@ -18347,6 +18497,79 @@ impl PlanningContext {
         }
         Ok(plan)
     }
+}
+
+fn coordinated_rotary(s: &Session, q: &CamPlanParams, job: CamJob, cmd: &'static str) -> Result<Plan> {
+    if q.flip.is_some() || q.face.is_some() {
+        return Err(bad(cmd, "rotary part planning selects the presented face at each configured angle"));
+    }
+    if !job.setup.operations.is_empty() {
+        return Err(bad(cmd, "plan individual indices to extend an existing rotary job, or start with an empty job"));
+    }
+    let count = job.setup.setup_count();
+    let last = u8::try_from(count - 1).map_err(|_| bad(cmd, "too many rotary indices"))?;
+    let mut ctx = PlanningContext { session: s.scratch() };
+    ctx.session.cam = Some(job);
+    write_setup(&mut ctx.session);
+    let mut result: Option<Plan> = None;
+    for site in 0..=last {
+        let mut request = q.clone();
+        request.setup = Some(site);
+        let next = ctx.stage(&request, cmd)?;
+        if next.hold.status == "not modelled" {
+            return Err(bad(cmd, format!("cannot certify workholding for rotary setup {}", site + 1)));
+        }
+        let current = ctx.session.cam.as_ref().ok_or_else(|| bad(cmd, "missing rotary job"))?;
+        let angle = current.setup.index_of(usize::from(site));
+        if release_policy(current, site) == ReleasePolicy::RotaryTabbedRelease
+            && !next.ops.iter().any(|row| row.spec.op == "contour" && row.spec.tabs.is_some())
+        {
+            return Err(bad(cmd, format!("A{angle} needs a safe tabbed profile: {:?}", next.skipped.iter().map(|r| &r.why).collect::<Vec<_>>())));
+        }
+        if let Some(plan) = result.as_mut() {
+            plan.stock_from.push_str(&format!(" A{angle}: {}", next.stock_from));
+            plan.order.before.extend(next.order.before);
+            plan.order.after.extend(next.order.after);
+            plan.order.moved |= next.order.moved;
+            plan.order.words.push_str(&format!(" A{angle}: {}", next.order.words));
+            plan.hold.rows.extend(next.hold.rows);
+            plan.loading.extend(next.loading);
+            plan.ops.extend(next.ops);
+            plan.levels.extend(next.levels);
+            plan.skipped.extend(next.skipped);
+            plan.warnings.extend(next.warnings);
+        } else {
+            result = Some(next);
+        }
+    }
+    let mut plan = result.ok_or_else(|| bad(cmd, "no rotary indices"))?;
+    if let Some(weak) = plan.hold.rows.iter().find(|row| !row.held) {
+        return Err(bad(cmd, format!("{} leaves insufficient rotary support: {}", weak.operation, weak.words)));
+    }
+    if let Some(weak) = plan.hold.rows.iter().min_by(|a,b| a.bridge_mm.total_cmp(&b.bridge_mm)) {
+        plan.hold.words = format!("All indexed passes retain the work. The narrowest bridge is {:.2} mm after {}.",
+            weak.bridge_mm, weak.operation);
+    }
+    let staged = ctx.session.cam.as_ref().ok_or_else(|| bad(cmd, "missing rotary job"))?;
+    let default = super::cam_field::DEFAULT_CELL_MM;
+    let wanted = staged.finest_surface_cell().unwrap_or(default).min(default);
+    let (cell, _) = super::cam::fit_field_cell(wanted, staged.stock_envelope());
+    let check = super::cam::run_verify(&ctx.session, cell, None, 200, None, 0.)?;
+    if check.failures > 0 || !check.access.part_complete {
+        return Err(bad(cmd, format!("Rotary part: {}. {}. {}", check.verdict, check.unknown.join(", "),
+            check.findings.iter().filter(|f| f.severity == "failure" || f.kind == "missed_material")
+                .take(6).map(|f| format!("{:?} {}", f.at, f.why)).collect::<Vec<_>>().join(" "))));
+    }
+    let staged = ctx.session.cam.take().ok_or_else(|| bad(cmd, "missing staged rotary job"))?;
+    let changes = |ids: &[String]| sequence::tool_changes(ids.iter().filter_map(|id| staged.placement.get(id).map(|p| p.tool)));
+    plan.order.changes_before = changes(&plan.order.before);
+    plan.order.changes_after = changes(&plan.order.after);
+    plan.key = plan_key(q);
+    plan.job = job_fingerprint(s);
+    plan.access = check.access;
+    plan.prefix = None;
+    plan.coordinated = Some(Box::new(staged));
+    Ok(plan)
 }
 
 fn coordinated(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> {
@@ -18366,7 +18589,7 @@ fn coordinated(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<
     }
     let mut job = s.cam.clone().ok_or_else(|| bad(cmd, "create a CAM job first"))?;
     if job.is_rotary() {
-        return Err(bad(cmd, "scope part requires a flat job; plan rotary indices individually"));
+        return coordinated_rotary(s, q, job, cmd);
     }
     let report = super::cam_access::report(s, &job, &job.setup.operations, false);
     if mode == "never" && report.flip_required {
@@ -18416,9 +18639,17 @@ fn coordinated(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<
 #[derive(PartialEq, Eq)]
 enum ReleasePolicy {
     RetainForNextSetup,
+    RotaryRetain,
+    RotaryTabbedRelease,
     Final,
 }
 
 fn release_policy(job: &CamJob, site: u8) -> ReleasePolicy {
-    if !job.is_rotary() && usize::from(site) + 1 < job.setup.setup_count() { ReleasePolicy::RetainForNextSetup } else { ReleasePolicy::Final }
+    if job.is_rotary() {
+        let i = usize::from(site);
+        return if i > 0 && i + 1 == job.setup.setup_count()
+            && (job.setup.index_of(i) - job.setup.index_of(0)).rem_euclid(360.) == 0.
+        { ReleasePolicy::RotaryTabbedRelease } else { ReleasePolicy::RotaryRetain };
+    }
+    if usize::from(site) + 1 < job.setup.setup_count() { ReleasePolicy::RetainForNextSetup } else { ReleasePolicy::Final }
 }

@@ -184,6 +184,10 @@ pub(crate) fn body_for_setup(s: &Session, job: &CamJob, setup: u8, cmd: &'static
         }
         return crate::cmd::cam_flip::flipped_body(s, job, cmd);
     }
+    rotary_body_at(s, job, job.setup.index_of(index), cmd)
+}
+
+pub(crate) fn rotary_body_at(s: &Session, job: &CamJob, angle: f64, cmd: &'static str) -> Result<ModelBody> {
     let state = s.world_state()?;
     let body = state
         .bodies
@@ -192,7 +196,7 @@ pub(crate) fn body_for_setup(s: &Session, job: &CamJob, setup: u8, cmd: &'static
         .ok_or_else(|| bad(cmd, format!("there is no body named `{}` any more: this setup cannot be planned against it", job.body)))?;
     let axis_y = job.frame.centre.y;
     let axis_z = job.frame.top + job.rotary_axis_z();
-    rotated_body_about(body, axis_y, axis_z, job.setup.index_of(index), cmd)
+    rotated_body_about(body, axis_y, axis_z, angle, cmd)
 }
 
 /// **Which cells of `field` lie inside `region`**, read a row at a time instead of a point at a time.
@@ -4094,9 +4098,23 @@ pub(crate) fn part_under(s: &Session, job: &CamJob, setup: u8, cell_mm: Option<f
     {
         return Some((*target).clone());
     }
-    let body = body_for_setup(s, job, setup, cmd).ok()?;
-    let mut notes: Vec<String> = Vec::new();
-    let target = part_target(&body, job, cell, part_offset_of(job, setup), &mut notes).ok().map(|(target, _)| target);
+    let target = if job.is_rotary() {
+        // Validate the unturned design in its original frame, then turn
+        // the validated triangles just as rotary verification does.
+        let state = s.world_state().ok()?;
+        let body = state.bodies.iter().find(|b| b.name == job.body)?;
+        let mut tris = part_triangles(body, job, cell, job.setup.stock.part_offset).ok()?;
+        let angle = job.setup.index_of(usize::from(setup));
+        for p in tris.iter_mut().flatten() {
+            *p = rotate_about_x(*p, 0., job.rotary_axis_z(), angle);
+        }
+        let (map, _) = cam_verify::Target::build(&tris, job.stock_envelope(), cell).ok()?;
+        Some(map.planned_at(job.finest_surface_cell().unwrap_or(cell)))
+    } else {
+        let body = body_for_setup(s, job, setup, cmd).ok()?;
+        let mut notes: Vec<String> = Vec::new();
+        part_target(&body, job, cell, part_offset_of(job, setup), &mut notes).ok().map(|(target, _)| target)
+    };
     if let Some(target) = &target
         && let Ok(mut cache) = s.cam_parts.lock()
     {
@@ -5374,7 +5392,7 @@ fn names_a_release_ring(spec: &solidcraft_doc::cam::CamOperation) -> bool {
 /// been (t_4102ca24). `take_material` reads every row of the program through here, so that one
 /// wrong claim made `cam.edges` report the plate's 140 mm perimeter as the pocket's rim, put a
 /// bore's mouth 3 mm low, and planned every deburr of that rim 3 mm above the edge.
-fn cleared_region(job: &CamJob, place: &OpPlacement, area: Option<&FaceArea>) -> Option<Region> {
+pub(super) fn cleared_region(job: &CamJob, place: &OpPlacement, area: Option<&FaceArea>) -> Option<Region> {
     let dbg = std::env::var_os("SC_RIM_DEBUG").is_some();
     let out = cleared_region_inner(job, place, area, dbg);
     out

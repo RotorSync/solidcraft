@@ -43,6 +43,283 @@ fn bar() -> Session {
     s
 }
 
+#[test]
+fn wave19_chuck_boundary_is_in_stock_coordinates() {
+    let mut s = bar();
+    run(&mut s, "cam.job.create", json!({
+        "rotary":{"diameter":40., "length":74., "centre_x":46., "chuck_clearance":45.1}
+    }));
+    let job = s.cam.as_ref().unwrap();
+    assert!(near(crate::cmd::cam::chuck_box(job).unwrap().max[0], 8.1, 1e-9));
+}
+
+#[test]
+fn wave19_missing_rotary_face_and_one_index_stub_fail_coverage() {
+    for stub in [false, true] {
+        let mut s = four_indexes();
+        let job = s.cam.as_mut().unwrap();
+        let keep = |slot| if stub { slot == 0 } else { slot != 2 };
+        job.setup.operations.retain(|o| keep(o.setup));
+        job.operations.retain(|o| job.setup.operations.iter().any(|spec| spec.id == o.id));
+        std::sync::Arc::make_mut(&mut s.doc).cam = Some(job.setup.clone());
+        let report = run(&mut s, "cam.verify", json!({}));
+        assert_eq!(report["verdict"], "MISSED_MATERIAL", "{report}");
+        assert_eq!(report["part_complete"], false);
+        assert!(!report["unmachined_features"].as_array().unwrap().is_empty());
+        assert!(report["checked"]["missed_material_cells"].as_u64().unwrap() > 0);
+    }
+}
+
+#[test]
+fn wave19_face_spec_without_motion_cannot_cover_an_index_or_post() {
+    let mut s = four_indexes();
+    let job = s.cam.as_mut().unwrap();
+    job.operations[2].segments.clear();
+    let report = run(&mut s, "cam.verify", json!({}));
+    assert_eq!(report["verdict"], "MISSED_MATERIAL", "{report}");
+    let path = scratch("wave19-missing").join("refused.nc");
+    error(&mut s, "cam.post", json!({"path": path.to_string_lossy()}));
+    assert!(!path.exists());
+}
+
+#[test]
+fn wave19_rotary_part_proposal_is_atomic_and_stale_after_a_change() {
+    let mut s = bar();
+    run(&mut s, "cam.job.create", json!({
+        "rotary":{"shape":"square","side":24.,"length":60.},
+        "placements":[{"a_deg":0.},{"a_deg":180.},{"a_deg":90.},{"a_deg":270.}],
+        "tool_diameter":3.175
+    }));
+    let plan = run(&mut s, "cam.plan", json!({"scope":"part"}));
+    assert_eq!(plan["planned_setups"], 4);
+    assert!(s.cam.as_ref().unwrap().operations.is_empty());
+    error(&mut s, "cam.plan.accept", json!({"ids":[plan["ops"][0]["id"]]}));
+    std::sync::Arc::make_mut(&mut s.doc).cam.as_mut().unwrap().placements[0].a_deg = 15.;
+    s.cam.as_mut().unwrap().setup.placements[0].a_deg = 15.;
+    assert!(error(&mut s, "cam.plan.accept", json!({})).contains("changed"));
+    assert!(s.cam.as_ref().unwrap().operations.is_empty());
+}
+
+fn a0_only() -> Session {
+    let mut s = bar();
+    run(&mut s, "cam.job.create", json!({
+        "rotary": {"diameter": 40., "length": 60.},
+        "placements": [{"a_deg": 0.}], "tool_diameter": 3.175
+    }));
+    run(&mut s, "cam.toolpath.add", json!({"op": "face", "setup": 0}));
+    s
+}
+
+#[test]
+fn wave19_omitted_placements_still_have_cad_obligations() {
+    let mut s = a0_only();
+    let v = run(&mut s, "cam.verify", json!({}));
+    assert_eq!(v["verdict"], "MISSED_MATERIAL");
+    assert_eq!(v["required_setups"], 4);
+    assert_eq!(v["planned_setups"], 1);
+    assert_eq!(v["part_complete"], false);
+    for angle in ["A90°", "A180°", "A270°"] {
+        for key in ["required_features", "unmachined_features"] {
+            assert!(v[key].as_array().unwrap().iter().any(|f| f["side"] == angle), "{key} {angle}: {}", v[key]);
+        }
+    }
+}
+
+#[test]
+fn wave19_explicit_single_placement_cannot_bypass_coverage() {
+    let mut s = a0_only();
+    let path = scratch("wave19-single").join("incomplete.nc");
+    let v = run(&mut s, "cam.verify", json!({"setup": "a"}));
+    assert_eq!(v["verdict"], "MISSED_MATERIAL");
+    error(&mut s, "cam.post", json!({"setup": "a", "path": path.to_string_lossy()}));
+    assert!(!path.exists());
+}
+
+#[test]
+fn wave19_oversized_chuck_does_not_hide_part_stock() {
+    let mut s = a0_only();
+    let job = s.cam.as_mut().unwrap();
+    job.setup.keepouts.push(serde_json::from_value(json!({
+        "kind":"box", "name":"chuck", "min":[-31.,-25.,-45.], "max":[29.,25.,1.], "margin":0.
+    })).unwrap());
+    assert!(super::chuck_box(job).is_some());
+    std::sync::Arc::make_mut(&mut s.doc).cam = Some(job.setup.clone());
+    let v = run(&mut s, "cam.verify", json!({}));
+    assert!(v["checked"]["missed_material_cells"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn wave19_blind_wall_belongs_to_the_open_end_even_when_omitted() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 20, "body_name": "Bar"}));
+    run(&mut s, "solid.cylinder", json!({"base": [20, 10, -1], "radius": 3., "height": 6., "body_name": "Blind"}));
+    run(&mut s, "solid.combine", json!({"target": "Bar", "tools": ["Blind"], "operation": "cut"}));
+    s.selection = vec![crate::Sel::Body { name: "Bar".into() }];
+    run(&mut s, "cam.job.create", json!({
+        "rotary": {"diameter": 40., "length": 60.},
+        "placements": [{"a_deg": 0.}], "tool_diameter": 3.175
+    }));
+    run(&mut s, "cam.toolpath.add", json!({"op": "face", "setup": 0}));
+    let v = run(&mut s, "cam.verify", json!({}));
+    let walls: Vec<_> = v["required_features"].as_array().unwrap().iter()
+        .filter(|f| f["kind"] == "cylindrical_wall").collect();
+    assert!(!walls.is_empty());
+    assert!(walls.iter().all(|f| f["side"] == "A180°"), "{walls:?}");
+}
+
+#[test]
+fn wave19_negative_quarter_turn_matches_canonical_ownership() {
+    let mut s = four_indexes();
+    let job = s.cam.as_mut().unwrap();
+    job.setup.placements[3].a_deg = -90.;
+    job.operations[3].segments.clear();
+    std::sync::Arc::make_mut(&mut s.doc).cam = Some(job.setup.clone());
+    let v = run(&mut s, "cam.verify", json!({}));
+    assert_eq!(v["required_setups"], 4);
+    let missing = v["unmachined_features"].as_array().unwrap();
+    assert!(missing.iter().any(|f| f["side"] == "A270°" && f["kind"] == "face"), "{missing:?}");
+    assert!(!missing.iter().any(|f| f["side"] == "A-90°"));
+}
+
+#[test]
+fn wave19_quarter_turn_asymmetric_hold_has_a_real_target() {
+    let mut s = two_indexes_with(json!([]), json!([]));
+    let job = s.cam.as_mut().unwrap();
+    assert_ne!(job.part_size[1], job.part_size[2]);
+    for angle in [90., 270.] {
+        s.cam.as_mut().unwrap().setup.placements[1].a_deg = angle;
+        let job = s.cam.as_ref().unwrap();
+        let target = super::plan::part_under(&s, job, 1, None, "cam.plan").expect("rotated hold target");
+        assert!(target.at(0., 5.).is_finite());
+        assert!(!target.at(0., 10.).is_finite());
+    }
+}
+
+#[test]
+fn wave19_coarsened_cad_uses_world_coordinates_and_no_ramp_shortcut() {
+    use crate::cmd::cam_field::Field;
+    use crate::cmd::cam_verify::{Program, Target, VerifyMove, rotary_uncut};
+    let size = [10., 10., 3.];
+    let [a,b,c,d] = [[-4.,-4.,-2.],[4.,-4.,-2.],[4.,4.,-2.],[-4.,4.,-2.]];
+    let (target, _) = Target::build(&[[a,b,c],[a,c,d]], size, 0.4).unwrap();
+    let stock = Field::at_cell(size, 0.1);
+    let mut program = Program::default();
+    program.moves.push(VerifyMove {
+        from: [-5.,0.,0.], to: [5.,0.,-2.], rapid: false, radius: 6., slot: 0,
+        op: 0, index: 0, line: 1, feed: Some(100.), arc_pad: 0.,
+    });
+    assert!(!rotary_uncut(&target, &stock, &program, &|_, _| false).is_empty());
+    assert!(rotary_uncut(&target, &stock, &program, &|_, _| true).is_empty());
+}
+
+#[test]
+fn wave19_omitted_quarter_turn_preserves_one_mm_side_allowance() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40, "width":27, "height":11, "body_name":"Bar"}));
+    s.selection = vec![crate::Sel::Body { name: "Bar".into() }];
+    run(&mut s, "cam.job.create", json!({
+        "rotary":{"shape":"rect","width":29., "height":13., "length":60.},
+        "placements":[{"a_deg":0.},{"a_deg":180.}], "tool_diameter":3.175
+    }));
+    for setup in 0..2 {
+        run(&mut s, "cam.toolpath.add", json!({"op":"face","setup":setup}));
+    }
+    let job = s.cam.as_ref().unwrap();
+    assert!(near(job.rotary_axis_z(), -6.5, 1e-6));
+    let v = run(&mut s, "cam.verify", json!({}));
+    assert_eq!(v["verdict"], "MISSED_MATERIAL");
+    for side in ["A90°", "A270°"] {
+        for key in ["required_features", "unmachined_features"] {
+            let features = v[key].as_array().unwrap();
+            assert!(features.iter().any(|f| f["side"] == side && f["depth_mm"].as_f64().is_some_and(|d| near(d, 1., 0.01))),
+                "{key} {side}: {features:?}");
+        }
+    }
+}
+
+#[test]
+fn wave19_cylinder_flank_air_cannot_certify_tabs_or_clear_a_nominal_hole() {
+    use super::{Hole, P2, Segment};
+    let mut s = bar();
+    run(&mut s, "cam.job.create", json!({
+        "rotary":{"diameter":40., "length":60.},
+        "tools":[{"number":1,"name":"Flat 2 mm","kind":"flat","diameter":2.,"shank":3.175,
+                  "flutes":2,"flute_length":12.,"overall_length":38.,"rpm":12000,"feed":600,
+                  "plunge":150,"stepdown":0.5,"stepover":0.8}],
+        "placements":[{"a_deg":0.},{"a_deg":180.}]
+    }));
+    run(&mut s, "cam.toolpath.add", json!({"op":"face","setup":0,"skim":0.5}));
+    let job = s.cam.as_mut().unwrap();
+    // Deliberately disagree with the executable path: the nominal hole is at Y0.
+    let spec = &mut job.setup.operations[0];
+    spec.op = "drill".into();
+    spec.depth = Some(10.);
+    let place = job.placement.get_mut(&spec.id).unwrap();
+    place.holes = vec![Hole::new(P2::new(0., 0.), 2.)];
+    let slot = place.tool;
+    let radius = job.tool_for(Some(slot)).unwrap().tool.radius();
+    assert_eq!(radius, 1.);
+    let line = |x: f64, y: f64| vec![
+        Segment::Rapid { to: [x, y, -10.] },
+        Segment::Feed { to: [x+10., y, -10.], feed: 300., air_reentry: false },
+    ];
+    let profile = |segments: &[Segment]| super::rotary_cut_bottom(job, 0., radius, segments, true);
+    // Nearest Y is 18. The highest blank under the tool is -20 + sqrt(76) = -11.282 mm.
+    assert_eq!(profile(&line(-5., 19.)), None);
+    assert_eq!(profile(&line(32., 0.)), None);
+    // Air-cut ramp descending outside the cylinder flank must also be rejected even though
+    // end Z (-10.0) < start local blank top (-9.627).
+    let ramp = vec![
+        Segment::Rapid { to: [0., 18.10, -7.0] },
+        Segment::Feed { to: [0., 19.00, -10.0], feed: 300., air_reentry: false },
+    ];
+    assert_eq!(profile(&ramp), None);
+    // Circular disc overhanging blank X end shrinks available Y reach to sqrt(r^2 - dx^2).
+    let end_air = vec![
+        Segment::Rapid { to: [30.9, 19.0, -12.0] },
+        Segment::Feed { to: [31.4, 19.0, -12.0], feed: 300., air_reentry: false },
+    ];
+    assert_eq!(profile(&end_air), None);
+    for clockwise in [true, false] {
+        let arc = cam_core::model::ArcSpec::new([0., 19.], clockwise);
+        let sweep = [line(-5., 19.)[0].clone(), Segment::Arc { to: [5., 19., -10.], arc, feed: Some(300.) }];
+        assert_eq!(profile(&sweep).is_some(), !clockwise);
+    }
+    let replay = |s: &Session| {
+        let job = s.cam.as_ref().unwrap();
+        let (mut cuts, _) = super::replay_rotary_cuts_checked(s, job, &job.setup.operations, 1, false, false, "cam.verify");
+        cuts[0].take()
+    };
+    job.operations[0].segments = line(-5., 19.);
+    assert!(replay(&s).is_none());
+    s.cam.as_mut().unwrap().operations[0].segments = line(-5., 15.);
+    let stock = replay(&s).unwrap();
+    assert_eq!(stock.depth_at(0., 0.), 0.);
+    assert!(stock.depth_at(0., 15.) > 9.9);
+}
+
+#[test]
+fn wave19_empty_motion_cannot_clear_the_next_index() {
+    let mut s = rotary_slot(&[0., 0.], 0., [5., 0.]);
+    let depth = |s: &Session| {
+        let job = s.cam.as_ref().unwrap();
+        let (cuts, _) = super::replay_rotary_cuts_checked(s, job, &job.setup.operations, 1, false, false, "cam.verify");
+        cuts[0].as_ref().map_or(0., |stock| stock.depth_at(0., 0.))
+    };
+    assert!(depth(&s) > 3.9);
+    s.cam.as_mut().unwrap().operations[0].segments.clear();
+    assert_eq!(depth(&s), 0.);
+    s.cam.as_mut().unwrap().operations.remove(0);
+    assert_eq!(depth(&s), 0.);
+}
+
+#[test]
+fn wave19_small_override_cannot_bypass_rotary_inventory_budget() {
+    let mut s = a0_only();
+    let why = error(&mut s, "cam.verify", json!({"stock":[1.,1.,1.],"cell_mm":0.01}));
+    assert!(why.contains("field budget") && why.contains("60.0 x 40.0"), "{why}");
+}
+
 fn four_indexes() -> Session {
     let mut s = bar();
     run(
@@ -505,7 +782,9 @@ fn wave15_rotary_missing_target_keeps_flex_gate() {
 #[test]
 fn rotary_verify_carries_the_slot_back_to_a_zero() {
     let mut s = rotary_slot(&[0.0, 90.0, 0.0], 0.0, [5.0, 0.0]);
-    for params in [json!({}), json!({"setup": "C", "cell_mm": 0.2})] {
+    let whole = run(&mut s, "cam.verify", json!({}));
+    assert_eq!(whole["verdict"], "MISSED_MATERIAL");
+    for params in [json!({"setup":"C"}), json!({"setup": "C", "cell_mm": 0.2})] {
         let report = run(&mut s, "cam.verify", params);
         assert_eq!(report["verdict"], "OK", "{report}");
         let lines = report["clearance"].as_array().unwrap();
@@ -694,7 +973,7 @@ fn the_sheet_tells_the_operator_to_enable_the_fourth_axis_and_lists_the_indexes(
 
 /// A 40 × 44 × 14 part in a 50 × 20 bar: three millimetres of material above **every** face of
 /// the section, which is the job an operator sets up with oversize bar stock.
-fn bar_in_a_bar() -> Session {
+pub(super) fn bar_in_a_bar() -> Session {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 44, "height": 14}));
     let body = s.model.state().bodies.first().map(|b| b.name.clone()).expect("a body");
@@ -1313,7 +1592,7 @@ fn a_volume_on_the_bench_is_checked_at_every_index_it_is_placed_in() {
     // The control: the same box off the machine's X. Nothing else about the job changes.
     let far = ([min[0] + 1000.0, min[1], min[2]], [max[0] + 1000.0, max[1], max[2]]);
     let mut clear = two_indexes_with_stated_tool(json!([]), jaw(far));
-    let far_check = run(&mut clear, "cam.verify", json!({}));
+    let far_check = run(&mut clear, "cam.verify", json!({"setup":1}));
     assert_eq!(far_check["verdict"], "OK", "the refusal is about where the jaw stands, not about the pass: {far_check}");
 
     // And the sheet says whose frame the numbers are in, on the page that travels to the machine.
@@ -1355,7 +1634,7 @@ fn a_fourth_axis_face_is_told_what_the_collar_and_the_cartridge_boss_cleared_by(
     run(&mut s, "cam.toolpath.add", json!({"op": "face", "setup": 0}));
     let v = run(&mut s, "cam.verify", json!({}));
     let lines: Vec<&str> = v["clearance"].as_array().expect("clearance").iter().filter_map(Value::as_str).collect();
-    assert_eq!(v["verdict"], "OK", "{v}");
+    assert_eq!(v["verdict"], "MISSED_MATERIAL", "{v}");
     eprintln!("ROTARY CLEARANCE: {lines:?}");
     let line = lines.iter().find(|l| l.contains("T1 (")).unwrap_or_else(|| panic!("the A0 pass is measured: {lines:?}"));
     // The two bodies the card is about, each by its own name and its own number: the collar begins

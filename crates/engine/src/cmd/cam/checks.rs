@@ -2,6 +2,187 @@
 
 use super::*;
 use cam_core::model::OpType;
+use crate::cmd::cam_stock::RotaryFrame;
+
+/// A lifted, executable outside profile defines a finite prism, in its
+/// own index frame. Clip a verification ray against all three local slabs.
+struct Bridge<'a> {
+    tab: &'a cam_core::ops::deburr::TabKeepout,
+    angle: f64,
+    bottom: f64,
+}
+
+impl<'a> Bridge<'a> {
+    fn certified(tab: &'a cam_core::ops::deburr::TabKeepout, angle: f64, bottom: f64, axis_z: f64) -> Option<Self> {
+        let bridge = Self { tab, angle, bottom };
+        let x = (tab.from.x + tab.to.x + tab.kerf_normal.x * tab.kerf_width) * 0.5;
+        let y = (tab.from.y + tab.to.y + tab.kerf_normal.y * tab.kerf_width) * 0.5;
+        let normal = tab.kerf_normal.x.hypot(tab.kerf_normal.y);
+        if ![x, y, normal, tab.top_z, bottom].iter().all(|n| n.is_finite()) || (normal - 1.).abs() > 1e-6 {
+            return None;
+        }
+        bridge.span(x, y, angle, axis_z)?;
+        Some(bridge)
+    }
+
+    fn span(&self, x: f64, y: f64, angle: f64, axis_z: f64) -> Option<(f64, f64)> {
+        let t = self.tab;
+        let dx = t.to.x - t.from.x;
+        let dy = t.to.y - t.from.y;
+        let len = dx.hypot(dy);
+        if len <= 1e-9 || t.kerf_width <= 0. || self.bottom >= t.top_z { return None; }
+        let (sin, cos) = (self.angle - angle).to_radians().sin_cos();
+        let u = x - t.from.x;
+        let v = y * cos + axis_z * sin - t.from.y;
+        let mut lo = 0_f64;
+        let mut hi = f64::INFINITY;
+        for (base, rate, extent) in [
+            ((u * dx + v * dy) / len, sin * dy / len, len),
+            (u * t.kerf_normal.x + v * t.kerf_normal.y, sin * t.kerf_normal.y, t.kerf_width),
+            (axis_z + y * sin - axis_z * cos - self.bottom, -cos, t.top_z - self.bottom),
+        ] {
+            if rate.abs() < 1e-12 {
+                if base < -1e-9 || base > extent + 1e-9 { return None; }
+            } else {
+                let a = -base / rate;
+                let b = (extent - base) / rate;
+                lo = lo.max(a.min(b));
+                hi = hi.min(a.max(b));
+                if lo >= hi { return None; }
+            }
+        }
+        Some((lo, hi))
+    }
+}
+
+#[test]
+fn wave19_air_profile_and_invalid_span_cannot_certify_a_bridge() {
+    use cam_core::geom::P2;
+    let mut tab = cam_core::ops::deburr::TabKeepout {
+        from: P2::new(1., 2.), to: P2::new(7., 2.), radius: 0.,
+        kerf_normal: P2::new(0., 1.), kerf_width: 3., top_z: -16.,
+    };
+    let session = super::rotary_tests::bar_in_a_bar();
+    let job = session.cam.as_ref().unwrap();
+    let bottom = |z| rotary_cut_bottom(job, 0., 1., &[
+        Segment::Rapid { to: [1., 2., z] },
+        Segment::Feed { to: [7., 2., z], feed: 300., air_reentry: false },
+    ], true);
+    assert_eq!(bottom(-14.), None);
+    let cut = bottom(-18.).unwrap();
+    assert!(Bridge::certified(&tab, 0., cut, job.rotary_axis_z()).is_some());
+    tab.to = tab.from;
+    assert!(Bridge::certified(&tab, 0., cut, job.rotary_axis_z()).is_none());
+}
+
+#[test]
+fn wave19_retaining_bridge_is_a_finite_rotated_prism() {
+    let tab = cam_core::ops::deburr::TabKeepout {
+        from: cam_core::geom::P2::new(1., 2.), to: cam_core::geom::P2::new(7., 2.), radius: 0.,
+        kerf_normal: cam_core::geom::P2::new(0., 1.), kerf_width: 3., top_z: -4.,
+    };
+    let bridge = Bridge { tab: &tab, angle: 0., bottom: -9. };
+    assert_eq!(bridge.span(4., 3., 0., -10.), Some((4., 9.)));
+    assert_eq!(bridge.span(8., 3., 0., -10.), None);
+    assert_eq!(bridge.span(4., 6., 0., -10.), None);
+    assert_eq!(bridge.span(4., 0., 90., -10.), None);
+    let (lo, hi) = bridge.span(4., -3., 90., -10.).unwrap();
+    assert!((lo - 5.).abs() < 1e-8 && (hi - 8.).abs() < 1e-8);
+}
+
+pub(crate) fn chuck_box(job: &CamJob) -> Option<&solidcraft_doc::cam::CamKeepOut> {
+    let left = -job.stock.size[0] / 2.;
+    job.setup.keepouts.iter().find(|k| k.kind == "box" && k.name.eq_ignore_ascii_case("chuck")
+        && k.min[0] <= left && k.max[0] >= left && k.max[0] < -left
+        && k.min[1] <= 0. && k.max[1] >= 0.
+        && k.min[2] <= job.rotary_axis_z() && k.max[2] >= job.rotary_axis_z())
+}
+
+/// Native, independent sweeps. Never feed a finished projection back into
+/// chronological safety checks or credit an intended pocket without motion.
+struct RotaryCutSet {
+    bins: Vec<Vec<Vec<usize>>>,
+    width: f64,
+    fields: Vec<(f64, crate::cmd::cam_field::Field)>,
+}
+
+impl RotaryCutSet {
+    fn new(job: &CamJob, cell: f64, frame: RotaryFrame) -> std::result::Result<Self, String> {
+        let shift = job.rotary_axis_z() - frame.axis_z;
+        use crate::cmd::cam_field::{Field, Tip};
+        let mut fields = Vec::new();
+        for index in 0..job.setup.setup_count() {
+            let angle = job.setup.index_of(index);
+            let mut stock = None;
+            for spec in job.setup.operations.iter().filter(|op| usize::from(op.setup) == index) {
+                let Some(op) = job.operations.iter().find(|op| op.id == spec.id) else { continue };
+                let Some(tool) = job.placement.get(&op.id).and_then(|place| job.tool_for(Some(place.tool))) else {
+                    return Err(format!("Missing rotary cutter for {}", op.id));
+                };
+                // Express the actual posted motion in the verification datum.
+                // The chronological replay stays in the original machine frame.
+                let mut motion = std::borrow::Cow::Borrowed(op.segments.as_slice());
+                if shift != 0. {
+                    for segment in motion.to_mut() {
+                        let (Segment::Rapid { to } | Segment::Feed { to, .. } | Segment::Arc { to, .. }) = segment;
+                        to[2] -= shift;
+                    }
+                }
+                stock.get_or_insert_with(|| StockModel::from_field(Field::at_cell(frame.size, cell)))
+                    .cut_operation(&motion, tool.tool.radius(), Tip::of(&tool.tool));
+            }
+            if let Some(stock) = stock {
+                fields.push((angle, stock.into_field()));
+            }
+        }
+        let width = job.stock_envelope()[0];
+        let mut set = Self { fields, width, bins: Vec::new() };
+        for (_, field) in &set.fields {
+            let mut bins = vec![Vec::new(); 256];
+            let [cw,ch] = field.cell_size();
+            for (i, cut) in field.subcell_capsules.iter().enumerate() {
+                let r = cut.radius + cw.hypot(ch);
+                let a = set.bin(cut.a[0].min(cut.b[0]) - r);
+                let b = set.bin(cut.a[0].max(cut.b[0]) + r);
+                for bin in &mut bins[a..=b] { bin.push(i); }
+            }
+            set.bins.push(bins);
+        }
+        Ok(set)
+    }
+    /// Resolve projection stair steps against the native cutter, including the
+    /// return index. A chord's guaranteed cylinder is convex. Both ends of
+    /// the questioned interval must fit the same sweep, with only the native
+    /// cell's lateral uncertainty (no extra axial allowance).
+    fn covered(&self, x: f64, y: f64, lo: f64, hi: f64, angle: f64, axis: f64) -> bool {
+        for (index, (a, field)) in self.fields.iter().enumerate() {
+            let [cw, ch] = field.cell_size();
+            let pad = 0.5 * cw.hypot(ch);
+            let p = rotate_about_x([x,y,-lo], 0., axis, a-angle);
+            let q = rotate_about_x([x,y,-hi], 0., axis, a-angle);
+            let bin = self.bin(x);
+            for &i in &self.bins[index][bin] {
+                let cut = &field.subcell_capsules[i];
+                let Some((r, z0, z1)) = cut.guaranteed_cyl() else { continue };
+                if -p[2].max(q[2]) < z0 || -p[2].min(q[2]) > z1 { continue; }
+                let [ax,ay] = cut.a;
+                let dx = cut.b[0]-ax;
+                let dy = cut.b[1]-ay;
+                let within = |v: f64| {
+                    let t = (((x-ax)*dx+(v-ay)*dy)/(dx*dx+dy*dy).max(1e-20)).clamp(0.,1.);
+                    (x-ax-t*dx).hypot(v-ay-t*dy) <= r + pad
+                };
+                if within(p[1]) && within(q[1]) { return true; }
+            }
+        }
+        false
+    }
+
+    fn bin(&self, x: f64) -> usize {
+        (((x / self.width + 0.5) * 256.) as usize).min(255)
+    }
+
+}
 
 pub(super) fn verify_state(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "cam.verify";
@@ -23,7 +204,11 @@ pub(super) fn verify_state(s: &mut Session, p: &Value) -> Result<Value> {
                 .as_ref()
                 .and_then(CamJob::finest_surface_cell)
                 .map_or(DEFAULT_CELL_MM, |finest| finest.min(DEFAULT_CELL_MM));
-            let (fitted, coarsened) = fit_field_cell(wanted, field_size);
+            let (mut fitted, _) = fit_field_cell(wanted, field_size);
+            if let Some(job) = s.cam.as_ref().filter(|job| job.is_rotary()) {
+                fitted = fit_field_cell(fitted, RotaryFrame::verification(job).size).0;
+            }
+            let coarsened = fitted > wanted;
             (fitted, coarsened.then_some(wanted))
         }
     };
@@ -182,13 +367,17 @@ pub(super) fn rotary_report(
         }
     }).ok();
     let axis_z = job.rotary_axis_z();
-    // One index cuts one face. The stock the other indexes are there to remove stands in this
-    // index's field and always should, so the uncut check would refuse every rotary job for the
-    // work it is about to do — said out loud rather than left as a silent skip.
-    limits.push(
-        "the uncut check is not made on a rotary job: each index cuts only the face it presents, so the stock the other indexes are there to remove would read as material left standing — check a flat setup, or measure the finished part"
-            .to_string(),
-    );
+    let whole = (only.is_none() || job.setup.setup_count() == 1) && lift == 0. && stock == job.stock_envelope();
+    let frame = RotaryFrame::verification(job);
+    let shift = axis_z - frame.axis_z;
+    let finished = if whole {
+        RotaryCutSet::new(job, cell_mm, frame).map_err(|why| unknown.push(why)).ok()
+    } else {
+        limits.push("Partial rotary check: whole-part coverage was not evaluated".into());
+        None
+    };
+    use crate::cmd::cam_access::{physical_angle, rotary_views};
+    let mut scanned = Vec::new();
     let mut merged = cam_verify::Report {
         flex: Vec::new(),
         findings: Vec::new(),
@@ -220,6 +409,68 @@ pub(super) fn rotary_report(
     let carry = lift <= 0.0 && stock == job.stock_envelope();
     let mut cuts =
         if carry && last > 0 { replay_rotary_cuts_checked(s, job, &job.setup.operations, last, false, false, "cam.verify").0 } else { Vec::new() };
+    let mut bridges = Vec::new();
+    let chuck = chuck_box(job);
+    if whole && job.setup.operations.iter().any(|o| o.tabs.is_some()) {
+        let (_, reason) = replay_rotary_cuts_checked(s, job, &job.setup.operations, last, true, true, "cam.verify");
+        if let Some(reason) = reason {
+            unknown.push(reason);
+        } else {
+            for spec in &job.setup.operations {
+                if spec.setup != last || spec.op != "contour" || spec.side.as_deref() != Some("outside") || spec.tabs.is_none() { continue; }
+                let angle = job.setup.index_of(usize::from(spec.setup));
+                if let Some(place) = job.placement.get(&spec.id)
+                    && let Some(op) = job.operations.iter().find(|o| o.id == spec.id)
+                    && let Some(tool) = job.tool_for(Some(place.tool))
+                    && let Some(bottom) = rotary_cut_bottom(job, angle, tool.tool.radius(), &op.segments, true)
+                {
+                    bridges.extend(place.tab_keepouts.iter().filter_map(|tab| Bridge::certified(tab, angle, bottom, axis_z)));
+                }
+            }
+        }
+    }
+    if whole && last > 0 && (job.setup.index_of(usize::from(last)) - job.setup.index_of(0)).rem_euclid(360.) == 0.
+        && bridges.is_empty()
+    {
+        unknown.push("The return index has no certified outside profile with retaining tabs".into());
+    }
+    // Never let a named fixture suppress stock over the design. X is
+    // invariant under indexing. Use the current body's exact bound.
+    let part_min_x = s.world_state().ok().and_then(|state| {
+        let body = state.bodies.iter().find(|b| b.name == job.body)?;
+        Some(body.body.exact_bounds().ok()?.min.x - job.frame.centre.x)
+    }).unwrap_or(f64::NEG_INFINITY);
+    let scan = |cuts: &RotaryCutSet, target: &cam_verify::Target, a: f64, setup: u8,
+                program: &cam_verify::Program, report: &mut cam_verify::Report| {
+        let projected = StockModel::project_in_frame(job, &cuts.fields, a, setup, cell_mm, frame);
+        let field = projected.field_on(cell_mm);
+        let places = cam_verify::rotary_uncut(target, &field, program, &|i, need| {
+            let [x, y] = field.cell_centre(i % field.nx, i / field.nx);
+            let mut covered = true;
+            projected.for_each_cell_interval(i, |lo, hi| {
+                let end = hi.min(need) - cam_verify::MISSED_TOL_MM;
+                if end <= lo { return; }
+                if x < part_min_x && chuck.is_some_and(|k| x < k.max[0] && y >= k.min[1] && y <= k.max[1]
+                    && shift - lo <= k.max[2] && shift - end >= k.min[2]) { return; }
+                if bridges.iter().any(|b| b.span(x,y,a,axis_z).is_some_and(|(u,v)| lo >= u + shift && end <= v + shift)) { return; }
+                if !cuts.covered(x,y,lo,end,a,frame.axis_z) { covered = false; }
+            });
+            covered
+        });
+        for mut place in places {
+            place.why = format!("A{a}°: {}", place.why);
+            place.op_label = Some(String::new());
+            // Component severity for one setup can be advisory for a
+            // tool-radius fillet. This is a whole-job residual after
+            // every approach and the physical exemptions above.
+            place.severity = "failure";
+            place.line = 0;
+            place.mover = 0;
+            report.missed_cells += place.cells;
+            report.missed_places += 1;
+            report.splice(vec![place.finding()]);
+        }
+    };
     let mut prior = Vec::new();
     for setup in 0..=last {
         let index = usize::from(setup);
@@ -295,6 +546,14 @@ pub(super) fn rotary_report(
             modulus: crate::cmd::cam_plan::axial_modulus(s, &job.material),
         };
         let mut report = cam_verify::verify_flex(&program, stock, cell_mm, target.as_ref(), limit, &bench, false, start.as_ref(), &[], cfg);
+        let angle = physical_angle(a);
+        if let (Some(cuts), Some(target)) = (&finished, &target)
+            && frame.size == stock && shift == 0.
+            && !scanned.contains(&angle)
+        {
+            scanned.push(angle);
+            scan(cuts, target, angle, setup, &program, &mut report);
+        }
         let map: Vec<usize> = program.ops.iter().map(|o| job.operations.iter().position(|g| g.id == o.id).unwrap_or(0)).collect();
         for f in &mut report.findings {
             f.op = map.get(f.op).copied().unwrap_or(0);
@@ -330,6 +589,24 @@ pub(super) fn rotary_report(
             merged.swept = report.swept.clone();
         }
         merged.ms += report.ms;
+    }
+    // Missing views and views that need a larger datum share one final
+    // projection. Never feed this expanded frame into machine safety checks.
+    if let (Some(cuts), Some(mesh)) = (&finished, &triangles) {
+        for a in rotary_views(job).into_iter().filter(|a| !scanned.contains(a)) {
+            let turned: Vec<_> = mesh.iter().map(|t| t.map(|p| {
+                let mut q = rotate_about_x(p, 0., axis_z, a);
+                q[2] -= shift;
+                q
+            })).collect();
+            match cam_verify::Target::build(&turned, frame.size, cell_mm) {
+                Ok((target, note)) => {
+                    limits.extend(note);
+                    scan(cuts, &target, a, 0, &cam_verify::Program::default(), &mut merged);
+                }
+                Err(why) => unknown.push(format!("A{a}°: {why}")),
+            }
+        }
     }
     merged
 }
@@ -917,6 +1194,7 @@ pub(super) struct VerifyCacheKey {
     revision: u64,
     doc_writes: u64,
     ops: Vec<(String, usize)>,
+    rotary_job: Option<String>,
     declines: usize,
     cell_bits: u64,
     stock_bits: [u64; 3],
@@ -969,6 +1247,11 @@ fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: 
     if stock.iter().any(|v| !v.is_finite() || *v <= 0.0) {
         return Err(bad(CMD, format!("stock must be three positive sizes in millimetres, not {stock:?}")));
     }
+    // A small override changes the simulation, never the inventory grid.
+    // Check here too for non-command callers such as planning and posting.
+    if job.is_rotary() {
+        check_field_cell(CMD, cell_mm, RotaryFrame::verification(job).size)?;
+    }
     let cacheable = public && inputs.is_empty() && threshold.is_none();
     let fail_um = threshold.or(job.setup.flex_fail_um);
     let mounts = job.tools.iter().map(|t| {
@@ -988,6 +1271,7 @@ fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: 
         revision: s.revision,
         doc_writes: s.doc_writes,
         ops: job.operations.iter().map(|o| (o.id.clone(), o.segments.len())).collect(),
+        rotary_job: (cacheable && job.is_rotary()).then(|| crate::cmd::cam_plan::job_fingerprint(s)),
         declines: job.rebuild_declines.len(),
         cell_bits: cell_mm.to_bits(),
         stock_bits: [stock[0].to_bits(), stock[1].to_bits(), stock[2].to_bits()],
@@ -1405,6 +1689,8 @@ fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: 
     } else {
         FAILURES
             .iter()
+            .filter(|k| !job.is_rotary() || **k != "missed_material")
+            .chain(std::iter::once(&"missed_material"))
             .find(|k| report.findings.iter().any(|f| f.severity == "failure" && f.kind == **k))
             .map(|k| k.to_ascii_uppercase())
             .or_else(|| {
@@ -1466,7 +1752,7 @@ fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: 
     if !report.flex.is_empty() {
         limits.push("Flex is an average milling load estimate with per-tool calibration. Defaults are 80% core, carbide, flute length plus 3 mm (bounded by overall length) and machine holder compliance or zero. Axial thrust and vibration are excluded.".into());
     }
-    let access = if public {
+    let mut access = if public {
         super::super::cam_access::report(
             s,
             job,
@@ -1476,6 +1762,10 @@ fn verify_configured(s: &Session, cell_mm: f64, stock: Option<[f64; 3]>, limit: 
     } else {
         Default::default()
     };
+    if public && job.is_rotary() {
+        access.part_complete &= (setup.is_none() || job.setup.setup_count() == 1) && stock == job.stock_envelope() && report.missed_places == 0;
+        super::super::cam_access::rotary_inventory(s, job, &mut access, &findings, cell_mm).map_err(|why| bad(CMD, why))?;
+    }
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     let result = CamVerifyResult {
         access,

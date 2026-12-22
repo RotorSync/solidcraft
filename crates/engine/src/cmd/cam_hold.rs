@@ -136,7 +136,16 @@ impl<F: Fn(f64, f64) -> bool> Footprint for F {
 /// `cell` is the grid resolution to read at, mm: the planner's own model is read coarser here,
 /// because the question is a shape a hand can see and a whole-plan answer must not cost the panel
 /// a frame per row.
+#[cfg(test)]
 pub fn read(stock: &StockModel, part: &dyn Footprint, cell: f64, limits: Limits) -> Reading {
+    read_anchored(stock, part, cell, limits, false, false)
+}
+
+pub(crate) fn read_for_job(job: &super::cam::CamJob, stock: &StockModel, part: &dyn Footprint, cell: f64, limits: Limits) -> Reading {
+    read_anchored(stock, part, cell, limits, job.is_rotary(), job.setup.rotary.as_ref().is_some_and(|r| r.tailstock))
+}
+
+fn read_anchored(stock: &StockModel, part: &dyn Footprint, cell: f64, limits: Limits, rotary: bool, tailstock: bool) -> Reading {
     // **The model's own reading, resampled — never `field_on`.** `StockModel::field_on` answers the
     // *starting* field for a simulator (a blank is the pristine blank); the question here is what the
     // rows have cut so far, so the bands come off [`StockModel::band`] cell by cell.
@@ -237,11 +246,15 @@ pub fn read(stock: &StockModel, part: &dyn Footprint, cell: f64, limits: Limits)
         };
     }
     let mut component: Vec<usize> = Vec::new();
+    // The same physical anchors must terminate both connectivity and width searches.
+    let anchor = |i: usize, j: usize| {
+        i == 0 || ((!rotary || tailstock) && i + 1 == nx) || (!rotary && (j == 0 || j + 1 == ny))
+    };
     let mut reaches_edge = false;
     while let Some(k) = stack.pop() {
         component.push(k);
         let (i, j) = (k % nx, k / nx);
-        if i == 0 || j == 0 || i + 1 == nx || j + 1 == ny {
+        if anchor(i, j) {
             reaches_edge = true;
         }
         let visit = |n: usize, seen: &mut Vec<bool>, stack: &mut Vec<usize>| {
@@ -411,7 +424,7 @@ pub fn read(stock: &StockModel, part: &dyn Footprint, cell: f64, limits: Limits)
     while let Some((_, k)) = heap.pop() {
         let b = best[k];
         let (i, j) = (k % nx, k / nx);
-        if i == 0 || j == 0 || i + 1 == nx || j + 1 == ny {
+        if anchor(i, j) {
             width = width.max(b);
         }
         let mut neighbours: Vec<usize> = Vec::with_capacity(4);
@@ -478,6 +491,15 @@ mod tests {
 
     fn square(x: f64, y: f64) -> bool {
         x.abs() <= 10.0 && y.abs() <= 10.0
+    }
+
+    #[test]
+    fn wave19_free_edges_cannot_anchor_a_rotary_part() {
+        let mut stock = StockModel::blank([60., 60., 20.]);
+        stock.cut_along(&[P2::new(-15., -31.), P2::new(-15., 31.)], 1.5, 20.);
+        let read = |tailstock| read_anchored(&stock, &square, 1., Limits::default(), true, tailstock);
+        assert!(!read(false).connected);
+        assert!(read(true).connected);
     }
 
     #[test]

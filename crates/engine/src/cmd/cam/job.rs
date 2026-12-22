@@ -13738,7 +13738,10 @@ fn stock_queries_attachment_ex(
                                 })
                             };
 
-                            let mut step_caps = std::collections::BTreeMap::<[u64; 5], (Region, Option<cam_core::geom::Bounds>, bool)>::new();
+                            let mut step_caps = std::collections::BTreeMap::new();
+                            let separated = |piece: &Region, [nx, ny, limit]: [f64; 3]| {
+                                piece.loops().iter().flatten().all(|p| p.x * nx + p.y * ny > limit)
+                            };
                             let mut swept_hits_capsule = |p0: [f64; 2],
                                                           p1: [f64; 2],
                                                           radius: f64,
@@ -13749,11 +13752,22 @@ fn stock_queries_attachment_ex(
                                 if step_caps.len() >= 512 && !step_caps.contains_key(&key) {
                                     step_caps.clear();
                                 }
-                                let (cap, cap_bounds, original_hit) = step_caps.entry(key).or_insert_with(|| {
+                                let (cap, cap_bounds, original_hit, plane) = step_caps.entry(key).or_insert_with(|| {
                                     let cap = capsule_region(p0, p1, radius, 24, false);
                                     let cap_bounds = cap.bounds();
-                                    let original_hit = region_overlaps_region_interior_f64(u_comp, &cap);
-                                    (cap, cap_bounds, original_hit)
+                                    // Bore chords generate many near misses. Cache a separating
+                                    // plane using the *actual padded polygon*, never just radius.
+                                    let (dx, dy) = (p1[0] - p0[0], p1[1] - p0[1]);
+                                    let t = (((cx_u - p0[0]) * dx + (cy_u - p0[1]) * dy)
+                                        / (dx * dx + dy * dy).max(1e-20)).clamp(0., 1.);
+                                    let (x, y) = (cx_u - p0[0] - t * dx, cy_u - p0[1] - t * dy);
+                                    let len = x.hypot(y).max(1e-12);
+                                    let (nx, ny) = (x / len, y / len);
+                                    let limit = cap.loops().iter().flatten()
+                                        .map(|p| p.x * nx + p.y * ny).fold(f64::NEG_INFINITY, f64::max);
+                                    let plane = [nx, ny, limit + 1e-8];
+                                    let original_hit = !separated(u_comp, plane) && region_overlaps_region_interior_f64(u_comp, &cap);
+                                    (cap, cap_bounds, original_hit, plane)
                                 });
                                 if *original_hit {
                                     return true;
@@ -13762,7 +13776,7 @@ fn stock_queries_attachment_ex(
                                     return false;
                                 };
                                 swept.iter().zip(swept_bounds.iter()).skip(1).any(|(sp, sb)| {
-                                    sb.is_some_and(|b| region_overlaps_bounded_f64(sp, cap, b, cb))
+                                    sb.is_some_and(|b| !separated(sp, *plane) && region_overlaps_bounded_f64(sp, cap, b, cb))
                                 })
                             };
                             for v in dirs {
@@ -16780,6 +16794,79 @@ pub(crate) fn rotary_followup_block(
         .find_map(|(slot, _)| check(slot, &project(slot)))
 }
 
+/// A nominal row, rapid or air feed cannot establish removed material.
+/// A profile additionally needs cutting travel along the rim.
+pub(super) fn rotary_cut_bottom(job: &CamJob, angle: f64, radius: f64, segments: &[Segment], profile: bool) -> Option<f64> {
+    use crate::cmd::cam_field::BlankSectionConstraint as Section;
+    if !radius.is_finite() || radius <= 0. { return None; }
+    let blank = job.blank_section()?;
+    let [cy, cz] = blank.centre;
+    // Turn the section a further -90°: the slab query's depth is now
+    // physical Y, and its upper ordinate is Z relative to the rotary axis.
+    let (s, c) = angle.to_radians().sin_cos();
+    let section = if blank.is_bar() {
+        Section::Rect { axis_depth: 0., sa: -c, ca: s, cy, cz, hw: blank.width / 2., hh: blank.height / 2. }
+    } else {
+        Section::Cylinder { axis_depth: 0., y_c: cy*s + cz*c, z_c: cz*s - cy*c, radius: blank.width / 2. }
+    };
+    let half_length = job.stock.size[0] / 2.;
+    segments.windows(2).filter_map(|pair| {
+        let from = pair[0].to();
+        let to = pair[1].to();
+        let arc = match &pair[1] {
+            Segment::Feed { feed, air_reentry: false, .. } if *feed > 0. => false,
+            Segment::Arc { feed, .. } if feed.is_none_or(|f| f > 0.) => true,
+            _ => return None,
+        };
+        let depth = from[2].min(to[2]);
+        let travel = arc || from[..2] != to[..2] || (!profile && to[2] < from[2]);
+        if !travel || !depth.is_finite() || depth >= job.blank_top_at(angle) - 1e-9 { return None; }
+        let mut bounds = cam_core::geom::Bounds::from_points(&[P2::new(from[0], from[1]), P2::new(to[0], to[1])])?;
+        if let Segment::Arc { arc, .. } = &pair[1] {
+            let (start, sweep, r) = arc_sweep([from[0], from[1]], [to[0], to[1]], arc.center, arc.clockwise)?;
+            for k in 0..4 {
+                let a = f64::from(k) * std::f64::consts::FRAC_PI_2;
+                if ((a - start) * sweep.signum()).rem_euclid(std::f64::consts::TAU) <= sweep.abs() {
+                    let [x, y] = arc_point(arc.center, r, a);
+                    bounds = bounds.include(P2::new(x, y));
+                }
+            }
+        }
+        if bounds.max.x + radius <= -half_length || bounds.min.x - radius >= half_length { return None; }
+        let axis_z = job.rotary_axis_z();
+        let (_, max_high) = section.y_span_union_over_slab(bounds.min.y - radius, bounds.max.y + radius)?;
+        if depth >= axis_z + max_high - 1e-9 { return None; }
+        let check_station = |x: f64, y: f64, z: f64| -> Option<f64> {
+            let dx = (x.abs() - half_length).max(0.);
+            if dx >= radius { return None; }
+            let r_y = (radius * radius - dx * dx).max(0.).sqrt();
+            let (_, high) = section.y_span_union_over_slab(y - r_y, y + r_y)?;
+            (z < axis_z + high - 1e-9).then_some(z)
+        };
+        if let Segment::Arc { arc, .. } = &pair[1] {
+            let (start, sweep, r) = arc_sweep([from[0], from[1]], [to[0], to[1]], arc.center, arc.clockwise)?;
+            let arc_len = (r * sweep.abs()).hypot(to[2] - from[2]);
+            let steps = ((arc_len / 0.25).ceil() as usize).max(4);
+            (0..=steps).filter_map(|k| {
+                let t = k as f64 / steps as f64;
+                let [x, y] = arc_point(arc.center, r, start + sweep * t);
+                let z = from[2] + (to[2] - from[2]) * t;
+                check_station(x, y, z)
+            }).min_by(f64::total_cmp)
+        } else {
+            let len = ((to[0] - from[0]).hypot(to[1] - from[1])).hypot(to[2] - from[2]);
+            let steps = ((len / 0.25).ceil() as usize).max(1);
+            (0..=steps).filter_map(|k| {
+                let t = k as f64 / steps as f64;
+                let x = from[0] + (to[0] - from[0]) * t;
+                let y = from[1] + (to[1] - from[1]) * t;
+                let z = from[2] + (to[2] - from[2]) * t;
+                check_station(x, y, z)
+            }).min_by(f64::total_cmp)
+        }
+    }).min_by(f64::total_cmp)
+}
+
 /// Record each index's cuts in its own frame, before projection. A whole-job check can
 /// reuse these fields for each successive prefix without replaying the earlier toolpaths.
 pub(super) fn replay_rotary_cuts_checked(
@@ -16803,7 +16890,16 @@ pub(super) fn replay_rotary_cuts_checked(
         .map(|o| (o.id.as_str(), o))
         .collect();
     let exec_order = execution_order(prefix);
-    let mut applied_specs: Vec<(usize, Option<super::face::FaceArea>)> = Vec::with_capacity(exec_order.len());
+    let mut applied_specs = Vec::with_capacity(exec_order.len());
+    // Both the fast pass and first-detachment replay use the same actual sweep.
+    let sweep = |stock: &mut StockModel, op: &Operation, tool: &JobTool, clip: Option<&Region>| {
+        let tip = crate::cmd::cam_field::Tip::of(&tool.tool);
+        if let Some(region) = clip {
+            crate::cmd::cam_plan::take_swept(stock, &op.segments, tool.tool.diameter, tip, Some(region));
+        } else {
+            stock.cut_operation(&op.segments, tool.tool.radius(), tip);
+        }
+    };
 
     for spec_idx in exec_order {
         let spec = &prefix[spec_idx];
@@ -16821,24 +16917,31 @@ pub(super) fn replay_rotary_cuts_checked(
         if slot >= n_setups {
             continue;
         }
-        let area = if spec.face.is_some() {
-            super::plan::body_for_setup(s, job, spec.setup, cmd)
-                .ok()
-                .and_then(|b| super::plan::operation_area_on(&b, job, spec.face, cmd).ok())
-        } else {
-            None
+        let Some(op_built) = op_map.get(spec.id.as_str()).copied() else { continue };
+        let Some(tool) = job.tool_for(Some(place.tool)) else { continue };
+        if rotary_cut_bottom(job, job.setup.index_of(slot), tool.tool.radius(), &op_built.segments, false).is_none() {
+            continue;
+        }
+        let clip = match spec.op.as_str() {
+            "pocket" | "adaptive" | "rest" if !place.planned.is_empty() => Some(place.planned.clone()),
+            "rest" => Some(place.area.clone()),
+            "pocket" | "adaptive" => {
+                let area = spec.face.and_then(|face| {
+                    let body = super::plan::body_for_setup(s, job, spec.setup, cmd).ok()?;
+                    super::plan::operation_area_on(&body, job, Some(face), cmd).ok()
+                });
+                if spec.face.is_some() && area.is_none() && place.area.is_empty() { continue; }
+                let Some(region) = super::plan::cleared_region(job, place, area.as_ref()) else { continue };
+                Some(region)
+            }
+            _ => None,
         };
-        let existing_op = op_map.get(spec.id.as_str()).copied();
-        let swept = existing_op.map_or(&[][..], |o| o.segments.as_slice());
         let cut_rec = rotary_cuts[slot].get_or_insert_with(|| StockModel::blank(env));
-        super::plan::take_material(cut_rec, job, spec, place, area.as_ref(), swept);
-        if check_release
-            && is_outside_contour_in_job(job, spec, Some(place))
-            && let Some(op_built) = existing_op
-        {
+        sweep(cut_rec, op_built, tool, clip.as_ref());
+        if check_release && is_outside_contour_in_job(job, spec, Some(place)) {
             active_contours[slot].push((spec.clone(), op_built.clone()));
         }
-        applied_specs.push((spec_idx, area));
+        applied_specs.push((spec_idx, op_built, tool, clip));
     }
 
     // Exact material-removal monotonicity fast-path: cutting operations only shrink stock
@@ -16864,17 +16967,13 @@ pub(super) fn replay_rotary_cuts_checked(
             } else {
                 let mut step_cuts: Vec<Option<StockModel>> = vec![None; n_setups];
                 let mut step_contours: Vec<Vec<(solidcraft_doc::cam::CamOperation, Operation)>> = vec![Vec::new(); n_setups];
-                for &(spec_idx, ref area) in &applied_specs {
+                for &(spec_idx, op_built, tool, ref clip) in &applied_specs {
                     let spec = &prefix[spec_idx];
                     let Some(place) = job.placement.get(spec.id.as_str()) else { continue };
                     let slot = usize::from(spec.setup);
-                    let existing_op = op_map.get(spec.id.as_str()).copied();
-                    let swept = existing_op.map_or(&[][..], |o| o.segments.as_slice());
                     let cut_rec = step_cuts[slot].get_or_insert_with(|| StockModel::blank(env));
-                    super::plan::take_material(cut_rec, job, spec, place, area.as_ref(), swept);
-                    if is_outside_contour_in_job(job, spec, Some(place))
-                        && let Some(op_built) = existing_op
-                    {
+                    sweep(cut_rec, op_built, tool, clip.as_ref());
+                    if is_outside_contour_in_job(job, spec, Some(place)) {
                         step_contours[slot].push((spec.clone(), op_built.clone()));
                     }
                     if let Some(err) = check_slots(&step_cuts, &step_contours, &spec.id, &mut interval_cache) {

@@ -1300,8 +1300,8 @@ impl Target {
         // cut below its top a gouge — the conservative reading of a shell that has no underside.
         let mut top = vec![f64::NEG_INFINITY; nx * ny];
         let mut bottom = vec![f64::INFINITY; nx * ny];
-        raster(&up, w, h, nx, ny, cw, ch, &mut top, |a, z| z > a);
-        raster(&down, w, h, nx, ny, cw, ch, &mut bottom, |a, z| z < a);
+        raster(&up, w, h, nx, ny, cw, ch, &mut top, |a, z, _, _| z > a);
+        raster(&down, w, h, nx, ny, cw, ch, &mut bottom, |a, z, _, _| z < a);
         // No underside at a cell reads as "no bottom known", the same `NEG_INFINITY` as no top.
         for b in &mut bottom {
             if *b == f64::INFINITY {
@@ -2223,11 +2223,25 @@ fn enclose(present: &mut [bool], nx: usize, ny: usize) {
     }
 }
 
+/// Same occlusion and cell centres as the target. A face's centroid can be
+/// inside an island or a hole, so keep the winning triangle's CAD face instead.
+pub(crate) fn visible_faces(tris: &[[[f64;3];3]], ids: &[usize], field: &Field) -> (Vec<usize>, Vec<f64>) {
+    let mut faces = vec![usize::MAX; field.nx * field.ny];
+    let mut top = vec![f64::NEG_INFINITY; faces.len()];
+    let [cw, ch] = field.cell_size();
+    raster(tris, field.width, field.height, field.nx, field.ny, cw, ch, &mut top, |old, z, index, at| {
+        if z <= old { return false; }
+        faces[at] = ids[index];
+        true
+    });
+    (faces, top)
+}
+
 /// Rasterise `tris` onto the grid, keeping a cell's `z` when `keep` says so: `>` for the highest
 /// surface, `<` for the lowest underside.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::too_many_arguments)]
-fn raster<F: Fn(f64, f64) -> bool>(tris: &[[[f64; 3]; 3]], w: f64, h: f64, nx: usize, ny: usize, cw: f64, ch: f64, out: &mut [f64], keep: F) {
-    for t in tris {
+fn raster<F: FnMut(f64, f64, usize, usize) -> bool>(tris: &[[[f64; 3]; 3]], w: f64, h: f64, nx: usize, ny: usize, cw: f64, ch: f64, out: &mut [f64], mut keep: F) {
+    for (index, t) in tris.iter().enumerate() {
         let n = normal(t);
         let (min_x, max_x) = (t[0][0].min(t[1][0]).min(t[2][0]), t[0][0].max(t[1][0]).max(t[2][0]));
         let (min_y, max_y) = (t[0][1].min(t[1][1]).min(t[2][1]), t[0][1].max(t[1][1]).max(t[2][1]));
@@ -2246,7 +2260,7 @@ fn raster<F: Fn(f64, f64) -> bool>(tris: &[[[f64; 3]; 3]], w: f64, h: f64, nx: u
                 // vertical and its normal's Z is not zero.
                 let z = t[0][2] - (n[0] * (cx - t[0][0]) + n[1] * (cy - t[0][1])) / n[2];
                 let at = j * nx + i;
-                if keep(out[at], z) {
+                if keep(out[at], z, index, at) {
                     out[at] = z;
                 }
             }
@@ -3026,7 +3040,7 @@ fn advice(program: &Program, slot: usize, need: Reach, at: [f64; 3], op: usize, 
 /// under the finest cell this build will run (0.131 mm on the 160 mm blank) and an eighth of the
 /// default one, so it cannot hide a ridge the field could resolve, and it is loose enough that the
 /// map's own edges do not read as a ridge along every wall.
-const MISSED_TOL_MM: f64 = 0.05;
+pub(crate) const MISSED_TOL_MM: f64 = 0.05;
 
 /// **How closely two cells must stand to be the same depth, when a place picks the cell it is
 /// named by**, mm.
@@ -3422,7 +3436,7 @@ pub struct UncutPlace {
 
 impl UncutPlace {
     /// The place as the failure/warning the check reports.
-    fn finding(self) -> Finding {
+    pub(crate) fn finding(self) -> Finding {
         Finding {
             kind: "missed_material",
             severity: self.severity,
@@ -3584,7 +3598,19 @@ fn uncut_masks<S: Simd>(simd: S, need: &[f64], field: &Field) -> (Vec<bool>, Vec
 /// height map can accuse a path of. Said out loud rather than swallowed, because a check that
 /// forgives a band of material without a word reads as a check that never saw it, and the post's
 /// header and the setup sheet carry the operator's copy.
-fn uncut_scan(
+fn uncut_scan(level: Level, target: &Target, field: &Field, stock: f64, program: &Program, limit: usize,
+    declined: &[DeclinedLevel]) -> (Vec<UncutPlace>, usize, usize, Option<String>) {
+    uncut_scan_with(level, target, field, stock, program, limit, declined, None)
+}
+
+/// Apply physical rotary exemptions before component labelling. The
+/// predicate receives the demanded depth for the cell in this view.
+pub(crate) fn rotary_uncut(target: &Target, field: &Field, program: &Program, covered: &dyn Fn(usize, f64) -> bool) -> Vec<UncutPlace> {
+    uncut_scan_with(Level::new(), target, field, field.stock, program, usize::MAX, &[], Some(covered)).0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn uncut_scan_with(
     level: Level,
     target: &Target,
     field: &Field,
@@ -3592,6 +3618,7 @@ fn uncut_scan(
     program: &Program,
     limit: usize,
     declined: &[DeclinedLevel],
+    covered: Option<&dyn Fn(usize, f64) -> bool>,
 ) -> (Vec<UncutPlace>, usize, usize, Option<String>) {
     let [cw, ch] = field.cell_size();
     let (nx, ny) = (field.nx, field.ny);
@@ -3599,6 +3626,14 @@ fn uncut_scan(
         return (Vec::new(), 0, 0, None);
     }
     let cells = nx * ny;
+    // Target::build may coarsen its raster independently of stock. Keep
+    // stock indices for the sweep callback and map only CAD lookups.
+    let aligned = (nx, ny, field.width, field.height) == (target.nx, target.ny, target.width, target.height);
+    let target_index = |at: usize| {
+        if aligned { return at; }
+        let [x, y] = field.cell_centre(at % nx, at / nx);
+        target.cell_of(x, y)
+    };
     // How deep the design says the stock must be cut at each cell, mm below its top: the part's
     // own surface where it has one, and the hole's own depth where it has none.
     //
@@ -3661,10 +3696,10 @@ fn uncut_scan(
                     let n = nj as usize * nx + ni as usize;
                     // Only the part's own material can bound a hole: a cell outside the footprint
                     // is the blank's margin, whose surface is the blank's own.
-                    if hole[n] || !target.present[n] {
+                    if hole[n] || !target.present[target_index(n)] {
                         continue;
                     }
-                    let b = target.bottom[n];
+                    let b = target.bottom[target_index(n)];
                     if b.is_finite() && -b > depth_of[c] {
                         depth_of[c] = -b;
                     }
@@ -3780,7 +3815,7 @@ fn uncut_scan(
             continue;
         }
         let (i, j) = (at % nx, at / nx);
-        let mine = target.top[at];
+        let mine = target.top[target_index(at)];
         let [cx, cy] = field.cell_centre(i, j);
         let mut unfair = target.pit_here(cx, cy);
         for dj in -2i64..=2 {
@@ -3794,13 +3829,13 @@ fn uncut_scan(
                 }
                 let n = nj as usize * nx + ni as usize;
                 let near = di.abs() <= 1 && dj.abs() <= 1;
-                if !target.present[n] {
+                if !target.present[target_index(n)] {
                     // The part's silhouette, or the blank's margin round it: one cell in from it
                     // is where the profile passes, and half a cell either way is air to one map
                     // and material to the other.
                     unfair |= near;
                 } else if mine.is_finite() {
-                    let t = target.top[n];
+                    let t = target.top[target_index(n)];
                     if t.is_finite() && (t - mine).abs() > step {
                         // A wall: the two maps cannot agree which level this cell is on. Two
                         // cells is the reach: each map places an edge to within the cell it
@@ -3813,7 +3848,7 @@ fn uncut_scan(
                         let (oi, oj) = (i as i64 - di, j as i64 - dj);
                         let mirrored = if oi >= 0 && oj >= 0 && oi < nx as i64 && oj < ny as i64 {
                             let o = oj as usize * nx + oi as usize;
-                            target.present[o].then(|| target.top[o])
+                            target.present[target_index(o)].then(|| target.top[target_index(o)])
                         } else {
                             None
                         };
@@ -3825,7 +3860,7 @@ fn uncut_scan(
                             unfair = true;
                         }
                     }
-                } else if near && target.top[n].is_finite() {
+                } else if near && target.top[target_index(n)].is_finite() {
                     // A hole's rim: this cell is air to the design, its neighbour is material.
                     unfair = true;
                 }
@@ -3861,7 +3896,7 @@ fn uncut_scan(
                         continue;
                     }
                     let at = j as usize * nx + i as usize;
-                    row.push(if !target.present[at] {
+                    row.push(if !target.present[target_index(at)] {
                         ' '
                     } else if !need[at].is_finite() {
                         '*'
@@ -3910,7 +3945,11 @@ fn uncut_scan(
     // too, and the sentence sums the ground in runs that met the threshold before and do not meet it
     // after — the places this check would have named and does not.
     let before = short.clone();
-    let excused = {
+    // Only the native 3-D cutter witness can excuse rotary stock.
+    // A ramp's deepest endpoint does not sweep the entire XY chord.
+    let excused = if covered.is_some() {
+        vec![false; cells]
+    } else {
         let mut excused = vec![false; cells];
         // The ground the standing cells live in: a move whose own reach cannot touch it owes
         // nothing here, and on a program with a million moves most of them are somewhere else.
@@ -4041,6 +4080,11 @@ fn uncut_scan(
         })
     };
     let (region_of, _regions, region_cells) = components(&wanted, nx, ny);
+    if let Some(covered) = covered {
+        for (i, left) in short.iter_mut().enumerate() {
+            if *left && covered(i, need[i]) { *left = false; }
+        }
+    }
     let (place_of, places, _) = components(&short, nx, ny);
     let missed_cells = short.iter().filter(|s| **s).count();
     if places == 0 {
@@ -4059,7 +4103,7 @@ fn uncut_scan(
             continue;
         }
         let p = place_of[at] as usize;
-        if let Some(z) = target.top.get(at).filter(|z| z.is_finite()) {
+        if let Some(z) = target.top.get(target_index(at)).filter(|z| z.is_finite()) {
             floor_depths[p] = floor_depths[p].max(-z);
         }
         let region = region_of[at] as usize;

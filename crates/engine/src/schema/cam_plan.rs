@@ -20,6 +20,7 @@ use crate::schema::cam::{CamFaceParam, CamJobView, CamToolParam};
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct CamPlanParams {
+    /// `setup` plans one placement. `part` stages the flat flip or all configured rotary indices atomically.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -1,4 +1,4 @@
-//! Flat machining access, derived from the trimmed B-rep before any stock cuts.
+//! Machining access, derived from the trimmed B-rep before any stock cuts.
 use super::cam::{CamJob, body_for_setup, operation_face};
 use crate::Session;
 use crate::schema::cam_plan::{AccessFeature as Feature, AccessReport};
@@ -428,10 +428,135 @@ pub(crate) fn discovery(s: &Session, job: &CamJob, site: u8, cmd: &'static str) 
     Ok(result)
 }
 
+pub(crate) fn physical_angle(a: f64) -> f64 {
+    let a = a.rem_euclid(360.);
+    if a == 0. || a == 360. { 0. } else { a }
+}
+
+/// The configured execution slots are not a declaration of which sides exist.
+pub(crate) fn rotary_views(job: &CamJob) -> Vec<f64> {
+    let mut views = Vec::new();
+    for a in (0..job.setup.setup_count()).map(|i| job.setup.index_of(i)).chain([0., 180., 90., 270.]) {
+        let angle = physical_angle(a);
+        if !views.contains(&angle) { views.push(angle); }
+    }
+    views
+}
+
+/// One obligation per physical face, owned by its most direct visible
+/// approach. A repeated angle is a second execution slot, never a second face.
+pub(crate) fn rotary_inventory(
+    s: &Session, job: &CamJob, report: &mut AccessReport, findings: &[crate::schema::cam::CamFinding], cell: f64,
+) -> std::result::Result<(), String> {
+    let frame = super::cam_stock::RotaryFrame::verification(job);
+    super::cam::check_field_cell("cam.verify", cell, frame.size).map_err(|e| e.to_string())?;
+    let datum = job.frame.top + (job.rotary_axis_z() - frame.axis_z);
+    let field = super::cam_field::Field::at_cell(frame.size, cell);
+    let [cw, ch] = field.cell_size();
+    let mut missed = Vec::new();
+    let mut owners = std::collections::BTreeMap::<usize, (f64, Feature)>::new();
+    for angle in rotary_views(job) {
+        let body = super::cam::plan::rotary_body_at(s, job, angle, "cam.verify").map_err(|e| e.to_string())?;
+        let faces = body.body.faces((body.body.size() * 2e-3).max(1e-9)).map_err(|e| e.to_string())?;
+        let top = body.body.exact_bounds().map_err(|e| e.to_string())?.max.z;
+        let side = format!("A{angle}°");
+        let mesh = body.body.mesh(&solidcraft_kernel::MeshTolerance::chord(super::cam::part_tessellation_tol(cell)))
+            .map_err(|e| e.to_string())?;
+        let mut triangles = Vec::new();
+        let mut ids = Vec::new();
+        for (t, id) in mesh.triangles.iter().zip(&mesh.tri_face) {
+            let Some(points) = mesh.tri(t) else { continue };
+            let [a,b,c] = points;
+            if (b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x) <= 1e-9 { continue; }
+            triangles.push(points.map(|p| [p.x-job.frame.centre.x, p.y-job.frame.centre.y, p.z-datum]));
+            ids.push(*id as usize);
+        }
+        let (grid, heights) = super::cam_verify::visible_faces(&triangles, &ids, &field);
+        // Axial walls are edge-on. Probe the free side of each wall facet
+        // along its outward normal. A blind bottom hides the reverse view.
+        let mut open_walls = std::collections::BTreeSet::new();
+        for (t, id) in mesh.triangles.iter().zip(&mesh.tri_face) {
+            let Some([a,b,c]) = mesh.tri(t) else { continue };
+            let nx = (b.y-a.y)*(c.z-a.z) - (b.z-a.z)*(c.y-a.y);
+            let ny = (b.z-a.z)*(c.x-a.x) - (b.x-a.x)*(c.z-a.z);
+            let norm = nx.hypot(ny);
+            if norm <= 1e-12 { continue; }
+            let offset = cw.hypot(ch) * 0.55 / norm;
+            let x = (a.x+b.x+c.x)/3. - job.frame.centre.x + nx*offset;
+            let y = (a.y+b.y+c.y)/3. - job.frame.centre.y + ny*offset;
+            let i = ((x+field.width*0.5)/cw).floor();
+            let j = ((y+field.height*0.5)/ch).floor();
+            if i >= 0. && i < field.nx as f64 && j >= 0. && j < field.ny as f64
+                && heights[j as usize * field.nx + i as usize] <= (a.z+b.z+c.z)/3. - datum + EPS {
+                open_walls.insert(*id as usize);
+            }
+        }
+        let visible: std::collections::BTreeSet<_> = grid.iter().copied().collect();
+        for miss in findings.iter().filter(|f| f.kind == "missed_material" && f.why.split(':').next() == Some(&side)) {
+            let i = ((miss.at[0]+field.width*0.5)/cw).floor() as usize;
+            let j = ((miss.at[1]+field.height*0.5)/ch).floor() as usize;
+            let face = grid.get(j*field.nx+i).copied().unwrap_or(usize::MAX);
+            missed.push((side.clone(), face, miss));
+        }
+        for face in faces {
+            let i = face.index;
+            let c = face.centroid;
+            let mut centre = [c.x - job.frame.centre.x, c.y - job.frame.centre.y];
+            let mut diameter_mm = None;
+            let (score, kind) = if let Some(n) = face.plane_normal {
+                if n.z <= EPS || !visible.contains(&i) { continue; }
+                let kind = if n.z < 1. - EPS { "slope" }
+                    else if top - c.z <= EPS { "face" } else { "floor" };
+                (n.z, kind)
+            } else {
+                match solidcraft_kernel::face_surface(&body.body, i) {
+                    Some(FaceSurface::Cylinder { origin, axis, radius }) if axis.vec().z.abs() > 1.-EPS => {
+                        if !open_walls.contains(&i) { continue; }
+                        centre = [origin.x - job.frame.centre.x, origin.y - job.frame.centre.y];
+                        diameter_mm = Some(2. * radius);
+                        (1., "cylindrical_wall")
+                    }
+                    Some(FaceSurface::Cone { axis, .. }) if axis.vec().z.abs() > 1.-EPS && visible.contains(&i) => (1., "cone"),
+                    _ if visible.contains(&i) => (0.5, "curved_surface"),
+                    _ => continue,
+                }
+            };
+            if owners.get(&i).is_some_and(|(old, _)| *old >= score) { continue; }
+            let feature = Feature {
+                side: side.clone(), kind: kind.into(), face: i, centre: Some(centre),
+                depth_mm: datum - c.z, diameter_mm, islands: 0,
+                slope_deg: (kind == "slope").then(|| score.clamp(0., 1.).acos().to_degrees()),
+            };
+            owners.insert(i, (score, feature));
+        }
+    }
+    report.required_features = owners.into_values().map(|(_, f)| f).collect();
+    for (side, id, miss) in missed {
+        // A through opening has no top triangle. Only attribute it to an
+        // axial wall if the representative point is actually inside it.
+        let feature = report.required_features.iter().find(|f| f.face == id)
+            .or_else(|| report.required_features.iter().find(|f| {
+                let [x,y] = f.centre.unwrap_or_default();
+                f.side == side && f.diameter_mm.is_some_and(|d| (miss.at[0]-x).hypot(miss.at[1]-y) <= d/2.)
+            }));
+        report.unmachined_features.push(Feature {
+            side, face: feature.map_or(0, |f| f.face),
+            kind: feature.map_or_else(|| "residual_stock".into(), |f| f.kind.clone()),
+            centre: Some([miss.at[0],miss.at[1]]), depth_mm: miss.into_mm-miss.at[2],
+            diameter_mm: feature.and_then(|f| f.diameter_mm), islands: 0, slope_deg: None,
+        });
+    }
+    report.part_complete &= report.unmachined_features.is_empty() && !report.required_features.is_empty();
+    Ok(())
+}
+
 pub(crate) fn report(s: &Session, job: &CamJob, ops: &[CamOperation], verified: bool) -> AccessReport {
     let planned_setups = ops.iter().map(|o| o.setup).collect::<std::collections::BTreeSet<_>>().len();
     if job.is_rotary() {
-        return AccessReport { planned_setups, required_setups: job.setup.setup_count(), ..Default::default() };
+        let absent = rotary_views(job).into_iter().filter(|a|
+            !(0..job.setup.setup_count()).any(|i| physical_angle(job.setup.index_of(i)) == *a)
+        ).count();
+        return AccessReport { planned_setups, required_setups: job.setup.setup_count() + absent, part_complete: verified, ..Default::default() };
     }
     let unavailable = || AccessReport { planned_setups, ..Default::default() };
     let Ok(a) = discovery(s, job, 0, "cam.plan") else { return unavailable() };

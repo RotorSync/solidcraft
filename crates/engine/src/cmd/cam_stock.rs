@@ -471,6 +471,34 @@ pub(crate) fn clip_segment_to_region(a: [f64; 2], b: [f64; 2], region: &Region) 
     out
 }
 
+/// Verification may inspect a side never indexed by the machine. Use one
+/// common swing datum for the CAD, native sweeps and all their projections.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct RotaryFrame {
+    pub size: [f64; 3],
+    pub axis_z: f64,
+}
+
+impl RotaryFrame {
+    pub fn configured(job: &crate::cmd::cam::CamJob) -> Self {
+        Self { size: job.stock_envelope(), axis_z: job.rotary_axis_z() }
+    }
+
+    pub fn verification(job: &crate::cmd::cam::CamJob) -> Self {
+        let mut frame = Self::configured(job);
+        let mut bottom = frame.axis_z + frame.size[2];
+        for angle in crate::cmd::cam_access::rotary_views(job) {
+            if let Some(section) = job.section_at(angle) {
+                frame.size[1] = frame.size[1].max(2. * section.y[0].abs().max(section.y[1].abs()));
+                frame.axis_z = frame.axis_z.min(-section.z[1]);
+                bottom = bottom.max(-section.z[0]);
+            }
+        }
+        frame.size[2] = bottom - frame.axis_z;
+        frame
+    }
+}
+
 impl StockModel {
     /// Return a conservative lower bound on the untouched floor thickness.
     /// Even when this is zero, Some proves vertical monotonicity. At fixed XY
@@ -573,9 +601,13 @@ impl StockModel {
     /// nothing to say that the box does not. A bar that is not square is different at each index:
     /// its surface stands where the bar's face is, and the cells beside it hold nothing at all.
     pub fn blank_of(job: &crate::cmd::cam::CamJob, a_deg: f64) -> Self {
-        let size = job.stock_envelope();
+        Self::blank_at(job, a_deg, PLAN_CELL_MM, RotaryFrame::configured(job))
+    }
+
+    fn blank_at(job: &crate::cmd::cam::CamJob, a_deg: f64, cell: f64, frame: RotaryFrame) -> Self {
+        let size = frame.size;
         let thickness = size[2].max(1e-3);
-        let axis_depth = (-job.rotary_axis_z()).clamp(0.0, thickness);
+        let axis_depth = (-frame.axis_z).clamp(0.0, thickness);
         let (mut sa, mut ca) = a_deg.to_radians().sin_cos();
         if sa.abs() < 1e-12 {
             sa = 0.0;
@@ -584,7 +616,7 @@ impl StockModel {
             ca = 0.0;
         }
         let Some(section) = job.blank_section() else {
-            let mut sm = StockModel::blank(size);
+            let mut sm = StockModel::from_field(Field::at_cell(size, cell));
             if job.is_rotary() {
                 let r_cyl = job.stock.size[1].min(job.stock.size[2]) * 0.5;
                 let [ox, oy] = job.setup.rotary.as_ref().map_or([0.0, 0.0], |r| r.centre);
@@ -599,7 +631,7 @@ impl StockModel {
             return sm;
         };
         if !section.is_bar() {
-            let mut sm = StockModel::blank(size);
+            let mut sm = StockModel::from_field(Field::at_cell(size, cell));
             if job.is_rotary() {
                 let r_cyl = job.stock.size[1].min(job.stock.size[2]) * 0.5;
                 let [ox, oy] = job.setup.rotary.as_ref().map_or([0.0, 0.0], |r| r.centre);
@@ -614,10 +646,10 @@ impl StockModel {
             return sm;
         }
         let at = section.at(a_deg);
-        let top = -job.blank_top_at(a_deg);
+        let top = -frame.axis_z - section.top_at(a_deg);
         let solid = at.z_span();
         let (y0, y1) = (at.y[0], at.y[1]);
-        let mut field = Field::on_section(size, PLAN_CELL_MM, top, solid, |_, y| y >= y0 && y <= y1);
+        let mut field = Field::on_section(size, cell, top, solid, |_, y| y >= y0 && y <= y1);
         field.blank_section = Some(crate::cmd::cam_field::BlankSectionConstraint::Rect {
             axis_depth,
             sa,
@@ -786,11 +818,23 @@ impl StockModel {
         target_a: f64,
         setup: u8,
     ) -> Self {
-        let mut out = StockModel::blank_of(job, target_a);
+        Self::project_rotary(job, prior, target_a, setup, PLAN_CELL_MM)
+    }
+
+    pub(crate) fn project_rotary(
+        job: &crate::cmd::cam::CamJob, prior: &[(f64, Field)], target_a: f64, setup: u8, cell: f64,
+    ) -> Self {
+        Self::project_in_frame(job, prior, target_a, setup, cell, RotaryFrame::configured(job))
+    }
+
+    pub(crate) fn project_in_frame(
+        job: &crate::cmd::cam::CamJob, prior: &[(f64, Field)], target_a: f64, setup: u8, cell: f64, frame: RotaryFrame,
+    ) -> Self {
+        let mut out = StockModel::blank_at(job, target_a, cell, frame);
         let is_cyl = job.blank_section().is_none_or(|s| !s.is_bar());
-        let size = job.stock_envelope();
+        let size = frame.size;
         let thickness = size[2].max(1e-3);
-        let axis_depth = (-job.rotary_axis_z()).clamp(0.0, thickness);
+        let axis_depth = (-frame.axis_z).clamp(0.0, thickness);
         let r_cyl = job.stock.size[1].min(job.stock.size[2]) * 0.5;
         let [ox, oy] = job
             .setup

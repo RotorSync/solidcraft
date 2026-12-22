@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Rotating real-world CAM regression harness for SolidCraft.
 
-Rotates across 12 distinct production geometries stored in `--models-dir`:
+Rotates across 13 cases on 12 distinct production geometries stored in `--models-dir`:
   1. pw10-plug         — 4th-axis rotary CPVC plug (verify OK, 0 failures, clean export no-force)
   2. cover-lid         — flat plate with 6 orbited countersinks, pockets, tabs, auto-deburr
   3. main-lid          — 987-face multi-level lid with auto-deburr across multiple levels
@@ -14,11 +14,12 @@ Rotates across 12 distinct production geometries stored in `--models-dir`:
  10. floating-housing  — CPVC housing (refuses unsafe 29.3 mm straight-shank cut on 12 mm flutes, verify OK)
  11. spindle           — aluminum spindle (aggregated plate-hole clamp advisories, verify OK, deburr)
  12. hh-hts-05          — two-sided bracket with setup and readback checks
+ 13. pw10-plug-fresh   — empty rotary job planned from STEP through tabbed return
 
 Usage:
   python3 scripts/cam_real_model_regression.py                  # rotate: run next 1 model
   python3 scripts/cam_real_model_regression.py --count 2        # rotate: run next 2 models
-  python3 scripts/cam_real_model_regression.py --all            # run all 12 models
+  python3 scripts/cam_real_model_regression.py --all            # run all 13 cases
   python3 scripts/cam_real_model_regression.py --model cover-lid --model pw10-plug
 """
 from __future__ import annotations
@@ -31,9 +32,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 
 MODELS_ORDER = [
     "pw10-plug",
+    "pw10-plug-fresh",
     "cover-lid",
     "main-lid",
     "adapter-ring",
@@ -192,34 +195,78 @@ def assert_no_safety_failures(name: str, verify: dict) -> dict:
     }
 
 
-def run_pw10_plug(cli: str, models_dir: pathlib.Path, timeout: int) -> dict:
+def run_pw10_plug(cli: str, models_dir: pathlib.Path, timeout: int, fresh: bool = False) -> dict:
+    name = "pw10-plug-fresh" if fresh else "pw10-plug"
     sc_path = models_dir / "pw10-plug-v9.sc"
-    if not sc_path.exists():
-        sc_path = pathlib.Path("/tmp/v9_step38.sc")
-    if not sc_path.exists():
-        raise FileNotFoundError(f"Missing {models_dir / 'pw10-plug-v9.sc'} (and /tmp/v9_step38.sc)")
+    angles = [0, 180, 90, 270, 0]
+    steps = [{"command": "doc.open", "params": {"path": str(sc_path)}}]
+    if fresh:
+        # Use only the physical tool rack from the saved reference. Import
+        # the STEP independently, with no saved operations or cut geometry.
+        with zipfile.ZipFile(sc_path) as archive:
+            rack = json.loads(archive.read("document.json"))["cam"]["tools"]
+        tools = [{**{k: v for k, v in t.items() if k not in ("cut", "material")}, **t["cut"]} for t in rack]
+        steps = [
+            {"command": "file.new", "params": {}},
+            {"command": "file.insert_step", "params": {"path": str(models_dir / "pw10-plug.step")}},
+            {"command": "solid.remove", "params": {"bodies": ["Plug potting"]}},
+            {"command": "solid.move", "params": {"bodies": ["Plug body"], "angle": "75 deg",
+                                                  "axis": [0, 0, 1], "origin": [0, 0, 0]}},
+            {"command": "cam.job.create", "params": {
+                "machine": "carvera_c1", "material": "cpvc", "tools": tools,
+                "face": {"body": "Plug body", "index": 11}, "part_offset": [23.9, 0, 0],
+                "rotary": {"shape": "rect", "length": 74, "width": 29, "height": 13,
+                           "chuck_clearance": 45.1},
+                "placements": [{"a_deg": a} for a in angles],
+            }},
+            {"command": "cam.plan", "params": {"scope": "part", "outline": {
+                "skin_mm": 0, "tabs": {"count": 1, "width": 6, "height": 5.5},
+            }}},
+            {"command": "cam.job", "params": {}},
+            {"command": "cam.plan.accept", "params": {}},
+        ]
     with tempfile.TemporaryDirectory() as td:
-        nc_path = str(pathlib.Path(td) / "pw10_reg.nc")
-        res, dt, _ = run_cli(
-            cli,
-            [
-                {"command": "doc.open", "params": {"path": str(sc_path)}},
-                {"command": "cam.verify", "params": {}},
-                {"command": "cam.gcode.export", "params": {"path": nc_path}},
-            ],
-            timeout=timeout,
-        )
+        nc = pathlib.Path(td) / "pw10_reg.nc"
+        steps.extend([
+            {"command": "cam.job", "params": {}},
+            {"command": "cam.verify", "params": {}},
+            {"command": "cam.gcode.export", "params": {"path": str(nc)}},
+        ])
+        res, dt, _ = run_cli(cli, steps, timeout=timeout)
+        ops = res[-3]["job"]["operations"]
+        if fresh and (res[6]["job"]["operations"] or
+                      [o["id"] for o in res[5]["ops"]] != [o["id"] for o in ops]):
+            raise AssertionError("rotary preview and atomic accept disagree")
+        counts = [sum(o["setup"] == side for o in ops) for side in "abcde"]
+        if not all(counts) or sum(counts) != len(ops) or any(
+                o["a_deg"] != angles["abcde".index(o["setup"])] for o in ops):
+            raise AssertionError(f"{name}: wrong rotary sequence {counts}")
+        if (ops[-1]["op"] != "contour" or ops[-1]["setup"] != "e"
+                or not ops[-1].get("tabs") or ops[-1]["tabs"]["count"] != 1
+                or ops[-1]["tabs"]["width"] != 6 or ops[-1]["tabs"]["height"] != 5.5):
+            raise AssertionError(f"{name}: missing tabbed return")
         ver = res[-2]
-        info = assert_no_safety_failures("pw10-plug", ver)
-        if ver.get("verdict") != "OK" or ver.get("failures", 1) != 0:
-            raise AssertionError(f"pw10-plug verify failed: {info}")
-        rb = res[-1].get("readback", {})
-        if rb.get("round_trip") is not True or rb.get("same_findings") is not True or rb.get("faults") != []:
-            raise AssertionError(f"pw10-plug readback failed: {rb}")
-        sz = pathlib.Path(nc_path).stat().st_size
-        if sz < 50_000:
-            raise AssertionError(f"pw10-plug exported G-code unexpectedly small: {sz} bytes")
-        return {"wall_s": round(dt, 2), "ops": 52, "deburr": 0, "export_bytes": sz, **info}
+        info = assert_no_safety_failures(name, ver)
+        if (ver.get("verdict") != "OK" or ver.get("failures", 1) != 0 or info["missed_cells"] != 0
+                or info["missed_places"] != 0 or ver["part_complete"] is not True
+                or ver["unmachined_features"] or not ver["required_features"]
+                or ver["required_setups"] != 5 or ver["planned_setups"] != 5):
+            raise AssertionError(f"{name} verify failed: {info}")
+        features = ver["required_features"]
+        if ({f["side"] for f in features} != {f"A{a}°" for a in angles}
+                or len({f["face"] for f in features}) != len(features)):
+            raise AssertionError(f"{name}: missing or duplicated rotary face ownership")
+        if fresh and (res[5]["part_complete"] is not True or res[5]["required_features"] != features
+                      or res[5]["unmachined_features"] or res[5]["required_setups"] != 5):
+            raise AssertionError("rotary preview and final coverage disagree")
+        rb = res[-1]["readback"]
+        if (rb.get("round_trip") is not True or rb.get("same_findings") is not True
+                or rb.get("faults") != [] or type(rb.get("moves")) is not int or rb["moves"] <= 0):
+            raise AssertionError(f"{name} readback failed: {rb}")
+        sz = nc.stat().st_size
+        if not fresh and (counts != [10, 36, 1, 1, 4] or sz != 959_693):
+            raise AssertionError(f"saved rotary baseline changed: {counts}, {sz} bytes")
+        return {"wall_s": round(dt, 2), "ops": len(ops), "slots": counts, "faces": len(features), "export_bytes": sz, **info}
 
 
 def run_flat_case(
@@ -380,6 +427,8 @@ def run_hh_hts_05(cli: str, models_dir: pathlib.Path, timeout: int) -> dict:
 def run_model(name: str, cli: str, models_dir: pathlib.Path, timeout: int) -> dict:
     if name == "hh-hts-05":
         return run_hh_hts_05(cli, models_dir, timeout)
+    if name == "pw10-plug-fresh":
+        return run_pw10_plug(cli, models_dir, timeout, fresh=True)
     if name == "pw10-plug":
         return run_pw10_plug(cli, models_dir, timeout)
     if name == "cover-lid":
