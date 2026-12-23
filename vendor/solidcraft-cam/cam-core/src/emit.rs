@@ -690,3 +690,10 @@ pub(crate) mod test_support {
         out
     }
 }
+/// Forced clearance at an already swept point. Do not coalesce the same-XY
+/// lift as an ordinary link, or accelerate the descent through loose chips.
+pub(crate) fn shed_chips(out: &mut Vec<crate::model::Segment>, [x, y, z]: [f64; 3], safe: f64, plunge: f64) {
+    use crate::model::Segment;
+    out.push(Segment::Rapid { to: [x, y, safe] });
+    out.push(Segment::Feed { to: [x, y, z], feed: plunge, air_reentry: true });
+}

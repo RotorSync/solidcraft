@@ -1457,6 +1457,249 @@ fn adapt_pocket(job: &CamJob, op: &mut PlanOp) -> Option<f64> {
     Some(tool.tool.diameter)
 }
 
+/// Use the same chord walk and entry limit as verification. A sustained rate
+/// survives at least a quarter second of cutting, even across tiny helix chords.
+fn cutting_rates(op: &cam_core::model::Operation, stock: &StockModel, d: f64, spring: bool) -> (f64, f64) {
+    let mut field = stock.field().clone();
+    let (mut moves, mut segments) = (Vec::new(), Vec::new());
+    super::cam::push_moves(op, 0, d / 2., &mut None, super::cam::PATH_CHORD, &mut moves, &mut segments);
+    let (mut low, mut high) = (f64::INFINITY, 0.0_f64);
+    let (mut rate, mut seconds) = (0.0_f64, 0.);
+    for (m, i) in moves.iter().zip(segments) {
+        let Some(p) = m.start else { continue };
+        if m.kind == "rapid" {
+            seconds = 0.;
+            continue;
+        }
+        if matches!(op.segments.get(i as usize), Some(cam_core::model::Segment::Feed { air_reentry: true, .. })) {
+            continue;
+        }
+        let q = m.end;
+        let xy = (p[0] - q[0]).hypot(p[1] - q[1]);
+        let cutting = field.sweep(p, q, d / 2., crate::cmd::cam_field::Tip::Flat).is_some();
+        if !cutting && !spring {
+            continue;
+        }
+        let f = super::cam_readback::descent_limit(p, q, op.settings.plunge).map_or(m.feed, |cap| m.feed.min(cap));
+        if f <= 0. {
+            continue;
+        }
+        high = high.max(f);
+        // Axial thrust has a separate prescription. A descending helix is lateral.
+        let effective = if xy <= 1e-6 { f / cam_verify::PLUNGE_SHARE } else { f };
+        if (effective - rate).abs() > 0.05 {
+            rate = effective;
+            seconds = 0.;
+        }
+        seconds += xy.hypot(p[2] - q[2]) * 60. / f;
+        if seconds >= 0.25 {
+            low = low.min(rate);
+        }
+    }
+    (low, high)
+}
+
+fn coupled_rates(job: &CamJob, tool: &JobTool, spec: &CamOperation, target: f64, slow: f64, fast: f64, base: [f64; 3]) -> Option<[f64; 3]> {
+    if !tool.allows_thermal_rates(spec) {
+        return None;
+    }
+    let [rpm, feed, plunge] = base;
+    let teeth = f64::from(tool.tool.flutes);
+    let machine = &job.machine;
+    let max_chip = cam_verify::band_for(&job.material)?.hi.min(cam_verify::max_chipload_of(tool).unwrap_or(f64::INFINITY));
+    let top = rpm.min(tool.tool.rpm).min(machine.spindle.max_rpm).min(slow / (target * teeth));
+    if !top.is_finite() || teeth <= 0. || target <= 0. {
+        return None;
+    }
+    for i in 0..64 {
+        let n = ((top / 500. + 1e-9).floor() - f64::from(i)) * 500.;
+        if n < machine.spindle.min_rpm || n <= 0. {
+            break;
+        }
+        let cap = (max_chip * teeth * n - 0.1).min(machine.feeds.max_feed_xy);
+        // Preserve the slow segment. Cap faster programmed laps when the
+        // new tooth load would exceed the cutter's published ceiling.
+        let lateral = feed.min((cap * 10.).floor() / 10.);
+        let peak = if fast > feed { fast } else { fast.min(lateral) };
+        let entry = plunge.min(lateral).min(machine.feeds.max_feed_z.unwrap_or(machine.feeds.max_feed_xy));
+        if peak <= cap && lateral >= target * teeth * n && entry >= target * teeth * n * cam_verify::PLUNGE_SHARE {
+            return Some([n, lateral, entry]);
+        }
+    }
+    None
+}
+
+/// Capping nominal feed can also slow adaptive lanes. Test the regenerated
+/// path before accepting any RPM change, including a proportionally lower one.
+fn meets_thermal_target(sustained: f64, rpm: f64, teeth: f64, target: f64) -> bool {
+    sustained + 1e-6 >= target * rpm * teeth
+}
+
+/// Final pricing runs after strategy selection, power and spring mitigation.
+/// Replay the resolved predecessor so a repeated finish remains a spring.
+fn price_thermoplastics(
+    s: &Session,
+    job: &CamJob,
+    body: Option<&solidcraft_doc::ModelBody>,
+    ops: &mut [PlanOp],
+    held: &StockModel,
+    warnings: &mut Vec<String>,
+    cmd: &'static str,
+) {
+    let Some(resin) = cam_core::ops::thermal::resin(&job.material) else { return };
+    let eligible = |row: &PlanOp| {
+        row.state == "proposed"
+            && matches!(row.spec.op.as_str(), "pocket" | "adaptive" | "bore" | "rest" | "contour")
+            && job.tool_for(row.spec.tool).is_some_and(|tool| tool.tool.is_flat() && tool.allows_thermal_rates(&row.spec))
+    };
+    let Some(end) = ops.iter().rposition(eligible) else { return };
+    let mut preview = job.clone();
+    let mut live = held.clone();
+    for row in ops[..=end].iter_mut().filter(|o| o.state == "proposed") {
+        // A generated spring must repeat the finish with the same axial
+        // setting even if thermal pricing lightened that finish.
+        let mut chosen = row.spec.clone();
+        if eligible(row) && row.spec.op == "contour" && row.spec.cut_typed.is_empty()
+            && let Some(parent) = row.spec.after.as_ref()
+            && let Some(prior) = preview.setup.operations.last()
+            && prior.id == *parent && prior.after.is_some() && prior.cut.stock_to_leave == Some(0.)
+            && prior.thermal_cut.is_some()
+        {
+            chosen.cut.stepdown = prior.cut.stepdown;
+        }
+        let spec = &chosen;
+        // Bore ordering uses the previous operation's final XY, even when
+        // that operation (for example a facing pass) needs no repricing.
+        let built = plan_proposed_on_face(s, &preview, spec, Some(&live), cmd);
+        if !eligible(row) {
+            if let Ok((op, place)) = built {
+                preview.placement.insert(spec.id.clone(), place);
+                preview.operations.push(op);
+            }
+        } else if let Some(tool) = job.tool_for(spec.tool)
+            && let Ok((mut op, mut place)) = built
+        {
+            let d = tool.tool.diameter;
+            let spring = spec.op == "contour"
+                && spec.after.as_ref().is_some_and(|id| {
+                    preview.setup.operations.iter().any(|prior| &prior.id == id && prior.after.is_some() && prior.cut.stock_to_leave == Some(0.))
+                });
+            // A spring's 90% reduction is applied by the contour planner during
+            // replay. Persist its input feed, never the already reduced result.
+            let base =
+                spec.thermal_cut.unwrap_or([tool.tool.rpm, if spring { tool.settings.feed } else { op.settings.feed }, op.settings.plunge]);
+            let target = cam_verify::material_chipload(&job.material, d).map(|(chip, _)| resin.target(chip));
+            let (slow, fast) = cutting_rates(&op, &live, d, spring);
+            let hot = target.is_some_and(|chip| slow < chip * base[0] * f64::from(tool.tool.flutes));
+            let clear = d <= 2.5 && spec.op != "contour" && -op.min_z() >= d;
+            if hot || clear {
+                let rates = target.and_then(|chip| coupled_rates(job, tool, spec, chip, slow, fast, base));
+                let mut trial = spec.clone();
+                trial.thermal_cut = rates.or_else(|| clear.then_some(base));
+                // The flex-limited outline was certified at ap * feed / RPM.
+                // Keep that load budget when a slower spindle takes a thicker chip.
+                if let Some([n,feed,_]) = rates
+                    && spec.op == "contour" && !spring && n < base[0]
+                    && let Some(ap) = spec.cut.stepdown
+                    && !spec.cut_typed.iter().chain(&job.setup.cut_typed).any(|k| k == "stepdown")
+                {
+                    let saved = job.setup.tools.iter().find(|t| t.number == tool.number).unwrap_or(&job.setup.tool);
+                    let pinned = saved.step_pins.as_ref().map_or(saved.cut.is_some(), |pins| pins.iter().any(|k| k == "stepdown"));
+                    let limit = (ap * (base[1]/feed) * (n/base[0]) * 1000.).floor() / 1000.;
+                    if limit < ap {
+                        if pinned || limit < PASS_FLOOR_MM {
+                            trial.thermal_cut = None;
+                            warnings.push(format!("{} — retained RPM to respect the axial load limit.", spec.id));
+                        } else {
+                            trial.cut.stepdown = Some(limit);
+                        }
+                    }
+                }
+                if hot && rates.is_none() {
+                    warnings.push(format!("{} — no feasible anti-melt RPM. Open the slot or reduce engagement.", spec.id));
+                }
+                // Require full clearance links around evacuation operations.
+                // Wave 9 proposals retained efficient links on their rate tuples.
+                if clear {
+                    trial.efficient_links = false;
+                }
+                // A rejected speed change must not also discard the clearing
+                // lifts. Rebuild those at the original rates under the same checks.
+                let fallback = (clear && rates.is_some()).then(|| CamOperation {
+                    thermal_cut: Some(base), efficient_links: false, ..spec.clone()
+                });
+                for (trial, check_target) in std::iter::once((trial, rates.is_some())).chain(fallback.map(|op| (op, false))) {
+                    if trial.thermal_cut.is_none() || trial == *spec {
+                        break;
+                    }
+                    if let Ok((candidate, placement)) = plan_proposed_on_face(s, &preview, &trial, Some(&live), cmd) {
+                        let n = candidate.settings.rpm.unwrap_or(tool.tool.rpm);
+                        let (lo, hi) = cutting_rates(&candidate, &live, d, spring);
+                        let limit = cam_verify::max_chipload_of(tool)
+                            .unwrap_or(f64::INFINITY)
+                            .min(cam_verify::band_for(&job.material).map_or(f64::INFINITY, |b| b.hi));
+                        let teeth = f64::from(tool.tool.flutes);
+                        if check_target && target.is_some_and(|chip| !meets_thermal_target(lo, n, teeth, chip)) {
+                            warnings.push(format!("{} — retained original rates. Open the slot or reduce engagement to meet the anti-melt target.", spec.id));
+                        } else if hi <= limit * n * teeth
+                            && !cam_verify::power_of(
+                                &job.material,
+                                &spec.op,
+                                d,
+                                candidate.settings.stepdown,
+                                candidate.settings.stepover,
+                                hi,
+                                Some(job.machine.spindle.power_w),
+                            )
+                            .is_some_and(|p| p.fails())
+                        {
+                            chosen = trial;
+                            op = candidate;
+                            place = placement;
+                            break;
+                        } else {
+                            warnings.push(format!("{} — thermal adjustment exceeds the tool or power limit.", spec.id));
+                        }
+                    } else {
+                        warnings.push(format!("{} — could not certify thermal adjustment.", spec.id));
+                    }
+                }
+            }
+            // Also replay the baseline when pricing was infeasible or a no-op.
+            if chosen != row.spec || row.motion != op.segments {
+                let measured = numbers_of(&preview, &op, &place, Some(tool), map_cell_of(Some(&live)));
+                install_measurement(row, chosen, measured);
+            }
+            preview.placement.insert(row.spec.id.clone(), place);
+            preview.operations.push(op);
+        }
+        take_target(&mut live, job, body, &row.target, &row.motion, row.tool_diameter, row.spec.tool);
+        preview.setup.operations.push(row.spec.clone());
+    }
+
+    // Joining at acceptance drops a duplicate approach rapid on flat jobs.
+    // Keep the same endpoints on the rows used for the final stock replay.
+    let (full, safe) = (job.settings.retract_z, job.settings.safe_z);
+    if safe >= 1. && full > safe && !job.is_rotary() && job.keepouts.is_empty() && job.fixtures.is_empty() && job.setup.setup_count() == 1 {
+        use super::cam::job::{allows_flat_link, join_flat_motion};
+        // A reused predecessor may already have a shortened exit. Restore it
+        // before joining to the regenerated approach, just as acceptance does.
+        let mut rows = ops.iter_mut().filter(|r| r.state == "proposed");
+        let Some(mut prev) = rows.next() else { return };
+        for next in rows {
+            if let Some(cam_core::model::Segment::Rapid { to }) = prev.motion.last_mut()
+                && to[2] == safe
+            {
+                to[2] = full;
+            }
+            if prev.spec.tool == next.spec.tool && allows_flat_link(&prev.spec) && allows_flat_link(&next.spec) {
+                join_flat_motion(&mut prev.motion, &mut next.motion, full, safe);
+            }
+            prev = next;
+        }
+    }
+}
+
 /// Defaults belong only to newly proposed operations.
 fn planned_op(kind: &str) -> CamOperation {
     CamOperation {
@@ -1493,17 +1736,13 @@ fn open_ground(ground: &Region, part: Option<&cam_verify::Target>, floor: f64) -
 }
 
 fn plastic_steps(material: &str) -> Option<(f64, f64, f64)> {
-    let m = material.to_ascii_lowercase();
-    Some(if m.contains("cpvc") {
-        (0.60, 0.30, 0.45)
-    } else if m.contains("pvc") {
-        (0.60, 0.35, 0.50)
-    } else if ["delrin", "acetal", "pom", "hdpe"].iter().any(|k| m.contains(k)) {
-        (0.65, 0.40, 0.50)
-    } else if m.contains("acryl") || m.contains("pmma") {
-        (0.55, 0.25, 0.40)
-    } else {
-        return None;
+    use cam_core::ops::thermal::{resin, Resin};
+    Some(match resin(material)? {
+        Resin::Cpvc => (0.60, 0.30, 0.45),
+        Resin::Pvc => (0.60, 0.35, 0.50),
+        Resin::Acetal | Resin::Hdpe => (0.65, 0.40, 0.50),
+        Resin::Acrylic => (0.55, 0.25, 0.40),
+        _ => return None,
     })
 }
 
@@ -2269,7 +2508,7 @@ fn plan_set(s: &mut Session, p: &Value) -> Result<Value> {
     let mut stock = plan_start_stock(s, job, current_spec.setup, CMD)?;
     let mut set_replay_notes: Vec<String> = Vec::new();
     replay_held_rows(s, job, current_spec.setup, &mut stock, &mut set_replay_notes, CMD);
-    let held_stock = job.is_rotary().then(|| stock.clone());
+    let held_stock = (job.is_rotary() || cam_verify::rubs_when_thin(&job.material)).then(|| stock.clone());
     for row in plan.ops.iter().take(position) {
         if row.state == "proposed" {
             take_target(&mut stock, job, setup_body.as_ref(), &row.target, &row.motion, row.tool_diameter, row.spec.tool);
@@ -2656,6 +2895,9 @@ fn plan_set(s: &mut Session, p: &Value) -> Result<Value> {
     if staged_plan.order_by_cutter && !staged_plan.order.pinned {
         let order = plan_order(job, setup_body.as_ref(), &mut staged_plan.ops, false, held_stock.as_ref().unwrap_or(&stock));
         staged_plan.order = order;
+    }
+    if let Some(held) = held_stock.as_ref() {
+        price_thermoplastics(s, job, setup_body.as_ref(), &mut staged_plan.ops, held, &mut staged_plan.warnings, CMD);
     }
     // R8-P1-01: Refresh `plan.hold` after re-tooling/re-ordering (when hold checks are enabled)
     // so `plan_accept` never reads a stale hold!
@@ -3789,6 +4031,7 @@ fn build(s: &mut Session, q: &CamPlanParams, cmd: &'static str) -> Result<Plan> 
     order.pinned = pinned;
     let planned_job = widened_rack.as_ref().unwrap_or(&plan);
     mitigate_finishes(s, planned_job, setup_body.as_ref(), &mut pass.ops, &pass.held_stock, &mut warnings, cmd);
+    price_thermoplastics(s, planned_job, setup_body.as_ref(), &mut pass.ops, &pass.held_stock, &mut warnings, cmd);
     // Mitigation can expand a single outline into three rows on the
     // same cutter. Carry the new dependencies into the order and load sheet.
     if order.after.len() < pass.ops.len() {
@@ -8202,10 +8445,7 @@ fn finish_attempt(
     // Auto-deburr runs after final tool selection, stamping, power clamping, and ordering
     // against staged real cutter sweeps so preview and `cam.plan.accept` certify identically.
 
-    // **The spindle's watts, before the row is offered.** A plan that proposed a pass `cam.verify`
-    // refuses would be a proposal nobody can post; this holds every row to the same model, and says
-    // what the reduction cost (see [`hold_power`]).
-    hold_power(job, &mut ops, &mut warnings);
+    // Select the opening strategy before pricing the final feed and spindle speed.
     let strategy = q.strategy.as_deref().unwrap_or("auto");
     let explicit = strategy != "auto" || q.entry.is_some() || q.ramp_angle.is_some();
     let heavy = |op: &PlanOp| {
@@ -8213,7 +8453,6 @@ fn finish_attempt(
             && op.tool_source != "operator"
             && job.tool_for(op.spec.tool).is_some_and(|t| !t.settings.pin_feed && t.auto_rates)
             && op.spec.cut_typed.is_empty()
-            && op.spec.thermal_cut.is_none()
             && op.passes >= 4
             && op.area >= 8. * op.tool_diameter.powi(2)
             && op.passes as f64 * op.stepdown >= 2. * op.tool_diameter
@@ -8285,6 +8524,29 @@ fn finish_attempt(
                         Err(_) => {}
                     }
                 }
+            }
+            take_target(&mut live, job, part_body, &op.target, &op.motion, op.tool_diameter, op.spec.tool);
+            if op.leave > 0. {
+                preview.setup.operations.push(CamOperation { setup: site, ..op.spec.clone() });
+            }
+        }
+    }
+    // A power hold can change the path before sequencing, even for tools
+    // that are ineligible for final thermal pricing. Replay changed rows
+    // against their actual incoming stock.
+    let rates = |o: &PlanOp| (o.spec.cut.stepdown, o.spec.cut.feed, o.spec.thermal_cut);
+    let before: Vec<_> = ops.iter().map(rates).collect();
+    hold_power(job, &mut ops, &mut warnings);
+    if let Some(last) = ops.iter().zip(&before).rposition(|(op, old)| rates(op) != *old) {
+        let mut live = held_stock.clone();
+        let mut preview = job.clone();
+        for (op, old) in ops[..=last].iter_mut().zip(before) {
+            if op.state != "proposed" {
+                continue;
+            }
+            if rates(op) != old {
+                let m = measure_on(s, &preview, &op.spec, Some(&live), site, cmd)?;
+                install_measurement(op, op.spec.clone(), m);
             }
             take_target(&mut live, job, part_body, &op.target, &op.motion, op.tool_diameter, op.spec.tool);
             if op.leave > 0. {
@@ -18337,6 +18599,167 @@ mod cam_wave3 {
             tool.auto_rates = false;
             assert!(solve(job, &tool, &spec, 7.).is_none());
         }
+    }
+
+    #[test]
+    fn wave21_cpvc_v10_rates() {
+        let s = confined_proposal();
+        let job = s.cam.as_ref().unwrap();
+        let mut tool = job.tools[0].clone();
+        tool.library = None;
+        for (d, slow, n, expected) in
+            [(1.5, 240., 8000., 6000.), (1.5, 280., 8000., 7000.), (3.175, 300., 10000., 7500.), (3.175, 360., 10000., 9000.)]
+        {
+            tool.tool.diameter = d;
+            let target = cam_core::ops::thermal::Resin::Cpvc.target(cam_verify::material_chipload("cpvc", d).unwrap().0);
+            let rates = coupled_rates(job, &tool, &planned_op("contour"), target, slow, 600., [n, 600., 240.]).unwrap();
+            assert_eq!(rates, [expected, 600., 240.]);
+        }
+    }
+
+    #[test]
+    fn wave21_thermal_pins_and_limits() {
+        let mut s = confined_proposal();
+        let job = s.cam.as_mut().unwrap();
+        let mut tool = job.tools[0].clone();
+        let solve = |j: &CamJob, t: &JobTool| coupled_rates(j, t, &planned_op("bore"), 0.040, 240., 600., [8000., 600., 240.]);
+        assert!(solve(job, &tool).is_some());
+        tool.settings.pin_feed = true;
+        assert!(solve(job, &tool).is_none());
+        tool.settings.pin_feed = false;
+        job.machine.spindle.min_rpm = 6500.;
+        assert!(solve(job, &tool).is_none());
+    }
+
+    #[test]
+    fn wave21_infeasible_adaptive_rpm_rejected() {
+        let s = adaptive_plate("o-flute-bits/spiral-o-3-175-17mm");
+        let job = s.cam.as_ref().unwrap();
+        let plan = s.cam_plan.as_ref().unwrap();
+        let row = plan.ops.iter().find(|o| o.spec.op == "adaptive").unwrap();
+        let tool = &job.tools[0];
+        assert!(row.spec.thermal_cut.is_none());
+        assert!(plan.warnings.iter().any(|w| w.contains(&row.spec.id) && w.contains("retained original rates")), "{:?}", plan.warnings);
+        let rates = coupled_rates(job, tool, &planned_op("adaptive"), 0.040, 144., 800., [8000., 800., 240.]).unwrap();
+        assert_eq!(rates[0], 3500.);
+        assert!(meets_thermal_target(144., rates[0], 1., 0.040));
+        // The capped nominal feed re-prices this engagement-limited lane to F105.
+        assert!(!meets_thermal_target(105., rates[0], 1., 0.040));
+    }
+
+    #[test]
+    fn wave21_power_preview_survives_rejected_thermal_trial() {
+        let mut s = confined_proposal();
+        let mut plan = s.cam_plan.take().unwrap();
+        let row = plan.ops.iter_mut().find(|o| o.spec.thermal_cut.is_some()).unwrap();
+        let id = row.spec.id.clone();
+        let old = row.motion.clone();
+        let job = s.cam.as_ref().unwrap();
+        let mut limited = job.clone();
+        let tool = &job.tools[0];
+        row.spec.thermal_cut = None;
+        row.feed = tool.settings.feed;
+        row.plunge = tool.settings.plunge;
+        row.rpm = tool.tool.rpm;
+        let d = row.tool_diameter;
+        limited.machine.spindle.min_rpm = row.rpm;
+        limited.machine.spindle.power_w = cam_verify::power_of("CPVC", "pocket", d, row.stepdown, d, row.feed, Some(200.)).unwrap().watts * 0.5;
+        let mut warnings = Vec::new();
+        let prior = row.stepdown;
+        hold_power(&limited, std::slice::from_mut(row), &mut warnings);
+        assert!(row.stepdown < prior && row.spec.thermal_cut.is_none());
+        let held = plan_start_stock(&s, job, 0, "cam.plan").unwrap();
+        price_thermoplastics(&s, &limited, None, &mut plan.ops, &held, &mut warnings, "cam.plan");
+        let row = plan.ops.iter().find(|o| o.spec.id == id).unwrap();
+        assert!(row.spec.thermal_cut.is_none());
+        let motion = row.motion.clone();
+        assert_ne!(motion, old);
+        plan.prefix = None;
+        s.cam_plan = Some(plan);
+        s.execute("cam.plan.accept", &json!({})).unwrap();
+        let op = s.cam.as_ref().unwrap().operations.iter().find(|op| op.id == id).unwrap();
+        assert_eq!(motion, op.segments);
+    }
+
+    #[test]
+    fn wave21_spring_rpm_restore() {
+        let words = cam_post::spindle::spindle_plan([("T1", Some(9000.)), ("T1", Some(7500.)), ("T1", None)], [("T1", 10000.)], 3.);
+        assert_eq!(words.iter().filter(|w| w.on).map(|w| w.rpm).collect::<Vec<_>>(), [9000., 7500., 10000.]);
+        assert!(words.iter().all(|w| w.dwell_s == 3.));
+    }
+
+    fn thermal_slot() -> Session {
+        let mut s = block();
+        s.execute("solid.box", &json!({"length":24,"width":2.3,"height":8,"corner":[7,7,2.1],"body_name":"Tail"})).unwrap();
+        s.execute("solid.combine", &json!({"target":"Block","tools":["Tail"],"operation":"cut"})).unwrap();
+        s.selection = vec![crate::Sel::Body { name: "Block".into() }];
+        s.execute(
+            "cam.job.create",
+            &json!({"material":"CPVC","stock":[50.,30.,8.],
+            "tools":[{"number":3,"library":"o-flute-bits/spiral-o-1-5-8mm"}]}),
+        )
+        .unwrap();
+        s.execute("cam.plan", &json!({"auto_load":false,"strategy":"offset"})).unwrap();
+        s
+    }
+
+    #[test]
+    fn wave21_face_sets_bore_order() {
+        let mut s = block();
+        for (name, y) in [("Low", 5.), ("High", 15.)] {
+            s.execute("solid.cylinder", &json!({"base":[20,y,3],"radius":2.5,"height":6,"body_name":name})).unwrap();
+        }
+        s.execute("solid.combine", &json!({"target":"Block","tools":["Low","High"],"operation":"cut"})).unwrap();
+        s.selection = vec![crate::Sel::Body { name: "Block".into() }];
+        s.execute("cam.job.create", &json!({"material":"CPVC","stock":[50.,30.,8.5],"face_allowance":0.5,
+            "tools":[{"number":1,"library":"o-flute-bits/spiral-o-3-175-17mm"}]})).unwrap();
+        s.execute("cam.plan", &json!({"auto_load":false})).unwrap();
+        let ops = &s.cam_plan.as_ref().unwrap().ops;
+        let pair = ops.windows(2).find(|w| w[0].spec.op == "face" && w[1].spec.op == "bore").unwrap();
+        assert_eq!(pair[0].spec.tool, pair[1].spec.tool);
+        assert!(matches!(&pair[1].target, Target::Bore { holes, .. } if holes.len() == 2));
+        let (id, motion) = (pair[1].spec.id.clone(), pair[1].motion.clone());
+        assert!(pair[0].motion.last().unwrap().to()[1] * motion[0].to()[1] > 0.);
+        s.execute("cam.plan.accept", &json!({})).unwrap();
+        assert_eq!(motion, s.cam.as_ref().unwrap().operations.iter().find(|op| op.id == id).unwrap().segments);
+    }
+
+    #[test]
+    fn wave21_accept_reopen() {
+        let mut s = thermal_slot();
+        let row = s.cam_plan.as_ref().unwrap().ops.iter().find(|o| o.spec.op == "pocket").unwrap();
+        let id = row.spec.id.clone();
+        let motion = row.motion.clone();
+        assert!(row.spec.thermal_cut.is_some());
+        assert!(motion.windows(3).any(|w| w[0].to()[2] < -1. && w[1].to()[2] > 0. && w[2].to() == w[0].to()));
+        s.execute("cam.plan.accept", &json!({})).unwrap();
+        let job = s.cam.as_ref().unwrap();
+        let reopened = crate::cmd::cam::job::plan_setup(&s, &job.setup, None, "doc.open").unwrap();
+        for built in [job, &reopened] {
+            assert_eq!(motion, built.operations.iter().find(|op| op.id == id).unwrap().segments);
+        }
+        let v = s.execute("cam.verify", &json!({})).unwrap();
+        assert!(!v.to_string().contains("chip_packing"), "{v}");
+        let path = std::env::temp_dir().join("wave21-slot.nc");
+        s.execute("cam.gcode.export", &json!({"path":path,"preview":true})).unwrap();
+    }
+
+    fn adaptive_plate(library: &str) -> Session {
+        let mut s = rougher_plate();
+        s.execute(
+            "cam.job.create",
+            &json!({"material":"CPVC","stock":[68.,68.,10.], "tools":[{"number":1,"library":library}]}),
+        )
+        .unwrap();
+        s.execute("cam.plan", &json!({"auto_load":false,"strategy":"adaptive"})).unwrap();
+        s
+    }
+
+    #[test]
+    fn wave21_adaptive_thermal() {
+        let s = adaptive_plate("o-flute-bits/spiral-o-1-5-8mm");
+        let row = s.cam_plan.as_ref().unwrap().ops.iter().find(|o| o.spec.op == "adaptive").unwrap();
+        assert!(row.spec.thermal_cut.is_some());
     }
 
     fn confined_proposal() -> Session {

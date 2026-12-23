@@ -4469,3 +4469,96 @@ fn wave18_wafer_limit_preserves_thinner_failure_and_all_counts() {
         assert!(report.accounted());
     }
 }
+
+#[test]
+fn wave21_chip_packing_readback() {
+    let check = |material: &str, d: f64, depth: f64, feed: f64, rpm: u32, kind: &str| {
+        let mut b = bench();
+        b.material = material.into();
+        let nc = format!("M3 S{rpm}\nG4 S3\nG0 X-13 Y0 Z-{depth}\nG1 X0 F{feed}\nG1 X13 F{feed}\n");
+        let rb = crate::cmd::cam_readback::read(&nc);
+        let moves = rb
+            .moves
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let mut mv = move_of(i, m.from.unwrap_or(m.to), m.to, m.feed.is_none(), d / 2.);
+                mv.feed = m.feed;
+                mv
+            })
+            .collect();
+        let mut p = program_with(moves, op_at(rpm as f64, feed, feed), rb.spindle);
+        p.ops[0].kind = kind.into();
+        p.tools[0].flutes = None;
+        p.tools[0].radius = d / 2.;
+        let report = verify_on(&p, STOCK, 0.15, None, 64, &b);
+        let hits = findings_of(&report, if kind == "contour" { "thermoplastic_melt_risk" } else { "chip_packing" });
+        assert!(hits.iter().all(|h| h.severity == "warning"));
+        hits.len()
+    };
+    for (f, rpm) in [(240., 6000), (280., 7000)] {
+        assert_eq!(check("CPVC", 1.5, 5.9, f, 8000, "pocket"), 1);
+        assert_eq!(check("CPVC", 1.5, 5.9, f, rpm, "pocket"), 0);
+        assert_eq!(check("CPVC", 1.5, 0.8, f, 8000, "bore"), 0);
+        for material in ["aluminum", "steel", "wood"] {
+            assert_eq!(check(material, 1.5, 5.9, f, 8000, "pocket"), 0);
+        }
+    }
+    for f in [300., 360.] {
+        assert_eq!(check("CPVC", 3.175, 1., f, 10000, "contour"), 1);
+    }
+    // Descending lateral chords at plunge feed must still see the lateral
+    // target. Use the v10 pocket depth and 185 descending levels.
+    let mut b = bench();
+    b.material = "CPVC".into();
+    let mut from = [0.3, 0., 0.];
+    let moves = (1..=185)
+        .map(|i| {
+            let a = i as f64 * std::f64::consts::FRAC_PI_4;
+            let to = [0.3 * a.cos(), 0.3 * a.sin(), -3.52 * i as f64 / 185.];
+            let mut m = move_of(i - 1, from, to, false, 0.75);
+            from = to;
+            m.feed = Some(240.);
+            m
+        })
+        .collect();
+    let mut p = program_with(moves, op_at(8000., 480., 240.), vec![spindle_on(0, 8000.)]);
+    p.tools[0].flutes = Some(1);
+    p.tools[0].radius = 0.75;
+    assert_eq!(findings_of(&verify_on(&p, STOCK, 0.1, None, 64, &b), "chip_packing").len(), 1);
+}
+
+#[test]
+fn wave21_trace_and_air_lead() {
+    let check = |kind: &str, from, to, z| {
+        let mut b = bench();
+        b.material = "CPVC".into();
+        let mut cut = move_of(0, [from, 0., z], [to, 0., z], false, 0.75);
+        cut.feed = Some(240.);
+        let mut p = program_with(vec![cut], op_at(8000., 240., 240.), vec![spindle_on(0, 8000.)]);
+        p.tools[0].flutes = None;
+        p.tools[0].radius = 0.75;
+        p.ops[0].kind = kind.into();
+        verify_on(&p, STOCK, 0.15, None, 64, &b)
+    };
+    // Only the last millimetre of this 30 mm approach engages the blank.
+    assert!(findings_of(&check("contour", -50., -19.75, -1.), "thermoplastic_melt_risk").is_empty());
+    assert_eq!(findings_of(&check("trace", -13., 13., -5.9), "chip_packing").len(), 1);
+    assert_eq!(findings_of(&check("trace", -13., 13., -1.), "thermoplastic_melt_risk").len(), 1);
+}
+
+#[test]
+fn wave21_exposed_deep_trace() {
+    let mut b = bench();
+    b.material = "CPVC".into();
+    // The axis is outside the 40 mm blank but the flute cuts its edge.
+    let mut cut = move_of(0, [-13., 20.25, -5.9], [13., 20.25, -5.9], false, 0.75);
+    cut.feed = Some(240.);
+    let mut p = program_with(vec![cut], op_at(8000., 240., 240.), vec![spindle_on(0, 8000.)]);
+    p.tools[0].flutes = None;
+    p.tools[0].radius = 0.75;
+    p.ops[0].kind = "trace".into();
+    let report = verify_on(&p, STOCK, 0.15, None, 64, &b);
+    assert_eq!(findings_of(&report, "thermoplastic_melt_risk").len(), 1);
+    assert!(findings_of(&report, "chip_packing").is_empty());
+}

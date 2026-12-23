@@ -3821,14 +3821,13 @@ pub(super) fn op_settings(tool: &JobTool, spec: &solidcraft_doc::cam::CamOperati
     if let Some([rpm, feed, plunge]) = spec.thermal_cut
         && tool.allows_thermal_rates(spec)
     {
-        if !matches!(spec.op.as_str(), "pocket" | "adaptive")
-            || !spec.corner_feed
+        if !matches!(spec.op.as_str(), "pocket" | "adaptive" | "contour" | "rest" | "bore")
             || rpm > tool.tool.rpm
             || feed > settings.feed
             || plunge > settings.plunge
             || ![rpm, feed, plunge].iter().all(|v| v.is_finite() && *v > 0.)
         {
-            return Err(bad(cmd, "invalid thermal pocket settings. Refresh the cut after changing the tool"));
+            return Err(bad(cmd, "invalid thermal settings. Refresh the cut after changing the tool"));
         }
         settings.rpm = Some(rpm);
         settings.feed = feed;
@@ -7745,7 +7744,8 @@ pub(crate) fn plan_or_empty_rest(
                     && place.face == face_index && place.depth == floor && place.planned == *region
                     && place.contour_side == Some(side) && place.tool == job_tool.number
                     && *prior == (solidcraft_doc::cam::CamOperation {
-                        id: prior.id.clone(), after: prior.after.clone(), reason: prior.reason.clone(), ..spec.clone()
+                        id: prior.id.clone(), after: prior.after.clone(), reason: prior.reason.clone(),
+                        thermal_cut: prior.thermal_cut, ..spec.clone()
                     })
                 {
                     req.reach.surface = -floor;
@@ -8784,6 +8784,33 @@ pub(crate) fn plan_or_empty_rest(
                     job_tool.tool.diameter / 2.0,
                     (P2::new(job.frame.centre.x, job.frame.centre.y), job.frame.top),
                 );
+            }
+            // Apply the same forced breaks to the final path of every clearing strategy,
+            // after link suppression and before reach, containment and verification.
+            if thermal_active && !spec.efficient_links && job_tool.tool.is_flat() && job_tool.tool.diameter <= 2.5
+                && matches!(op.as_str(), "pocket" | "adaptive" | "rest" | "bore")
+                && cam_core::ops::thermal::resin(&job.material).is_some()
+                && let Some(live) = stock
+            {
+                let d = job_tool.tool.diameter;
+                let (w,h) = live.size_xy();
+                let ground = picked.as_ref().map(|s| &s.area).or(planned_region.as_ref());
+                let mut cached: Option<(f64,f64,Option<cam_core::ops::thermal::Channel>)> = None;
+                cam_core::ops::thermal::evacuate(&mut operation.segments, settings.safe_z, settings.feed, settings.plunge, |[x,y,_]| {
+                    if let Some((a,b,c)) = cached && (x-a).hypot(y-b) < d*0.1 { return c; }
+                    let (_,bottom) = live.band(live.index_of(x,y));
+                    if floor >= bottom-1e-6 || part.is_some_and(|p| !p.present_at(x,y)) { return None; }
+                    let result = cam_core::ops::thermal::channel(x,y,-floor,d,|a,b| {
+                        if a.abs() >= w*0.5 || b.abs() >= h*0.5 { return None; }
+                        let (depth,end) = live.band(live.index_of(a,b));
+                        if depth >= end { return None; }
+                        if let Some(map) = part { return Some((-depth).min(map.at(a,b))); }
+                        if ground.is_some_and(|g| g.contains(P2::new(a,b))) { return None; }
+                        Some(-depth)
+                    });
+                    cached = Some((x,y,result));
+                    result
+                }).map_err(|e| bad(cmd, format!("`{id}`: {e}")))?;
             }
             // **Route around the keep-outs, or refuse by name.** A planned cut that would enter a
             // no-go volume cannot be lifted — the cut is the reason the move exists — so the

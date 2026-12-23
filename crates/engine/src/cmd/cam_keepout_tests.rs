@@ -489,3 +489,18 @@ fn full_circle_viewer_turns_in_the_commanded_direction() {
         assert!((moves.last().unwrap().end[2] + 2.).abs() < 1e-9);
     }
 }
+
+#[test]
+fn wave21_overhead_keepout_blocks_thermal_lift() {
+    use cam_core::ops::thermal::{Channel, evacuate};
+    let mut cut = op(vec![
+        Segment::Feed { to: [0., 0., -2.], feed: 240., air_reentry: false },
+        Segment::Feed { to: [24., 0., -2.], feed: 240., air_reentry: false },
+    ]);
+    // The clamp clears the narrow shank at cutting height. The wider flute enters on ascent.
+    let clamp = [box_at("overhead", [15., 0.6, 14.], [17., 0.7, 16.], 0.)];
+    let env = sections(0.75, 0.5, Some(12.), Some(30.), 3.);
+    assert!(first_hit(&cut, &clamp, &env).is_none());
+    evacuate(&mut cut.segments, 5., 240., 120., |_| Some(Channel { crest: 0., band: 1.5 })).unwrap();
+    assert!(first_hit(&cut, &clamp, &env).is_some());
+}

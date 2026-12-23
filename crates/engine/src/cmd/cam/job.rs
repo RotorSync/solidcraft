@@ -18736,21 +18736,35 @@ pub(super) fn join_flat_operations(job: &mut CamJob) {
                     .operations
                     .iter()
                     .find(|s| s.id == *id)
-                    .is_none_or(|s| !s.efficient_links || !s.blocks.is_empty() || s.tabs.is_some() || s.setup != 0)
+                    .is_none_or(|s| !allows_flat_link(s))
             })
         {
             continue;
         }
-        let Some(Rapid { to: end }) = prev.segments.last_mut() else { continue };
-        let Some(Rapid { to: start }) = next.segments.first_mut() else { continue };
-        if end[2] != full || !(start[2] == full || start[2] == safe) {
-            continue;
-        }
-        end[2] = safe;
-        prev.settings.retract_z = safe;
-        start[2] = safe;
-        if matches!(next.segments.as_slice(), [Rapid { to: a }, Rapid { to: b }, ..] if a == b) {
-            next.segments.remove(0);
+        if join_flat_motion(&mut prev.segments, &mut next.segments, full, safe) {
+            prev.settings.retract_z = safe;
         }
     }
+}
+
+pub(crate) fn allows_flat_link(spec: &solidcraft_doc::cam::CamOperation) -> bool {
+    spec.efficient_links && spec.blocks.is_empty() && spec.tabs.is_none() && spec.setup == 0
+}
+
+/// Apply the same safe-plane link to accepted operations and proposal motion.
+pub(crate) fn join_flat_motion(
+    prev: &mut [cam_core::model::Segment], next: &mut Vec<cam_core::model::Segment>, full: f64, safe: f64,
+) -> bool {
+    use cam_core::model::Segment::Rapid;
+    let Some(Rapid { to: end }) = prev.last_mut() else { return false };
+    let Some(Rapid { to: start }) = next.first_mut() else { return false };
+    if end[2] != full || !(start[2] == full || start[2] == safe) {
+        return false;
+    }
+    end[2] = safe;
+    start[2] = safe;
+    if matches!(next.as_slice(), [Rapid { to: a }, Rapid { to: b }, ..] if a == b) {
+        next.remove(0);
+    }
+    true
 }

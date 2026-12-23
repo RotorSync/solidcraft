@@ -26,6 +26,7 @@ pub mod orbit;
 pub mod pocket;
 pub mod rough3d;
 pub mod thread_mill;
+pub mod thermal;
 pub mod trace;
 pub mod undercut;
 pub mod vcarve;
@@ -115,7 +116,7 @@ pub fn engagement_feed(nominal_feed: f64, ae_ratio: f64, material: &str) -> f64 
         || nominal_feed <= 0.0
         || !ae_ratio.is_finite()
         || ae_ratio <= 0.0
-        || allows_plunge(material)
+        || thermal::resin(material).is_some() || allows_plunge(material)
     {
         return nominal_feed;
     }

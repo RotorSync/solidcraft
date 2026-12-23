@@ -262,16 +262,14 @@ pub fn band_for(material: &str) -> Option<Band> {
     let m = material.trim().to_ascii_lowercase();
     if m.contains("alumin") || m.contains("6061") || m.contains("7075") {
         Some(ALUMINUM_BAND)
-    } else if m.contains("cpvc") {
-        Some(CPVC_BAND)
-    } else if m.contains("pvc") || m.contains("vinyl") {
-        Some(PVC_BAND)
-    } else if m.contains("abs") {
-        Some(ABS_BAND)
-    } else if ["plastic", "acryl", "delrin", "acetal", "pom", "hdpe", "petg", "polycarbon", "polycarb"].iter().any(|k| m.contains(k)) {
-        Some(PLASTIC_BAND)
     } else {
-        None
+        use cam_core::ops::thermal::{resin, Resin};
+        Some(match resin(material)? {
+            Resin::Cpvc => CPVC_BAND,
+            Resin::Pvc => PVC_BAND,
+            Resin::Abs => ABS_BAND,
+            _ => PLASTIC_BAND,
+        })
     }
 }
 
@@ -427,17 +425,14 @@ pub fn power_for(material: &str) -> Option<PowerConstant> {
     let m = material.trim().to_ascii_lowercase();
     if m.contains("alumin") || m.contains("6061") || m.contains("7075") {
         Some(ALUMINUM_POWER)
-    } else if m.contains("cpvc") {
-        Some(CPVC_POWER)
-    } else if m.contains("pvc") || m.contains("vinyl") {
-        Some(PVC_POWER)
-    } else if m.contains("abs") {
-        Some(ABS_POWER)
-    } else if ["plastic", "acryl", "pmma", "delrin", "acetal", "pom", "hdpe", "petg", "polycarbon", "polycarb", "nylon", "pa6"]
-        .iter()
-        .any(|k| m.contains(k))
-    {
-        Some(PLASTIC_POWER)
+    } else if let Some(family) = cam_core::ops::thermal::resin(material) {
+        use cam_core::ops::thermal::Resin;
+        Some(match family {
+            Resin::Cpvc => CPVC_POWER,
+            Resin::Pvc => PVC_POWER,
+            Resin::Abs => ABS_POWER,
+            _ => PLASTIC_POWER,
+        })
     } else if ["softwood", "pine", "fir", "spruce", "cedar", "redwood", "balsa", "hemlock", "larch", "plywood", "mdf"].iter().any(|k| m.contains(k)) {
         Some(SOFTWOOD_POWER)
     } else if ["hardwood", "oak", "maple", "ash", "birch", "beech", "walnut", "cherry", "mahogany", "teak", "meranti", "iroko", "sapele", "elm", "poplar"]
@@ -2366,7 +2361,7 @@ pub(crate) type Lines = HashMap<(String, u32), u32>;
 /// The heaviest chip the tool's own library presets take, mm per tooth: the ceiling no material's
 /// band can stand in for. `None` for a tool that is not from the library, and for one whose presets
 /// publish no feed (a drill, whose chip load is the job's own).
-fn max_chipload_of(t: &super::cam::JobTool) -> Option<f64> {
+pub(super) fn max_chipload_of(t: &super::cam::JobTool) -> Option<f64> {
     let id = t.library.as_deref()?;
     let library = crate::tool_library::library().ok()?;
     library.tool(id)?.max_chipload()
@@ -2729,7 +2724,7 @@ impl Finding {
             "undercut" => 10,
             // A cut too light to shear is the same class of advice: the program runs and the part
             // is not broken, but the number wants changing before the next one.
-            "thermal_rubbing" | "chipload_under" | "plunge_under" => 10,
+            "chip_packing" | "thermoplastic_melt_risk" | "thermal_rubbing" | "chipload_under" | "plunge_under" => 10,
             _ => 11,
         }
     }
@@ -2882,6 +2877,7 @@ struct SpindleWalk {
     rates: Option<(f64, f64)>,
     chips: Option<(RateSample, RateSample)>,
     hot_seconds: f64,
+    packing: Packing,
     hottest: Option<(f64, RateSample, f64)>,
     has_move_rates: bool,
     // One warning per entry geometry. A new lobe may plunge after a healthy ramp.
@@ -2903,6 +2899,103 @@ struct SpindleWalk {
     /// The rpm this operation's first cutting move ran at, when the spindle was turning: the speed
     /// the tool's own chip-load ceiling is computed at.
     cut_rpm: Option<f64>,
+}
+
+/// Uninterrupted exposure below the lateral prescription. Short air links
+/// do not empty a slot. A return above both walls does.
+#[derive(Clone, Debug, Default)]
+struct Packing {
+    crest: Option<f64>,
+    seconds: f64,
+    descent: f64,
+    wall_seconds: f64,
+    peak: Option<(RateSample, f64, f64, bool)>,
+}
+
+impl Packing {
+    fn lift(&mut self, z: f64) {
+        if z >= 0. {
+            self.wall_seconds = 0.;
+        }
+        if self.crest.is_some_and(|crest| z >= crest) {
+            self.crest = None;
+            self.seconds = 0.;
+            self.descent = 0.;
+        }
+    }
+
+    fn observe(&mut self, field: &Field, target: Option<&Target>, m: &VerifyMove, tip: FieldTip, sample: RateSample, limit: f64, kind: &str) {
+        let wall = matches!(kind, "trace" | "contour");
+        let [x, y, z] = m.from;
+        let [dx, dy, dz] = [m.to[0] - x, m.to[1] - y, m.to[2] - z];
+        let d = m.radius * 2.;
+        let length = dx.hypot(dy).hypot(dz);
+        if d <= 0. || length == 0. || (!wall && (d > 2.5 || z.min(m.to[2]) > -d)) {
+            return;
+        }
+        let steps = (length / d * 2.).ceil().clamp(1., 256.) as usize;
+        let [cw, ch] = field.cell_size();
+        let cell = |u: f64, v: f64| {
+            let i = (u + field.width * 0.5) / cw;
+            let j = (v + field.height * 0.5) / ch;
+            ((0.0..field.nx as f64).contains(&i) && (0.0..field.ny as f64).contains(&j)).then(|| j as usize * field.nx + i as usize)
+        };
+        for i in 0..steps {
+            let t = (i as f64 + 0.5) / steps as f64;
+            let (u, v, h) = (x + dx * t, y + dy * t, z + dz * t);
+            // The whole move may only touch stock at one end. Test the
+            // actual swept disc here, including off-axis wall engagement.
+            let span = |centre: f64, step: f64, count: usize| {
+                ((centre - m.radius) / step) as usize..(((centre + m.radius) / step).ceil() as usize).min(count)
+            };
+            let xs = span(u + field.width * 0.5, cw, field.nx);
+            let mut ys = span(v + field.height * 0.5, ch, field.ny);
+            if !ys.any(|j| xs.clone().any(|i| {
+                let at = j * field.nx + i;
+                let [a, b] = field.cell_centre(i, j);
+                let r2 = (a - u).powi(2) + (b - v).powi(2);
+                r2 <= m.radius * m.radius && field.depth[at] < field.end_at(at) && -field.depth[at] > tip.z_at(r2.sqrt(), h) + 1e-6
+            })) {
+                continue;
+            }
+            // A stepped trace can alternate between a slot and an exposed
+            // wall. Never charge exposed cutting time to the slot budget.
+            let confined = || {
+                let at = cell(u, v)?;
+                if kind == "contour" || d > 2.5 || h > -d || -h >= field.end_at(at) || target.is_some_and(|part| !part.present_at(u, v)) {
+                    return None;
+                }
+                let floor = target.and_then(|p| p.surface_at(u,v)).map_or(h, |f| f.min(h));
+                cam_core::ops::thermal::channel(u, v, floor, d, |a, b| {
+                    let j = cell(a, b)?;
+                    let top = -*field.depth.get(j)?;
+                    if -top >= field.end_at(j) {
+                        return None;
+                    }
+                    Some(target.map_or(top, |part| top.min(part.at(a, b))))
+                }).filter(|c| c.crest - h >= d)
+            };
+            let dt = length * 60. / (steps as f64 * sample.rate);
+            let (seconds, exposed) = if let Some(c) = confined() {
+                self.crest = Some(self.crest.map_or(c.crest, |old| old.max(c.crest)));
+                self.seconds += dt;
+                self.descent += (-dz).max(0.) / steps as f64;
+                if self.descent < c.band && self.seconds < cam_core::ops::thermal::SHED_SECONDS - 1e-6 {
+                    continue;
+                }
+                (self.seconds, false)
+            } else if wall {
+                self.wall_seconds += dt;
+                (self.wall_seconds, true)
+            } else {
+                continue;
+            };
+            // Prefer a confirmed packing hazard over a generic wall advisory.
+            if seconds >= 1. - 1e-6 && self.peak.is_none_or(|(_, s, _, old)| if old == exposed { seconds > s } else { old }) {
+                self.peak = Some((RateSample { at: [u, v, h], ..sample }, seconds, limit, exposed));
+            }
+        }
+    }
 }
 
 /// Screen the live pre-cut stock for opposing walls at least one diameter
@@ -5547,10 +5640,12 @@ fn verify_inner(
     // dwell after a word is carried with it ([`SpindleWord::dwell_s`]) because it is the time the
     // file gives the spindle to reach speed before the next move.
     let spindle_words = program.spindle.as_deref();
+    let resin = cam_core::ops::thermal::resin(&bench.material);
     let floors: Vec<_> = program.tools.iter().map(|tool| {
         if !rubs_when_thin(&bench.material) { return None; }
         let (own, _) = material_chipload(&bench.material, tool.radius * 2.0)?;
-        Some(own * CHIP_RUB_SHARE * f64::from(tool.thermal_flutes()))
+        let teeth = f64::from(tool.thermal_flutes());
+        Some((own * CHIP_RUB_SHARE * teeth, resin?.target(own) * teeth))
     }).collect();
     let mut spindle_cursor = 0usize;
     let mut spindle_on = false;
@@ -6005,6 +6100,7 @@ fn verify_inner(
         let rpm = if spindle_words.is_some() { spindle_rpm } else { program.ops.get(m.op).map_or(0., |o| o.rpm) };
         let rate = m.feed.or_else(|| program.ops.get(m.op).map(|o| if entering { o.plunge } else { o.feed }));
         if let Some(row) = walk.get_mut(m.op) {
+            row.packing.lift(m.from[2].max(to[2]));
             let mut hot = None;
             if let Some(rate) = rate.filter(|f| f.is_finite() && *f > 0.) {
                 let sample = RateSample { rate, rpm, mover: m.index, line: m.line, at: to };
@@ -6024,8 +6120,16 @@ fn verify_inner(
                     }
                 }
                 if (engaged || entering) && rpm > 0. && !m.rapid
-                    && let Some(Some(base)) = floors.get(m.slot)
+                    && let Some(&(base, target_rate)) = floors.get(m.slot).and_then(Option::as_ref)
                 {
+                    if !vertical && rate < target_rate * rpm + 0.001
+                        && let Some(op) = program.ops.get(m.op)
+                        && matches!(op.kind.as_str(), "contour" | "trace" | "pocket" | "adaptive" | "rest" | "bore")
+                        && let Ok(posted) = cam_post::emit::feed(rate).parse::<f64>()
+                        && posted > 0. && posted < target_rate * rpm - 1e-7
+                    {
+                        row.packing.observe(&field, target, m, tip, RateSample { rate: posted, ..sample }, target_rate, &op.kind);
+                    }
                     let floor = base * if vertical || plunge_entry { PLUNGE_SHARE } else { 1.0 };
                     // Quantize both comparisons using the actual post spelling.
                     // Only rates close to or below the floor need formatting.
@@ -6831,6 +6935,19 @@ fn verify_inner(
         // A metal is not judged here at all: aluminum loses its edge on the high side, and its own
         // numbers are the build's defaults (see [`rubs_when_thin`]).
         let flutes = tool.thermal_flutes();
+        if let Some((sample,seconds,limit,contour)) = walk.get(k).and_then(|w| w.packing.peak) {
+            let teeth = f64::from(flutes);
+            findings.push(Finding {
+                op_name: None, kind: if contour { "thermoplastic_melt_risk" } else { "chip_packing" },
+                severity:"warning", op:k, mover:sample.mover, at:sample.at, line:sample.line, into:0.,
+                obstacle:None, fixture:None, part:None,
+                why:format!("{} T{} — {:.1} s of {} below the anti-melt target. F{:.1}/S{:.0} gives {:.5} mm/tooth, target {:.5}.",
+                    op.id,tool.number,seconds,if contour { "wall cutting" } else { "confined cutting without a clearing lift" },
+                    sample.rate,sample.rpm,sample.rate/sample.rpm/teeth,limit/teeth),
+                fix: if contour { "Reduce RPM within the cutter limits and check the finish feed." }
+                    else { "Open with a larger cutter, check RPM and lift above the cavity between depth bands." }.into(),
+            });
+        }
         if let Some((seconds, sample, floor)) = walk.get(k).and_then(|w| w.hottest)
             && seconds >= 1.0 - 1e-6 && flutes > 0
         {

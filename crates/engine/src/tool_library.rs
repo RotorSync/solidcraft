@@ -960,6 +960,10 @@ pub fn feed_from_per_rev(rpm: f64, feed_per_rev: f64) -> Option<f64> {
 /// brass, copper, PCB and carbon-fibre presets, and none of those has a band this build judges a
 /// chip against, so the band alone would leave them without numbers.
 pub(crate) fn material_family(material: &str) -> String {
+    // Preserve distinct names for resins without a published family recipe.
+    if let Some(cam_core::ops::thermal::Resin::Other) = cam_core::ops::thermal::resin(material) {
+        return material.trim().to_ascii_lowercase();
+    }
     match crate::cmd::cam_verify::band_for(material) {
         Some(band) => band.name.to_string(),
         None => material.trim().to_ascii_lowercase(),

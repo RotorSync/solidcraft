@@ -696,7 +696,7 @@ impl JobTool {
     /// Derived rates are a single prescription. Any override retires the entire tuple.
     pub(crate) fn allows_thermal_rates(&self, op: &solidcraft_doc::cam::CamOperation) -> bool {
         self.auto_rates && !self.settings.pin_feed && self.settings.rpm.is_none()
-            && op.cut.feed.is_none() && op.cut.plunge.is_none() && op.cut.rpm.is_none()
+            && (op.cut.feed.is_none() || op.cut.feed == op.power_feed) && op.cut.plunge.is_none() && op.cut.rpm.is_none()
             && !op.cut_typed.iter().any(|name| matches!(name.as_str(), "feed" | "plunge" | "rpm"))
     }
 
